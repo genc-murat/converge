@@ -54,7 +54,6 @@ değil, `converge-core` içinde modüldür (DESIGN §6.2); crate'lere bölme v0.
 | `validators` | `code-compile` doğrulayıcısı ve §4.6 doğrulama skoru |
 | `data` | Güvenilmeyen veri bloğu: nonce, kaçışlama, `max_data_chars` |
 | `utility` | Seçim faydası `U` ve ε-greedy seçim |
-| `observability` | `tracing` kurulumu (JSON, `RUST_LOG`) |
 | `text` | Enum ↔ şemadaki `snake_case` ad |
 
 ## 3. Bir run'ın akışı
@@ -126,7 +125,7 @@ her iki kipte de geçerlidir.
 
 ## 7. Gözlemlenebilirlik
 
-`RUST_LOG` ile filtrelenen JSON `tracing` çıktısı (`converge_core::observability`), run
+`RUST_LOG` ile filtrelenen JSON `tracing` çıktısı (`converge-cli`, `observability::init_tracing`), run
 olayları `run_events` tablosunda (`run_id`, tur, tür, yük). §11.2'nin tam metrik seti
 `P6-05` ile yazılıyor: faz ve karar olayları, latency/token/agreement metrikleri payload'da; `reviewer_replaced`, `reviewer_pool_exhausted` ve `injection_detected` da yazılıyor (hakem yenileme/havuz tükenmesi ve `<<<` taklidi yollarında).
 

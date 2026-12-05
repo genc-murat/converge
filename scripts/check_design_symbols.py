@@ -17,7 +17,7 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 NOTE = re.compile(r"Uygulama notu \(v1\.3\.26, `([A-Z0-9-]+)`")
 TOKEN = re.compile(r"`([^`]+)`")
 SEGMENT = r"(?:[a-z][a-z0-9_]*|[A-Z][a-z][A-Za-z0-9]*)"

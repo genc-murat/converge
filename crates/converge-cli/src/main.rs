@@ -6,6 +6,7 @@
 //! provider is built), `validate` through the §10 rules; `runs resume` is the last command of
 //! the tree `P5-01` asks for and reports that its body lands with `P6-01`.
 
+mod observability;
 mod report;
 
 use std::path::PathBuf;
@@ -13,6 +14,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
+#[cfg(feature = "benchmark")]
 use converge_bench_phase0::cli::BenchmarkArgs;
 use converge_core::models::{BudgetOverrides, ConvergeError, ExitCode as ConvergeExit, Task};
 use converge_core::{Config, Converge, parse_task_type, storage, task_from_file};
@@ -48,6 +50,7 @@ enum Cli {
         path: Option<PathBuf>,
     },
     /// Phase 0 decision gate (§15.1): run arms, build matrix.json, evaluate gate.
+    #[cfg(feature = "benchmark")]
     Benchmark(Box<BenchmarkArgs>),
     /// Run a general JSONL dataset and write its report (§15.1.9).
     Dataset(DatasetRunArgs),
@@ -117,9 +120,10 @@ struct ProfileSeedArgs {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    converge_core::observability::init_tracing();
+    observability::init_tracing();
 
     match Cli::parse() {
+        #[cfg(feature = "benchmark")]
         Cli::Benchmark(args) => ExitCode::from(converge_bench_phase0::execute(*args).await),
         Cli::Dataset(args) => match dataset_run(args).await {
             Ok(code) => code,

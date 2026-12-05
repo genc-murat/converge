@@ -18,7 +18,7 @@ Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 | `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır |
 | Tur döngüsü: generation, review, kalite kapısı, revision/re-eval, convergence, sentez, fallback | çalışır |
 | Kayıt: 8 tablo, WAL, checkpoint, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
-| Sağlayıcı | yalnız `openai-compatible`; **yalnız `http://`** (TLS yığını MVP'de yok) |
+| Sağlayıcı | çalışma zamanında yalnızca `openai-compatible` (**yalnız `http://`**, TLS yığını MVP'de yok); config doğrulaması `"ollama"` adını da tanır (yerel Ollama modelleri `openai-compatible` `/v1` üzerinden bağlanır) |
 | Doğrulama | `code-compile`, `sandbox = "none"` (host) veya `"container"` (Docker) |
 | Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | repoda; gerçek endpoint/Docker olmadan ölçüm üretmez |
 
@@ -126,8 +126,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 bash scripts/check-no-anyhow.sh          # kütüphane yüzeyinde anyhow yok (§6.3)
-python3 check_tasks_terms.py             # TASKS.md terimleri DESIGN.md'de tanımlı mı
-python3 check_design_symbols.py          # DESIGN uygulama notlarındaki adlar kodda var mı
+python3 scripts/check_tasks_terms.py     # TASKS.md terimleri DESIGN.md'de tanımlı mı
+python3 scripts/check_design_symbols.py  # DESIGN uygulama notlarındaki adlar kodda var mı
 ```
 
 Gerçek bir modele ihtiyaç duymayan testler `MockProvider` kullanır; benchmark koşusu,

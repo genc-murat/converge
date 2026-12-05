@@ -11,7 +11,7 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 ROW = re.compile(r"^\| `((?:PR|P\d)-\d\d)`")
 ID = re.compile(r"(?:PR|P\d)-\d\d")
 SPLIT = re.compile(r"[/()=:,\s\u00b7\u2192|\u2212{}]+")

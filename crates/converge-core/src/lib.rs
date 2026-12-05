@@ -13,7 +13,6 @@ pub mod convergence;
 pub mod data;
 pub mod dataset;
 pub mod effective_votes;
-pub mod observability;
 pub mod orchestration;
 pub mod quality;
 pub mod ranking;

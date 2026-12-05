@@ -1,0 +1,190 @@
+//! §11.5 deterministic replay and stored-reply reparse helpers for `Engine`.
+
+use std::collections::BTreeSet;
+
+use converge_models::{Candidate, CandidateKind, ConsensusResult, ConvergeError, ReviewSession};
+use converge_providers::GenerationResponse;
+use uuid::Uuid;
+
+use super::Engine;
+use super::decide::decide;
+use crate::config::Config;
+use crate::rubric::Rubric;
+use crate::storage::{self, Job, LlmPhase};
+use crate::{review, templates};
+
+impl Engine {
+    /// §11.5: the decision recomputed over the run's snapshots and recorded replies — no
+    /// request is made, and the config on disk is never consulted (rule 3).
+    pub async fn replay(&self, run_id: Uuid) -> Result<ConsensusResult, ConvergeError> {
+        let inputs = storage::load_replay_inputs(&self.pool, run_id)
+            .await?
+            .ok_or_else(|| ConvergeError::Storage(format!("run {run_id} not found")))?;
+        if let Some(missing) = inputs.missing() {
+            return Err(ConvergeError::ReplayUnavailable(format!(
+                "run {run_id} has no {missing}"
+            )));
+        }
+        // Rule 4's prerequisite: the decision layer is only reproducible on the code that
+        // made it.
+        if inputs.code_version != crate::CODE_VERSION {
+            return Err(ConvergeError::ReplayUnavailable(format!(
+                "run {run_id} was recorded by code version {}, this binary is {}",
+                inputs.code_version,
+                crate::CODE_VERSION
+            )));
+        }
+        let config = Config::parse(&inputs.config_snapshot).map_err(|err| {
+            ConvergeError::ReplayUnavailable(format!("the config snapshot does not parse: {err}"))
+        })?;
+        // §11.5 rule 2: the recorded template text has to be the one this build renders.
+        templates::verify(&inputs.prompt_template_snapshot)?;
+        let rubric: Rubric = serde_json::from_str(&inputs.rubric_snapshot).map_err(|err| {
+            ConvergeError::ReplayUnavailable(format!("the rubric snapshot does not parse: {err}"))
+        })?;
+        let task = storage::load_task(&self.pool, inputs.task_id)
+            .await?
+            .ok_or_else(|| ConvergeError::Storage(format!("task {} not found", inputs.task_id)))?;
+        let original = storage::load_result(&self.pool, run_id)
+            .await?
+            .ok_or_else(|| {
+                ConvergeError::ReplayUnavailable(format!("run {run_id} has no result"))
+            })?;
+        let candidates = storage::load_candidates(&self.pool, run_id).await?;
+        let sessions = self
+            .recorded_sessions(&config, &rubric, run_id, &candidates)
+            .await?;
+
+        let spent = storage::spent(&self.pool, run_id).await?;
+        let replay = decide(&config, &task, &candidates, &sessions, run_id, spent)?;
+
+        let differing = differences(&original, &replay);
+        if !differing.is_empty() {
+            return Err(ConvergeError::ReplayMismatch(format!(
+                "run {run_id} differs in {}",
+                differing.join(", ")
+            )));
+        }
+        Ok(replay)
+    }
+}
+
+/// §11.5 rule 1: the panel is read back from `llm_requests.response_json`, so a replay redoes
+/// the §8.4 parse as well as the decision. A session whose reply cannot be read is the one
+/// that produced no usable answer, so it drops out exactly as it did during the run.
+pub(super) fn reparse(
+    config: &Config,
+    rubric: &Rubric,
+    run_id: Uuid,
+    recorded: &[ReviewSession],
+    replies: &[storage::RecordedReply],
+    candidates: &[Candidate],
+) -> Result<Vec<ReviewSession>, ConvergeError> {
+    // §4.5: a reply is recorded once per reviewer, round and phase (§8.3), so an answer the
+    // decision layer no longer counts — its set held a superseded candidate — is not re-read
+    // against the re-eval's reply.
+    let superseded: BTreeSet<Uuid> = candidates
+        .iter()
+        .filter_map(|candidate| candidate.parent_id)
+        .collect();
+    let mut sessions = Vec::with_capacity(recorded.len());
+    for session in recorded {
+        if session
+            .visible_candidates
+            .iter()
+            .any(|candidate| superseded.contains(candidate))
+        {
+            continue;
+        }
+        let Some(model) = config
+            .models
+            .iter()
+            .find(|model| model.id == session.reviewer_id)
+        else {
+            return Err(ConvergeError::ReplayUnavailable(format!(
+                "reviewer `{}` is not in the config snapshot",
+                session.reviewer_id
+            )));
+        };
+        let visible = &session.visible_candidates;
+        // §4.9: a synthesis judge answers under the `review` template but on its own request,
+        // so its reply is recorded under `synthesis`; the visible set says which one it was.
+        let synthesis = visible.iter().any(|id| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.id == *id && candidate.kind == CandidateKind::Synthesis)
+        });
+        let job = if synthesis { Job::Judge } else { Job::Round };
+        let reply = recorded_reply(replies, &model.model_name, session.round, job, job.phase())?;
+        let answer = match review::read(&reply, visible, &model.capabilities, false) {
+            review::Reply::Parsed(parsed) => parsed,
+            review::Reply::Repair => {
+                let repair = recorded_reply(
+                    replies,
+                    &model.model_name,
+                    session.round,
+                    job,
+                    LlmPhase::FormatRepair,
+                )?;
+                match review::read(&repair, visible, &model.capabilities, true) {
+                    review::Reply::Parsed(parsed) => parsed,
+                    _ => continue,
+                }
+            }
+            review::Reply::Drop => continue,
+        };
+        sessions.push(review::session(
+            &answer,
+            visible,
+            run_id,
+            session.round,
+            &model.id,
+            rubric,
+        ));
+    }
+    Ok(sessions)
+}
+
+/// §11.5: one model's recorded reply for a phase, or `ReplayUnavailable` when the run did
+/// not keep it — a reviewer that never answered has no session, so every session must have
+/// one.
+fn recorded_reply(
+    replies: &[storage::RecordedReply],
+    model_name: &str,
+    round: u8,
+    job: Job,
+    phase: LlmPhase,
+) -> Result<String, ConvergeError> {
+    replies
+        .iter()
+        .find(|reply| {
+            reply.phase == phase
+                && reply.job == job
+                && reply.round == round
+                && reply.model_id == model_name
+        })
+        .and_then(|reply| reply.response_json.as_deref())
+        .and_then(|json| serde_json::from_str::<GenerationResponse>(json).ok())
+        .map(|response| response.content)
+        .ok_or_else(|| {
+            ConvergeError::ReplayUnavailable(format!(
+                "no recorded {job:?} {phase:?} reply for `{model_name}` in round {round}"
+            ))
+        })
+}
+
+/// §11.5 rule 5: the §7.6 fields that no longer match, by their JSON names. The serialized
+/// form is compared so a new result field cannot be forgotten; `result` stands in when a
+/// result does not serialize at all.
+fn differences(original: &ConsensusResult, replay: &ConsensusResult) -> Vec<String> {
+    let (Ok(serde_json::Value::Object(before)), Ok(serde_json::Value::Object(after))) =
+        (serde_json::to_value(original), serde_json::to_value(replay))
+    else {
+        return vec!["result".to_string()];
+    };
+    before
+        .into_iter()
+        .filter(|(field, value)| after.get(field.as_str()) != Some(value))
+        .map(|(field, _)| field)
+        .collect()
+}
