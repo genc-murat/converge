@@ -21,7 +21,35 @@ jobs:
       - name: no anyhow on the library surface (§6.3)
         run: bash scripts/check-no-anyhow.sh
       - name: DESIGN application notes still name existing symbols
-        run: python3 check_design_symbols.py
+        run: python3 scripts/check_design_symbols.py
+      - name: TASKS.md terms are defined in DESIGN.md
+        run: python3 scripts/check_tasks_terms.py
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+      - uses: Swatinem/rust-cache@v2
+      - name: workspace check on MSRV
+        run: cargo check --workspace --all-targets --locked
+      - name: cli without benchmark feature on MSRV
+        run: cargo check -p converge-cli --no-default-features --locked
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: generate lcov coverage
+        run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+      - name: upload coverage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov-coverage
+          path: lcov.info
 
   mutants:
     runs-on: ubuntu-latest
