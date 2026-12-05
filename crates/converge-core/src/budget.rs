@@ -1,0 +1,228 @@
+//! §3.6/§7.2 request and token accounting.
+//!
+//! Two things live here: the conservative token estimate for a request whose provider
+//! reports no usage, and the run's ledger. Nothing is charged here: the counters are read
+//! back from the recorded requests (`storage::spent`), so the ceiling is judged on what was
+//! actually sent and a replay reads the same numbers (§11.5). A generation request the
+//! quorum cancelled is `cancelled` in the log, and those rows are left out of the sum
+//! (§7.2).
+//!
+//! The ledger also owns the two flags that come from money rather than from consensus:
+//! `token_usage_unavailable` once a provider left the usage out, and `budget_exhausted`
+//! when no expansion reserve is left (§3.6). The latter is not the `BudgetExhausted`
+//! termination: a run that returns its candidates from the remaining budget keeps
+//! `Converged`/`MaxRoundsReached` and only reports that growth capacity is gone.
+
+use converge_models::{ExecutionBudget, Flag};
+
+/// §3.6/§10 rule 9: `4·m·max_rounds + 1 + min(3, m−1)` — the requests a run needs before
+/// any reserve; the recommended `max_requests` is this plus 20.
+pub(crate) fn request_floor(models: usize, max_rounds: u8) -> u64 {
+    let models = models as u64;
+    4 * models * u64::from(max_rounds) + 1 + models.saturating_sub(1).min(3)
+}
+
+/// §3.6: one message's estimate from its UTF-8 byte length, `ceil(bytes / 3) + 8` —
+/// deliberately on the high side for Turkish and code. This is the only copy of the formula:
+/// `storage::spent` calls it per unreported reply, so the accounting and the specification
+/// cannot drift apart.
+pub fn est_tokens(bytes: u64) -> u64 {
+    bytes.div_ceil(3) + 8
+}
+
+/// §7.2: what the run's recorded requests add up to. `execute` reads it back from
+/// `llm_requests` between phases and `replay` from the same rows, so the ceiling is one
+/// rule for both (§11.5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spending {
+    pub requests: u32,
+    pub tokens: u64,
+    /// Requests whose provider left the usage out; their tokens are the §3.6 estimate.
+    pub unreported: u32,
+}
+
+/// §7.2: what the run has spent so far.
+#[derive(Debug, Clone)]
+pub struct Ledger {
+    budget: ExecutionBudget,
+    requests: u32,
+    tokens: u64,
+    unreported: bool,
+}
+
+impl Ledger {
+    pub fn new(budget: ExecutionBudget) -> Self {
+        Self {
+            budget,
+            requests: 0,
+            tokens: 0,
+            unreported: false,
+        }
+    }
+
+    /// §7.2: a ledger rebuilt from the requests the run recorded; the counters are the
+    /// run's own, so the ceiling is judged on what was sent.
+    pub fn with_spent(mut self, spent: Spending) -> Self {
+        self.requests = spent.requests;
+        self.tokens = spent.tokens;
+        self.unreported = spent.unreported > 0;
+        self
+    }
+
+    /// §7.2: `max_requests` is a hard ceiling, checked before a request is sent.
+    pub fn can_request(&self) -> bool {
+        self.requests < self.budget.max_requests
+    }
+
+    /// §3.6: either arm is spent, so the run ends with `BudgetExhausted` instead of
+    /// converging — the token arm can only be known after a reply, hence a query rather
+    /// than a pre-check.
+    pub fn exhausted(&self) -> bool {
+        self.budget.exhausted(self.requests, self.tokens)
+    }
+
+    pub fn requests(&self) -> u32 {
+        self.requests
+    }
+
+    pub fn tokens(&self) -> u64 {
+        self.tokens
+    }
+
+    /// §3.6: the requests left on top of the run's own floor (`4·m_eff·max_rounds + 1 +
+    /// min(3, m_eff−1)`). Adaptive growth spends from here and stops when it is empty.
+    pub fn reserve(&self, m_eff: usize) -> u32 {
+        let floor = request_floor(m_eff, self.budget.max_rounds);
+        self.budget
+            .max_requests
+            .saturating_sub(u32::try_from(floor).unwrap_or(u32::MAX))
+            .saturating_sub(self.requests)
+    }
+
+    /// §3.6/§7.2: the flags the ledger contributes. `budget_exhausted` reports the empty
+    /// expansion reserve, not the termination.
+    pub fn flags(&self, m_eff: usize) -> Vec<Flag> {
+        let mut flags = Vec::new();
+        if self.unreported {
+            flags.push(Flag::TokenUsageUnavailable);
+        }
+        if self.reserve(m_eff) == 0 {
+            flags.push(Flag::BudgetExhausted);
+        }
+        flags
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn budget() -> ExecutionBudget {
+        ExecutionBudget {
+            max_rounds: 3,
+            max_models: 3,
+            max_parallel_requests: 5,
+            max_requests: 59,
+            max_total_tokens: 200_000,
+            max_output_tokens: 4096,
+            run_timeout_seconds: 600,
+            request_timeout_seconds: 120,
+            connect_timeout_seconds: 10,
+        }
+    }
+
+    /// §14.1 test 16: the §3.6 budget table — three rounds of three models need 39 and are
+    /// recommended 59, four models need 52 and are recommended 72.
+    #[test]
+    fn test16_the_budget_table_matches_the_request_floor() {
+        assert_eq!(request_floor(3, 3), 39);
+        assert_eq!(request_floor(4, 3), 52);
+        assert_eq!(request_floor(3, 3) + 20, 59);
+        assert_eq!(request_floor(4, 3) + 20, 72);
+    }
+
+    /// §14.1 test 23 / §7.2: a provider that reported no usage is flagged once, and the
+    /// recorded counts are the ones the ceiling is judged on.
+    #[test]
+    fn an_unreporting_provider_is_flagged_and_the_ceiling_still_counts() {
+        let ledger = Ledger::new(ExecutionBudget {
+            max_requests: 40,
+            ..budget()
+        })
+        .with_spent(Spending {
+            requests: 40,
+            tokens: 1_800,
+            unreported: 2,
+        });
+        assert_eq!(ledger.requests(), 40);
+        assert_eq!(ledger.tokens(), 1_800);
+        assert_eq!(
+            ledger.flags(3),
+            [Flag::TokenUsageUnavailable, Flag::BudgetExhausted],
+            "the reserve is empty as well, and both are reported"
+        );
+        assert!(!ledger.can_request(), "40 of 40 requests are spent");
+
+        let reported = Ledger::new(budget()).with_spent(Spending {
+            requests: 1,
+            tokens: 140,
+            unreported: 0,
+        });
+        assert!(reported.flags(3).is_empty());
+    }
+
+    /// §3.6: the reserve is what is left over the run's own floor, and spending it reports
+    /// `budget_exhausted` without changing the termination.
+    #[test]
+    fn the_reserve_and_its_flag_are_counted_requests() {
+        let ledger = Ledger::new(ExecutionBudget {
+            max_requests: 40,
+            ..budget()
+        })
+        .with_spent(Spending {
+            requests: 39,
+            tokens: 100,
+            unreported: 0,
+        });
+        assert_eq!(ledger.reserve(3), 0);
+        assert_eq!(ledger.flags(3), [Flag::BudgetExhausted]);
+        assert!(ledger.can_request());
+
+        let roomy = Ledger::new(budget()).with_spent(Spending {
+            requests: 1,
+            tokens: 100,
+            unreported: 0,
+        });
+        assert_eq!(roomy.reserve(3), 19, "59 - 39 floor - 1 spent");
+        assert!(roomy.flags(3).is_empty());
+    }
+
+    /// §7.2: a ledger rebuilt from the run's rows judges the ceiling on what was recorded.
+    #[test]
+    fn a_rehydrated_ledger_judges_the_ceiling_on_the_recorded_spend() {
+        let spent = Spending {
+            requests: 40,
+            tokens: 900,
+            unreported: 0,
+        };
+        let ledger = Ledger::new(ExecutionBudget {
+            max_requests: 40,
+            ..budget()
+        })
+        .with_spent(spent);
+
+        assert_eq!((ledger.requests(), ledger.tokens()), (40, 900));
+        assert!(!ledger.can_request(), "40 of 40 requests are spent");
+        assert!(ledger.exhausted());
+    }
+
+    /// §3.6: the estimate counts UTF-8 bytes, so a Turkish letter costs more than an ASCII
+    /// one, and the prompt adds the framing.
+    #[test]
+    fn the_estimate_reads_bytes_and_adds_the_framing() {
+        assert_eq!(est_tokens(0), 8);
+        assert_eq!(est_tokens(3), 9);
+        assert_eq!(est_tokens(6), 10, "six bytes are two tokens, not three");
+        assert_eq!(est_tokens(7), 11, "and a partial byte still rounds up");
+    }
+}

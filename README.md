@@ -1,0 +1,140 @@
+# Converge
+
+Aynı görevi bir model portföyüne ürettirip adayları hakemlere puanlatan, uzlaşıyı ölçen ve
+gerekirse sentezleyerek tek bir sonuç döndüren çok modelli uzlaşma aracı. Her run SQLite'a
+yazılır; `replay` sonucu aynı kayıtlardan yeniden hesaplar, `runs resume` kesilen run'ı
+checkpoint'ten sürdürür.
+
+Normatif tasarım [`DESIGN.md`](DESIGN.md) (v1.3.26), görev listesi [`TASKS.md`](TASKS.md),
+işletim adımları [`RUNBOOK.md`](RUNBOOK.md), profil tohumlama
+[`PROFILE-SEEDING.md`](PROFILE-SEEDING.md). Bu README yalnızca giriş ve kullanımdır.
+
+## Durum (v0.1.0 MVP)
+
+Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
+
+| Alan | Durum |
+|---|---|
+| `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır |
+| Tur döngüsü: generation, review, kalite kapısı, revision/re-eval, convergence, sentez, fallback | çalışır |
+| Kayıt: 8 tablo, WAL, checkpoint, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
+| Sağlayıcı | yalnız `openai-compatible`; **yalnız `http://`** (TLS yığını MVP'de yok) |
+| Doğrulama | `code-compile`, `sandbox = "none"` (host) veya `"container"` (Docker) |
+| Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | repoda; gerçek endpoint/Docker olmadan ölçüm üretmez |
+
+MVP'de 4 crate vardır (DESIGN §6.2); orkestrasyon, değerlendirme, consensus, storage ve
+validator katmanları `converge-core` içinde modül olarak durur, v0.2'de ayrı crate'lere
+bölünür.
+
+## Depo düzeni
+
+```
+crates/converge-models/     Ortak veri modelleri, hata tipleri ve exit kodları
+crates/converge-providers/  openai-compatible istemci, mock provider, endpoint kuralları
+crates/converge-core/       Public API, tur döngüsü, karar katmanı, storage, validator'lar
+crates/converge-cli/        `converge` binary'si ve JSON raporları
+bench/phase0/               Phase 0 karar kapısı (benchmark, scorer, gate)
+migrations/                 SQLx migration'ları (şema §11.1)
+config/                     doğrulanmış örnek config: `config/converge.example.toml`
+docs/                       architecture, algorithms, providers
+```
+
+## Kurulum
+
+Rust 1.85 ve edition 2024 gerekir (`rust-toolchain.toml`). Depo kökünden:
+
+```bash
+cargo build --release
+target/release/converge --help
+```
+
+## Hızlı başlangıç
+
+1. Örnek portföyü kopyalayıp kendi endpoint'lerinizi yazın. Bölümler bütün olarak verilir,
+   verilmeyen bölüm varsayılanlarıyla gelir (§7.9/§10):
+
+```bash
+cp config/converge.example.toml converge.toml
+# endpoint, model ve family alanlarını kendi portföyünüze göre düzenleyin
+```
+
+Her model kendi `endpoint`'ini ve `family`'sini taşır; `id` portföy anahtarıdır, `model` tel
+üzerindeki addır (`api_key_env` verilirse anahtar ortamdan okunur). Config en az 3 enabled
+model ister (§10); `minimum_model_diversity` farklı `family` hedefidir ve sağlanamazsa run
+`reviewer_diversity_limited` bayrağıyla devam eder.
+
+2. Config'i §10 kurallarıyla doğrulayın, sonra bir görev koşturun (komutlar `converge.toml`
+   dosyasını çalışma dizininden okur; ayrı bir `--config` bayrağı yoktur):
+
+```bash
+converge validate converge.toml
+converge run --task "Olay raporunu üç paragrafta özetle." --max-rounds 3
+```
+
+`run` sonucu stdout'a JSON olarak yazar (`answer`, `final_candidate_id`,
+`selected_candidates`, `unresolved_issues` ve metrikler) ve `results` tablosuna kaydeder.
+Çıkış kodu `termination` alanından gelir (aşağıdaki tablo). `general.database` boşsa run
+diske hiçbir şey yazmaz (bellek içi SQLite); `runs list/show` ve `replay` bu durumda
+`general.database` ayarı olmadan çalışmaz.
+
+3. Kayıtları okuyun veya run'ı sürdürün:
+
+```bash
+converge runs list --limit 10
+converge runs show <run-id>
+converge replay <run-id> --diff      # kayıtlı snapshot'lardan yeniden hesaplar, istek harcamaz
+converge runs resume <run-id>        # kesilen run'ı current_round'dan sürdürür
+converge runs cancel <run-id>        # run'ı iptal işaretler; çalışan süreç faz geçişinde exit 7 ile biter
+```
+
+`Ctrl-C` graceful shutdown'dır: çalışan run `Cancelled` (exit 7) ile biter, WAL checkpoint
+edilir ve run `runs resume` ile sürdürülebilir.
+
+## Komutlar
+
+| Komut | Ne yapar |
+|---|---|
+| `converge run --task T` / `--file F` | Bir görevi portföyden geçirir; `--output`, `--task-type`, `--max-rounds` |
+| `converge replay <run-id>` | `--output` sonucu dosyaya yazar, `--diff` kayıttan farklı alanları basar |
+| `converge runs list` | En yeni run'lar (id, status, başlangıç, termination, kırpılmış görev) |
+| `converge runs show <run-id>` | `run_id`, `status`, `current_round`, `termination`, görev ve `result` tek JSON nesnesinde (`result` yoksa `null`) |
+| `converge runs resume <run-id>` | Kesilen run'ı checkpoint'ten sürdürür |
+| `converge runs cancel <run-id>` | Run'ı `cancelled` işaretler |
+| `converge validate [path]` | Config'i §10 kurallarıyla denetler (varsayılan `converge.toml`) |
+| `converge benchmark …` | Phase 0 karar kapısı ([`RUNBOOK.md`](RUNBOOK.md)) |
+| `converge dataset --dataset D --output DIR` | Genel JSONL veri kümesini koşar: satır başına bir görev, `runs.jsonl` + `report.md`; `--limit` |
+| `converge profile --runs R --output DIR` | Kapı artefaktından `profiles.json` tohumlar; `--arm` (varsayılan baseline kolu) |
+
+## Çıkış kodları (§9)
+
+| Kod | Anlam |
+|---|---|
+| 0 | `Converged`, `MaxRoundsReached` |
+| 1 | Genel hata (storage, provider, bilinmeyen run) |
+| 2 | Config doğrulama hatası |
+| 3 | `InsufficientCandidates` |
+| 4 | `QualityGateFailed`, `CriticalDisagreement` |
+| 5 | `BudgetExhausted`, `Timeout` |
+| 6 | `ReplayUnavailable` |
+| 7 | `Cancelled` |
+| 8 | `ReplayMismatch` |
+
+## Geliştirme
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+bash scripts/check-no-anyhow.sh          # kütüphane yüzeyinde anyhow yok (§6.3)
+python3 check_tasks_terms.py             # TASKS.md terimleri DESIGN.md'de tanımlı mı
+python3 check_design_symbols.py          # DESIGN uygulama notlarındaki adlar kodda var mı
+```
+
+Gerçek bir modele ihtiyaç duymayan testler `MockProvider` kullanır; benchmark koşusu,
+gerçek endpoint ve `code` görevleri için Docker ister.
+
+## Belgeler
+
+- [`docs/architecture.md`](docs/architecture.md) — katmanlar, tur döngüsü, kayıt, iptal/timeout
+- [`docs/algorithms.md`](docs/algorithms.md) — skorlar, sıralama, convergence, sentez, bütçe
+- [`docs/providers.md`](docs/providers.md) — `ModelProvider`, tel biçimi, retry/idempotency

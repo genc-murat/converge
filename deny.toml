@@ -1,0 +1,31 @@
+# cargo-deny configuration — license and supply-chain gate (§6.3, §12.4).
+# Run with `cargo deny check`; CI runs the same command in the `test` job.
+
+[graph]
+# Optional features can pull in extra dependencies, so check those too.
+all-features = true
+
+[advisories]
+version = 2
+yanked = "warn"
+# DESIGN §6.4 pins `chrono` for timestamps; replacing it with `time`/`jiff` is a
+# v0.2 decision, so this unmaintained advisory is deferred here.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is mandated by DESIGN §6.4 (DateTime<Utc> in every model)" },
+]
+
+[licenses]
+version = 2
+# Licenses present in today's tree. A new dependency under another license fails
+# the gate until that license has been reviewed and added here.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Unlicense"]
+# Workspace crates are unpublished (`publish = false`), so they need no license field.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace crates depend on each other by path only; they are never published.
+allow-wildcard-paths = true
+# §6.4: TLS goes through rustls, so an OpenSSL dependency is a regression.
+deny = [{ name = "openssl" }, { name = "openssl-sys" }]

@@ -1,0 +1,202 @@
+{
+ "code-0001": {
+  "off": "pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }",
+  "edge": "pub fn add(a: i32, b: i32) -> i32 { a + b.abs() }"
+ },
+ "code-0002": {
+  "off": "pub fn is_anagram(a: &str, b: &str) -> bool {\n    fn key(s: &str) -> Vec<char> {\n        let mut v: Vec<char> = s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect();\n        v.sort_unstable();\n        v.truncate(v.len().saturating_sub(1));\n        v\n    }\n    key(a) == key(b)\n}",
+  "edge": "pub fn is_anagram(a: &str, b: &str) -> bool {\n    fn key(s: &str) -> Vec<char> {\n        let mut v: Vec<char> = s.chars().filter(|c| c.is_alphabetic()).flat_map(|c| c.to_lowercase()).collect();\n        v.sort_unstable();\n        v\n    }\n    key(a) == key(b)\n}"
+ },
+ "code-0003": {
+  "off": "pub fn is_leap_year(year: u32) -> bool { year % 4 == 0 }",
+  "edge": "pub fn is_leap_year(year: u32) -> bool { year % 4 == 0 && year % 100 != 0 }"
+ },
+ "code-0004": {
+  "off": "pub fn is_even(n: i64) -> bool { n % 2 == 1 }",
+  "edge": "pub fn is_even(n: i64) -> bool { n > 0 && n % 2 == 0 }"
+ },
+ "code-0005": {
+  "off": "pub fn days_in_month(year: u32, month: u32) -> Option<u32> {\n    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;\n    match month {\n        1 | 3 | 5 | 7 | 8 | 10 => Some(31),\n        4 | 6 | 9 | 11 => Some(30),\n        2 if leap => Some(29),\n        2 => Some(28),\n        _ => None,\n    }\n}",
+  "edge": "pub fn days_in_month(_year: u32, month: u32) -> Option<u32> {\n    match month {\n        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),\n        4 | 6 | 9 | 11 => Some(30),\n        2 => Some(29),\n        _ => None,\n    }\n}"
+ },
+ "code-0006": {
+  "off": "pub fn roman_to_int(s: &str) -> Option<u32> {\n    fn value(c: char) -> u32 {\n        match c {\n            'I' => 1, 'V' => 5, 'X' => 10, 'L' => 50, 'C' => 100, 'D' => 500, 'M' => 1000,\n            _ => 0,\n        }\n    }\n    if s.is_empty() { return None; }\n    let chars: Vec<char> = s.chars().collect();\n    let mut total = 0u32;\n    for i in 0..chars.len() - 1 {\n        let v = value(chars[i]);\n        if v == 0 { return None; }\n        if value(chars[i + 1]) > v { total -= v; } else { total += v; }\n    }\n    Some(total)\n}",
+  "edge": "pub fn roman_to_int(s: &str) -> Option<u32> {\n    fn value(c: char) -> u32 {\n        match c {\n            'I' => 1, 'V' => 5, 'X' => 10, 'L' => 50, 'C' => 100, 'D' => 500, 'M' => 1000,\n            _ => 0,\n        }\n    }\n    let chars: Vec<char> = s.chars().collect();\n    let mut total = 0u32;\n    for (i, c) in chars.iter().enumerate() {\n        let v = value(*c);\n        if v == 0 { return None; }\n        match chars.get(i + 1) {\n            Some(next) if value(*next) > v => total -= v,\n            _ => total += v,\n        }\n    }\n    Some(total)\n}"
+ },
+ "code-0007": {
+  "off": "pub fn abs_diff(a: i32, b: i32) -> u32 { (a - b) as u32 }",
+  "edge": "pub fn abs_diff(a: i32, b: i32) -> u32 { (a.abs() - b.abs()).unsigned_abs() }"
+ },
+ "code-0008": {
+  "off": "pub fn format_cents(cents: i64) -> String {\n    let sign = if cents < 0 { \"-\" } else { \"\" };\n    let abs = cents.unsigned_abs();\n    let digits = (abs / 100).to_string();\n    let mut grouped = String::new();\n    for (i, c) in digits.chars().enumerate() {\n        if (digits.len() - i) % 3 == 0 { grouped.push(','); }\n        grouped.push(c);\n    }\n    format!(\"{sign}{grouped}.{:02}\", abs % 100)\n}",
+  "edge": "pub fn format_cents(cents: i64) -> String {\n    let sign = if cents < 0 { \"-\" } else { \"\" };\n    let abs = cents.unsigned_abs();\n    let digits = (abs / 100).to_string();\n    let mut grouped = String::new();\n    for (i, c) in digits.chars().enumerate() {\n        if i > 0 && (digits.len() - i) % 3 == 0 { grouped.push(','); }\n        grouped.push(c);\n    }\n    format!(\"{sign}{grouped}.{}\", abs % 100)\n}"
+ },
+ "code-0009": {
+  "off": "pub fn gcd(a: u32, b: u32) -> u32 {\n    let (mut a, mut b) = (a, b);\n    while b > 1 {\n        let t = b;\n        b = a % b;\n        a = t;\n    }\n    a\n}",
+  "edge": "pub fn gcd(a: u32, b: u32) -> u32 {\n    if a == 0 { return 0; }\n    let (mut a, mut b) = (a, b);\n    while b != 0 {\n        let t = b;\n        b = a % b;\n        a = t;\n    }\n    a\n}"
+ },
+ "code-0010": {
+  "off": "fn gcd(a: u32, b: u32) -> u32 {\n    if b == 0 { a } else { gcd(b, a % b) }\n}\n\npub fn lcm(a: u32, b: u32) -> u32 {\n    a * b / gcd(a, b)\n}",
+  "edge": "pub fn lcm(a: u32, b: u32) -> u32 {\n    fn gcd(a: u32, b: u32) -> u32 {\n        if b == 0 { a } else { gcd(b, a % b) }\n    }\n    if b == 0 { return a; }\n    a / gcd(a, b) * b\n}"
+ },
+ "code-0011": {
+  "off": "pub fn factorial(n: u32) -> u64 {\n    let mut acc = 1u64;\n    for i in 1..n { acc *= i as u64; }\n    acc\n}",
+  "edge": "pub fn factorial(n: u32) -> u64 {\n    if n == 0 { return 0; }\n    let mut acc = 1u64;\n    for i in 1..=n { acc *= i as u64; }\n    acc\n}"
+ },
+ "code-0012": {
+  "off": "pub fn fibonacci(n: u32) -> u64 {\n    if n < 2 { return n as u64; }\n    let (mut a, mut b) = (0u64, 1u64);\n    for _ in 2..n { let next = a + b; a = b; b = next; }\n    b\n}",
+  "edge": "pub fn fibonacci(n: u32) -> u64 {\n    if n <= 1 { return 0; }\n    let (mut a, mut b) = (0u64, 1u64);\n    for _ in 1..n { let next = a + b; a = b; b = next; }\n    b\n}"
+ },
+ "code-0013": {
+  "off": "pub fn is_prime(n: u64) -> bool {\n    if n < 2 { return false; }\n    let mut d = 2u64;\n    while d < n / 2 {\n        if n % d == 0 { return false; }\n        d += 1;\n    }\n    true\n}",
+  "edge": "pub fn is_prime(n: u64) -> bool { n % 2 != 0 }"
+ },
+ "code-0014": {
+  "off": "pub fn digit_sum(n: u64) -> u32 {\n    let mut n = n;\n    let mut sum = 0u32;\n    while n > 1 { sum += (n % 10) as u32; n /= 10; }\n    sum\n}",
+  "edge": "pub fn digit_sum(n: u64) -> u32 {\n    if n == 0 { return 1; }\n    let mut n = n;\n    let mut sum = 0u32;\n    while n > 0 { sum += (n % 10) as u32; n /= 10; }\n    sum\n}"
+ },
+ "code-0015": {
+  "off": "pub fn reverse_digits(n: u32) -> u32 {\n    let mut n = n;\n    let mut rev = 0u32;\n    while n > 9 { rev = rev * 10 + n % 10; n /= 10; }\n    rev\n}",
+  "edge": "pub fn reverse_digits(n: u32) -> u32 {\n    if n == 0 { return 1; }\n    let mut n = n;\n    let mut rev = 0u32;\n    while n > 0 { rev = rev * 10 + n % 10; n /= 10; }\n    rev\n}"
+ },
+ "code-0016": {
+  "off": "pub fn count_vowels(s: &str) -> usize {\n    s.chars().filter(|c| matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o')).count()\n}",
+  "edge": "pub fn count_vowels(s: &str) -> usize {\n    s.chars().filter(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u')).count()\n}"
+ },
+ "code-0017": {
+  "off": "pub fn reverse_words(s: &str) -> String {\n    s.split(' ').rev().collect::<Vec<_>>().join(\" \")\n}",
+  "edge": "pub fn reverse_words(s: &str) -> String {\n    let mut words: Vec<&str> = s.split_whitespace().collect();\n    words.reverse();\n    format!(\"{} \", words.join(\" \"))\n}"
+ },
+ "code-0018": {
+  "off": "pub fn is_palindrome(s: &str) -> bool {\n    let chars: Vec<char> = s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect();\n    for i in 0..(chars.len() / 2).saturating_sub(1) {\n        if chars[i] != chars[chars.len() - 1 - i] { return false; }\n    }\n    true\n}",
+  "edge": "pub fn is_palindrome(s: &str) -> bool {\n    let chars: Vec<char> = s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect();\n    if chars.is_empty() { return false; }\n    chars == chars.iter().rev().copied().collect::<Vec<_>>()\n}"
+ },
+ "code-0019": {
+  "off": "pub fn capitalize_words(s: &str) -> String {\n    s.split(' ')\n        .map(|w| {\n            let mut it = w.chars();\n            match it.next() {\n                Some(f) => f.to_uppercase().collect::<String>() + it.as_str().to_lowercase().as_str(),\n                None => String::new(),\n            }\n        })\n        .collect::<Vec<_>>()\n        .join(\" \")\n}",
+  "edge": "pub fn capitalize_words(s: &str) -> String {\n    s.split_whitespace()\n        .map(|w| {\n            let mut it = w.chars();\n            match it.next() {\n                Some(f) => f.to_uppercase().collect::<String>() + it.as_str(),\n                None => String::new(),\n            }\n        })\n        .collect::<Vec<_>>()\n        .join(\" \")\n}"
+ },
+ "code-0020": {
+  "off": "pub fn count_char(s: &str, c: char) -> usize {\n    s.matches(c).count().saturating_sub(1)\n}",
+  "edge": "pub fn count_char(s: &str, c: char) -> usize {\n    s.chars().filter(|x| x.to_ascii_lowercase() == c.to_ascii_lowercase()).count()\n}"
+ },
+ "code-0021": {
+  "off": "pub fn truncate(s: &str, max: usize) -> String {\n    s[..max.min(s.len())].to_string()\n}",
+  "edge": "pub fn truncate(s: &str, max: usize) -> String {\n    s.chars().take(max + 1).collect()\n}"
+ },
+ "code-0022": {
+  "off": "pub fn longest_word(s: &str) -> Option<String> {\n    s.split_whitespace()\n        .fold(None::<&str>, |best, w| match best {\n            Some(b) if b.chars().count() > w.chars().count() => Some(b),\n            _ => Some(w),\n        })\n        .map(str::to_string)\n}",
+  "edge": "pub fn longest_word(s: &str) -> Option<String> {\n    s.split_whitespace()\n        .fold(None::<&str>, |best, w| match best {\n            Some(b) if b.len() >= w.len() => Some(b),\n            _ => Some(w),\n        })\n        .map(str::to_string)\n}"
+ },
+ "code-0023": {
+  "off": "pub fn sum_slice(values: &[i64]) -> i64 {\n    values.iter().take(values.len().saturating_sub(1)).sum()\n}",
+  "edge": "pub fn sum_slice(values: &[i64]) -> i64 {\n    if values.is_empty() { return 1; }\n    values.iter().sum()\n}"
+ },
+ "code-0024": {
+  "off": "pub fn average(values: &[f64]) -> Option<f64> {\n    if values.is_empty() { return None; }\n    Some(values.iter().sum::<f64>() / (values.len() as f64 - 1.0))\n}",
+  "edge": "pub fn average(values: &[f64]) -> Option<f64> {\n    if values.is_empty() { return Some(0.0); }\n    Some(values.iter().sum::<f64>() / values.len() as f64)\n}"
+ },
+ "code-0025": {
+  "off": "pub fn max_value(values: &[i32]) -> Option<i32> {\n    values[..values.len().saturating_sub(1)].iter().copied().max()\n}",
+  "edge": "pub fn max_value(values: &[i32]) -> Option<i32> {\n    if values.is_empty() { return Some(0); }\n    values.iter().copied().max()\n}"
+ },
+ "code-0026": {
+  "off": "pub fn second_largest(values: &[i32]) -> Option<i32> {\n    let mut sorted = values.to_vec();\n    sorted.sort_unstable();\n    sorted.get(sorted.len().checked_sub(2)?).copied()\n}",
+  "edge": "pub fn second_largest(values: &[i32]) -> Option<i32> {\n    if values.len() < 2 { return values.first().copied(); }\n    let max = values.iter().copied().max()?;\n    values.iter().copied().filter(|v| *v < max).max()\n}"
+ },
+ "code-0027": {
+  "off": "pub fn dedup_sorted(values: &[i32]) -> Vec<i32> {\n    let mut out: Vec<i32> = Vec::new();\n    for w in values.windows(2) {\n        if w[0] != w[1] { out.push(w[1]); }\n    }\n    out\n}",
+  "edge": "pub fn dedup_sorted(values: &[i32]) -> Vec<i32> {\n    values.to_vec()\n}"
+ },
+ "code-0028": {
+  "off": "pub fn evens(values: &[i32]) -> Vec<i32> {\n    values.iter().copied().filter(|n| *n % 2 != 1).collect()\n}",
+  "edge": "pub fn evens(values: &[i32]) -> Vec<i32> {\n    values.iter().skip(1).copied().filter(|n| *n % 2 == 0).collect()\n}"
+ },
+ "code-0029": {
+  "off": "pub fn zip_sum(a: &[i32], b: &[i32]) -> Vec<i32> {\n    let n = a.len().max(b.len());\n    (0..n)\n        .map(|i| a.get(i).copied().unwrap_or(0) + b.get(i).copied().unwrap_or(0))\n        .collect()\n}",
+  "edge": "pub fn zip_sum(a: &[i32], b: &[i32]) -> Vec<i32> {\n    if a.is_empty() { return b.to_vec(); }\n    a.iter().zip(b.iter()).map(|(x, y)| x + y).collect()\n}"
+ },
+ "code-0030": {
+  "off": "pub fn parse_int(s: &str) -> Option<i64> {\n    s.parse().ok()\n}",
+  "edge": "pub fn parse_int(s: &str) -> Option<i64> {\n    Some(s.trim().parse().unwrap_or(0))\n}"
+ },
+ "code-0031": {
+  "off": "pub fn parse_range(s: &str) -> Option<(i32, i32)> {\n    let (a, b) = s.split_once('-')?;\n    if a.is_empty() || b.is_empty() { return None; }\n    let (start, end): (i32, i32) = (a.parse().ok()?, b.parse().ok()?);\n    (start < end).then_some((start, end))\n}",
+  "edge": "pub fn parse_range(s: &str) -> Option<(i32, i32)> {\n    let (a, b) = s.split_once('-')?;\n    if a.is_empty() || b.is_empty() { return None; }\n    Some((a.parse().ok()?, b.parse().ok()?))\n}"
+ },
+ "code-0032": {
+  "off": "pub fn word_counts(s: &str) -> std::collections::BTreeMap<String, usize> {\n    let mut counts = std::collections::BTreeMap::new();\n    for word in s.split(' ') {\n        *counts.entry(word.to_string()).or_insert(0) += 1;\n    }\n    counts\n}",
+  "edge": "pub fn word_counts(s: &str) -> std::collections::BTreeMap<String, usize> {\n    let mut counts = std::collections::BTreeMap::new();\n    for word in s.split_whitespace() {\n        *counts.entry(word.to_lowercase()).or_insert(0) += 1;\n    }\n    counts\n}"
+ },
+ "code-0033": {
+  "off": "pub fn most_common_word(s: &str) -> Option<String> {\n    let mut counts: Vec<(String, usize)> = Vec::new();\n    for word in s.split_whitespace() {\n        match counts.iter_mut().find(|(w, _)| w == word) {\n            Some(entry) => entry.1 += 1,\n            None => counts.push((word.to_string(), 1)),\n        }\n    }\n    counts\n        .into_iter()\n        .fold(None, |best: Option<(String, usize)>, entry| match best {\n            Some((_, b)) if b > entry.1 => best,\n            _ => Some(entry),\n        })\n        .map(|(w, _)| w)\n}",
+  "edge": "pub fn most_common_word(s: &str) -> Option<String> {\n    let mut counts: Vec<(String, usize)> = Vec::new();\n    for word in s.split_whitespace() {\n        match counts.iter_mut().find(|(w, _)| w == word) {\n            Some(entry) => entry.1 += 1,\n            None => counts.push((word.to_string(), 1)),\n        }\n    }\n    if counts.is_empty() { return Some(String::new()); }\n    counts\n        .into_iter()\n        .fold(None, |best: Option<(String, usize)>, entry| match best {\n            Some((_, b)) if b >= entry.1 => best,\n            _ => Some(entry),\n        })\n        .map(|(w, _)| w)\n}"
+ },
+ "code-0034": {
+  "off": "pub fn binary_search(sorted: &[i32], target: i32) -> Option<usize> {\n    sorted\n        .iter()\n        .take(sorted.len().saturating_sub(1))\n        .position(|v| *v == target)\n}",
+  "edge": "pub fn binary_search(sorted: &[i32], target: i32) -> Option<usize> {\n    sorted.iter().position(|v| *v == target).map(|i| i + 1)\n}"
+ },
+ "code-0035": {
+  "off": "pub fn insertion_sort(values: &mut Vec<i32>) {\n    for i in 1..values.len().saturating_sub(1) {\n        let mut j = i;\n        while j > 0 && values[j - 1] > values[j] {\n            values.swap(j - 1, j);\n            j -= 1;\n        }\n    }\n}",
+  "edge": "pub fn insertion_sort(values: &mut Vec<i32>) {\n    for i in 1..values.len() {\n        let mut j = i;\n        while j > 0 && values[j - 1] < values[j] {\n            values.swap(j - 1, j);\n            j -= 1;\n        }\n    }\n}"
+ },
+ "code-0036": {
+  "off": "pub fn merge_sorted(a: &[i32], b: &[i32]) -> Vec<i32> {\n    let mut out = Vec::with_capacity(a.len() + b.len());\n    let (mut i, mut j) = (0usize, 0usize);\n    while i < a.len() && j < b.len() {\n        if a[i] <= b[j] { out.push(a[i]); i += 1; } else { out.push(b[j]); j += 1; }\n    }\n    out.extend_from_slice(&b[j..]);\n    out\n}",
+  "edge": "pub fn merge_sorted(a: &[i32], b: &[i32]) -> Vec<i32> {\n    let mut out = Vec::with_capacity(a.len() + b.len());\n    let (mut i, mut j) = (0usize, 0usize);\n    while i < a.len() && j < b.len() {\n        if a[i] <= b[j] { out.push(a[i]); i += 1; } else { out.push(b[j]); j += 1; }\n    }\n    out.extend_from_slice(&a[i..]);\n    out\n}"
+ },
+ "code-0037": {
+  "off": "pub fn rotate_left(values: &[i32], n: usize) -> Vec<i32> {\n    let mut out = values[n..].to_vec();\n    out.extend_from_slice(&values[..n]);\n    out\n}",
+  "edge": "pub fn rotate_left(values: &[i32], n: usize) -> Vec<i32> {\n    if values.is_empty() { return Vec::new(); }\n    let k = n % values.len();\n    let mut out = values[values.len() - k..].to_vec();\n    out.extend_from_slice(&values[..values.len() - k]);\n    out\n}"
+ },
+ "code-0038": {
+  "off": "pub fn chunk(values: &[i32], size: usize) -> Vec<Vec<i32>> {\n    if size > values.len() { return Vec::new(); }\n    values.chunks(size).map(<[i32]>::to_vec).collect()\n}",
+  "edge": "pub fn chunk(values: &[i32], size: usize) -> Vec<Vec<i32>> {\n    values.chunks_exact(size).map(<[i32]>::to_vec).collect()\n}"
+ },
+ "code-0039": {
+  "off": "pub fn hamming_distance(a: &str, b: &str) -> Option<usize> {\n    Some(a.chars().zip(b.chars()).filter(|(x, y)| x != y).count())\n}",
+  "edge": "pub fn hamming_distance(a: &str, b: &str) -> Option<usize> {\n    if a.chars().count() != b.chars().count() { return None; }\n    Some(a.chars().zip(b.chars()).filter(|(x, y)| x == y).count())\n}"
+ },
+ "code-0040": {
+  "off": "pub fn caesar_shift(s: &str, shift: u8) -> String {\n    s.chars()\n        .map(|c| {\n            if !c.is_ascii_alphabetic() { return c; }\n            (c as u8 + shift % 26) as char\n        })\n        .collect()\n}",
+  "edge": "pub fn caesar_shift(s: &str, shift: u8) -> String {\n    s.chars()\n        .map(|c| {\n            if !c.is_ascii_alphabetic() { return c; }\n            (b'a' + (c.to_ascii_lowercase() as u8 - b'a' + shift % 26) % 26) as char\n        })\n        .collect()\n}"
+ },
+ "code-0041": {
+  "off": "pub fn run_length_encode(s: &str) -> String {\n    let mut out = String::new();\n    let mut chars = s.chars().peekable();\n    while let Some(c) = chars.next() {\n        let mut count = 1;\n        while chars.peek() == Some(&c) { chars.next(); count += 1; }\n        if count > 1 {\n            out.push(c);\n            out.push_str(&count.to_string());\n        }\n    }\n    out\n}",
+  "edge": "pub fn run_length_encode(s: &str) -> String {\n    let mut out = String::new();\n    let mut chars = s.chars().peekable();\n    while let Some(c) = chars.next() {\n        let mut count = 1;\n        while chars.peek() == Some(&c) { chars.next(); count += 1; }\n        out.push(c);\n        out.push_str(&(count + 1).to_string());\n    }\n    out\n}"
+ },
+ "code-0042": {
+  "off": "pub fn run_length_decode(s: &str) -> Option<String> {\n    let mut out = String::new();\n    let mut chars = s.chars().peekable();\n    while let Some(c) = chars.next() {\n        if c.is_ascii_digit() { return None; }\n        let mut digits = String::new();\n        while chars.peek().is_some_and(char::is_ascii_digit) { digits.push(chars.next()?); }\n        let count: usize = digits.parse().ok()?;\n        out.extend(std::iter::repeat_n(c, count.saturating_sub(1)));\n    }\n    Some(out)\n}",
+  "edge": "pub fn run_length_decode(s: &str) -> Option<String> {\n    if s.is_empty() { return None; }\n    let mut out = String::new();\n    let mut chars = s.chars().peekable();\n    while let Some(c) = chars.next() {\n        if c.is_ascii_digit() { return None; }\n        let mut digits = String::new();\n        while chars.peek().is_some_and(char::is_ascii_digit) { digits.push(chars.next()?); }\n        let count: usize = digits.parse().ok()?;\n        out.extend(std::iter::repeat_n(c, count));\n    }\n    Some(out)\n}"
+ },
+ "code-0043": {
+  "off": "pub fn hex_to_rgb(s: &str) -> Option<(u8, u8, u8)> {\n    let hex = s.strip_prefix('#')?;\n    if hex.len() != 6 { return None; }\n    let channel = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();\n    Some((channel(1)?, channel(3)?, channel(5)?))\n}",
+  "edge": "pub fn hex_to_rgb(s: &str) -> Option<(u8, u8, u8)> {\n    let hex = s.strip_prefix('#')?;\n    if hex.len() != 6 { return None; }\n    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0);\n    Some((channel(0), channel(2), channel(4)))\n}"
+ },
+ "code-0044": {
+  "off": "pub fn is_valid_ipv4(s: &str) -> bool {\n    let octets: Vec<&str> = s.split('.').collect();\n    octets.len() == 4\n        && octets.iter().all(|o| {\n            !o.is_empty()\n                && o.len() < 3\n                && o.bytes().all(|b| b.is_ascii_digit())\n                && (*o == \"0\" || !o.starts_with('0'))\n                && o.parse::<u16>().is_ok_and(|v| v <= 255)\n        })\n}",
+  "edge": "pub fn is_valid_ipv4(s: &str) -> bool {\n    let octets: Vec<&str> = s.split('.').collect();\n    octets.len() == 4\n        && octets.iter().all(|o| {\n            !o.is_empty()\n                && o.len() <= 3\n                && o.bytes().all(|b| b.is_ascii_digit())\n                && o.parse::<u16>().is_ok_and(|v| v <= 255)\n        })\n}"
+ },
+ "code-0045": {
+  "off": "pub fn slugify(s: &str) -> String {\n    let mut out = String::new();\n    for c in s.chars() {\n        if c.is_alphanumeric() {\n            out.extend(c.to_lowercase());\n        } else if !out.ends_with('-') {\n            out.push('-');\n        }\n    }\n    out.trim_end_matches('-').to_string()\n}",
+  "edge": "pub fn slugify(s: &str) -> String {\n    let mut out = String::new();\n    for c in s.chars() {\n        if c.is_alphanumeric() {\n            out.extend(c.to_lowercase());\n        } else {\n            out.push('-');\n        }\n    }\n    out.trim_matches('-').to_string()\n}"
+ },
+ "code-0046": {
+  "off": "pub fn normalize_spaces(s: &str) -> String {\n    s.split_whitespace().collect::<Vec<_>>().join(\" \") + if s.starts_with(char::is_whitespace) { \" \" } else { \"\" }\n}",
+  "edge": "pub fn normalize_spaces(s: &str) -> String {\n    s.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(\" \")\n}"
+ },
+ "code-0047": {
+  "off": "pub fn strip_prefix_ci(s: &str, prefix: &str) -> Option<String> {\n    s.strip_prefix(prefix).map(str::to_string)\n}",
+  "edge": "pub fn strip_prefix_ci(s: &str, prefix: &str) -> Option<String> {\n    if !s[..prefix.len()].eq_ignore_ascii_case(prefix) { return None; }\n    Some(s[prefix.len()..].to_string())\n}"
+ },
+ "code-0048": {
+  "off": "pub fn median(values: &[i32]) -> Option<f64> {\n    if values.is_empty() { return None; }\n    let mut v = values.to_vec();\n    v.sort_unstable();\n    let mid = v.len() / 2;\n    Some(if v.len() % 2 == 1 { v[mid] as f64 } else { ((v[mid - 1] + v[mid]) / 2) as f64 })\n}",
+  "edge": "pub fn median(values: &[i32]) -> Option<f64> {\n    if values.is_empty() { return None; }\n    let mut v = values.to_vec();\n    v.sort_unstable();\n    Some(v[v.len() / 2] as f64)\n}"
+ },
+ "code-0049": {
+  "off": "pub fn transpose(matrix: &[Vec<i32>]) -> Vec<Vec<i32>> {\n    if matrix.is_empty() { return Vec::new(); }\n    let width = matrix[0].len();\n    (0..width).map(|j| matrix.iter().map(|row| row[j]).collect()).collect()\n}",
+  "edge": "pub fn transpose(matrix: &[Vec<i32>]) -> Vec<Vec<i32>> {\n    let width = matrix.iter().map(Vec::len).max().unwrap_or(0);\n    (0..width)\n        .map(|j| matrix.iter().map(|row| row.get(j).copied().unwrap_or(1)).collect())\n        .collect()\n}"
+ },
+ "code-0050": {
+  "off": "pub fn duration_to_seconds(s: &str) -> Option<u64> {\n    if s.is_empty() { return None; }\n    let mut total = 0u64;\n    let mut digits = String::new();\n    let mut last: i32 = -1;\n    for c in s.chars() {\n        match c {\n            '0'..='9' => digits.push(c),\n            'h' | 'm' | 's' => {\n                let n: u64 = digits.parse().ok()?;\n                digits.clear();\n                let unit = match c { 'h' => 0, 'm' => 1, _ => 2 };\n                if unit < last { return None; }\n                last = unit;\n                total += n * match unit { 0 => 3600, 1 => 60, _ => 1 };\n            }\n            _ => return None,\n        }\n    }\n    if !digits.is_empty() { return None; }\n    Some(total)\n}",
+  "edge": "pub fn duration_to_seconds(s: &str) -> Option<u64> {\n    if s.is_empty() { return None; }\n    let mut total = 0u64;\n    let mut digits = String::new();\n    let mut last: i32 = -1;\n    for c in s.chars() {\n        match c {\n            '0'..='9' => digits.push(c),\n            'h' | 'm' | 's' => {\n                let n: u64 = digits.parse().ok()?;\n                digits.clear();\n                let unit = match c { 'h' => 0, 'm' => 1, _ => 2 };\n                if unit <= last { return None; }\n                last = unit;\n                total += n * match unit { 0 => 3600, 1 => 60, _ => 1 };\n            }\n            _ => return None,\n        }\n    }\n    Some(total)\n}"
+ }
+}

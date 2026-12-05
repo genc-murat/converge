@@ -1,0 +1,4 @@
+[toolchain]
+# §6.1 / §6.3: the workspace targets stable with MSRV 1.85 (edition 2024).
+channel = "stable"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,402 @@
+//! `converge` binary: the §9 command tree.
+//!
+//! `benchmark` is the Phase 0 gate (§15.1) and is wired to the gate crate so CI runs the
+//! same binary. `run`, `replay` and `runs cancel` go through the §13 library surface,
+//! `runs list`/`runs show` read the §11.1 records directly (history spends no request, so no
+//! provider is built), `validate` through the §10 rules; `runs resume` is the last command of
+//! the tree `P5-01` asks for and reports that its body lands with `P6-01`.
+
+mod report;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{ArgGroup, Args, Parser, Subcommand};
+use converge_bench_phase0::cli::BenchmarkArgs;
+use converge_core::models::{BudgetOverrides, ConvergeError, ExitCode as ConvergeExit, Task};
+use converge_core::{Config, Converge, parse_task_type, storage, task_from_file};
+use serde::Serialize;
+use uuid::Uuid;
+
+/// §9: the config both `run` and `validate` read when no path is given.
+const CONFIG_PATH: &str = "converge.toml";
+
+#[derive(Debug, Parser)]
+#[command(name = "converge", version, about = "Multi-model consensus runner")]
+enum Cli {
+    /// Run one task through the portfolio.
+    Run(RunArgs),
+    /// Recompute a finished run's decisions from its snapshots (§11.5).
+    Replay {
+        run_id: String,
+        /// Write the recomputed result here instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Also print the fields that differ from the recorded result.
+        #[arg(long)]
+        diff: bool,
+    },
+    /// Inspect or stop recorded runs (§11.4).
+    Runs {
+        #[command(subcommand)]
+        command: RunsCommand,
+    },
+    /// Check a TOML config file against the §10 rules.
+    Validate {
+        /// Defaults to the standard config path.
+        path: Option<PathBuf>,
+    },
+    /// Phase 0 decision gate (§15.1): run arms, build matrix.json, evaluate gate.
+    Benchmark(Box<BenchmarkArgs>),
+    /// Run a general JSONL dataset and write its report (§15.1.9).
+    Dataset(DatasetRunArgs),
+    /// Seed model profiles from golden-task artifacts (§3.1, PROFILE-SEEDING.md).
+    Profile(ProfileSeedArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("input").required(true).args(["task", "file"])))]
+struct RunArgs {
+    /// Task prompt.
+    #[arg(long)]
+    task: Option<String>,
+    /// TOML task file (§9) instead of `--task`.
+    #[arg(long)]
+    file: Option<PathBuf>,
+    /// Write the result JSON here instead of stdout.
+    #[arg(long)]
+    output: Option<PathBuf>,
+    #[arg(long, value_name = "TYPE")]
+    task_type: Option<String>,
+    #[arg(long)]
+    max_rounds: Option<u8>,
+}
+
+#[derive(Debug, Subcommand)]
+enum RunsCommand {
+    /// Recorded runs, newest first.
+    List {
+        /// How many rows to print.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// One run's record as JSON (§11.1, §14.2).
+    Show { run_id: String },
+    /// Continue an interrupted run.
+    Resume { run_id: String },
+    /// Mark a run cancelled (§11.4).
+    Cancel { run_id: String },
+}
+
+#[derive(Debug, Args)]
+struct DatasetRunArgs {
+    /// JSONL dataset: one `{task_id, prompt, task_type?, expected_output?}` per line.
+    #[arg(long)]
+    dataset: PathBuf,
+    /// Output directory for `runs.jsonl` and `report.md`.
+    #[arg(long)]
+    output: PathBuf,
+    /// Run at most this many tasks, in file order.
+    #[arg(long)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+struct ProfileSeedArgs {
+    /// The gate's `runs.jsonl`: one row per task × seed × arm with candidate scores.
+    #[arg(long)]
+    runs: PathBuf,
+    /// Output directory for `profiles.json`.
+    #[arg(long)]
+    output: PathBuf,
+    /// Arm to seed from (PROFILE-SEEDING.md §4).
+    #[arg(long, default_value = converge_core::seeding::BASELINE_ARM)]
+    arm: String,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    converge_core::observability::init_tracing();
+
+    match Cli::parse() {
+        Cli::Benchmark(args) => ExitCode::from(converge_bench_phase0::execute(*args).await),
+        Cli::Dataset(args) => match dataset_run(args).await {
+            Ok(code) => code,
+            Err(error) => report::fail(&error),
+        },
+        Cli::Profile(args) => match profile_seed(args) {
+            Ok(code) => code,
+            Err(error) => report::fail(&error),
+        },
+        Cli::Run(args) => match run(args).await {
+            Ok(code) => code,
+            Err(error) => report::fail(&error),
+        },
+        Cli::Replay {
+            run_id,
+            output,
+            diff,
+        } => match replay(run_id, output, diff).await {
+            Ok(code) => code,
+            Err(error) => report::fail(&error),
+        },
+        Cli::Runs { command } => match command {
+            RunsCommand::Cancel { run_id } => match cancel(run_id).await {
+                Ok(code) => code,
+                Err(error) => report::fail(&error),
+            },
+            RunsCommand::List { limit } => match runs_list(limit).await {
+                Ok(code) => code,
+                Err(error) => report::fail(&error),
+            },
+            RunsCommand::Show { run_id } => match runs_show(run_id).await {
+                Ok(code) => code,
+                Err(error) => report::fail(&error),
+            },
+            RunsCommand::Resume { run_id } => match resume(run_id).await {
+                Ok(code) => code,
+                Err(error) => report::fail(&error),
+            },
+        },
+        Cli::Validate { path } => {
+            let path = path.unwrap_or_else(|| PathBuf::from(CONFIG_PATH));
+            match Config::from_file(&path) {
+                Ok(config) => {
+                    println!(
+                        "ok: {} ({} models, {} enabled)",
+                        path.display(),
+                        config.models.len(),
+                        config.enabled_models().count()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(error) => report::fail(&error),
+            }
+        }
+    }
+}
+
+/// §9 `run`: the task from `--task` or `--file`, the config from the standard path, and the
+/// result written to stdout or `--output`. The exit code is the termination's (§9 table),
+/// so a quality-gate veto still writes its result and exits 4.
+async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
+    let mut task = match (&args.task, &args.file) {
+        (Some(prompt), _) => Task::new(prompt.clone()),
+        (None, Some(path)) => task_from_file(path)?,
+        (None, None) => {
+            return Err(ConvergeError::Config(
+                "one of --task or --file is required".to_string(),
+            ));
+        }
+    };
+    if let Some(name) = &args.task_type {
+        task.task_type = parse_task_type(name)?;
+    }
+    if let Some(rounds) = args.max_rounds {
+        // §7.2: the CLI value wins over the task file, field by field.
+        task.budget = Some(BudgetOverrides {
+            max_rounds: Some(rounds),
+            ..task.budget.take().unwrap_or_default()
+        });
+    }
+
+    let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
+    install_shutdown(&converge);
+    let result = converge.execute(task).await?;
+    let json = serde_json::to_string_pretty(&result)
+        .map_err(|err| ConvergeError::Storage(format!("cannot write the result: {err}")))?;
+    match &args.output {
+        Some(path) => std::fs::write(path, format!("{json}\n")).map_err(|err| {
+            ConvergeError::Storage(format!("cannot write {}: {err}", path.display()))
+        })?,
+        None => println!("{json}"),
+    }
+    Ok(ExitCode::from(result.termination.exit_code().as_i32() as u8))
+}
+
+/// §15.1.9: the general dataset path — every task once, then `runs.jsonl` and
+/// `report.md`. A run's own termination is part of the report, so the batch exits 0
+/// unless it could not run at all.
+async fn dataset_run(args: DatasetRunArgs) -> Result<ExitCode, ConvergeError> {
+    let tasks = converge_core::dataset::load(&args.dataset)?;
+    let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
+    install_shutdown(&converge);
+    let records = converge.run_dataset(&tasks, args.limit).await?;
+    converge_core::dataset::write(&args.output, &records)?;
+    let successful = records.iter().filter(|record| record.success()).count();
+    println!(
+        "ok: {} run, {} başarılı, çıktı {}",
+        records.len(),
+        successful,
+        args.output.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// §3.1 / PROFILE-SEEDING.md: the artifacts are the only source and seeding spends
+/// no request — it needs no provider, so it never builds one.
+fn profile_seed(args: ProfileSeedArgs) -> Result<ExitCode, ConvergeError> {
+    let seeding = converge_core::seeding::seed_from_runs(&args.runs, &args.arm)?;
+    seeding.write(&args.output)?;
+    println!(
+        "ok: {} model, {} gözlem, {} yinelenen atlandı, çıktı {}",
+        seeding.profiles.len(),
+        seeding.observations,
+        seeding.skipped_duplicates,
+        args.output.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// §9/§12.1 `runs resume`: the round loop continues from `runs.current_round` over the rows the
+/// interrupted run already wrote. A completed run answers from its recorded result, a cancelled
+/// one is refused — both without spending a request.
+async fn resume(run_id: String) -> Result<ExitCode, ConvergeError> {
+    let run_id = parse_run_id(&run_id)?;
+    let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
+    install_shutdown(&converge);
+    let result = converge.resume(run_id).await?;
+    let json = serde_json::to_string_pretty(&result)
+        .map_err(|err| ConvergeError::Storage(format!("cannot write the result: {err}")))?;
+    println!("{json}");
+    Ok(ExitCode::from(result.termination.exit_code().as_i32() as u8))
+}
+
+/// §12.4: Ctrl-C asks the engine to stop at its next phase transition, so the run keeps a
+/// checkpoint `runs resume` can continue from instead of dying mid-round.
+fn install_shutdown(converge: &Arc<Converge>) {
+    let converge = Arc::clone(converge);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!(
+                "interrupted: stopping after the current phase (resume with `converge runs resume`)"
+            );
+            converge.shutdown();
+        }
+    });
+}
+
+/// §9 `replay`: the result recomputed from the run's snapshots and recorded replies. The
+/// recorded result is compared field by field, so a mismatch is exit 8 and `--diff` writes
+/// the differing fields instead of the JSON error envelope.
+async fn replay(
+    run_id: String,
+    output: Option<PathBuf>,
+    diff: bool,
+) -> Result<ExitCode, ConvergeError> {
+    let run_id = parse_run_id(&run_id)?;
+    let converge = Converge::from_file(CONFIG_PATH).await?;
+    let result = match converge.replay(run_id).await {
+        Ok(result) => result,
+        Err(ConvergeError::ReplayMismatch(message)) if diff => {
+            println!("{message}");
+            return Ok(ExitCode::from(ConvergeExit::ReplayMismatch.as_i32() as u8));
+        }
+        Err(error) => return Err(error),
+    };
+    let json = serde_json::to_string_pretty(&result)
+        .map_err(|err| ConvergeError::Storage(format!("cannot write the result: {err}")))?;
+    match &output {
+        Some(path) => std::fs::write(path, format!("{json}\n")).map_err(|err| {
+            ConvergeError::Storage(format!("cannot write {}: {err}", path.display()))
+        })?,
+        None => println!("{json}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// §9 `runs list`: the §11.1 history, newest first. Reading it spends no request, so the
+/// provider is never built — only the database is opened.
+async fn runs_list(limit: u32) -> Result<ExitCode, ConvergeError> {
+    let pool = storage::open(history_database()?).await?;
+    let runs = storage::recent_runs(&pool, i64::from(limit)).await?;
+    if runs.is_empty() {
+        println!("no runs recorded");
+    }
+    for run in runs {
+        println!(
+            "{}  {:<10}  {}  {:<18}  {}",
+            run.id,
+            name(&run.status),
+            run.started_at.to_rfc3339(),
+            run.termination.as_ref().map_or("-".to_string(), name),
+            prompt_line(&run.prompt),
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// §9 `runs show`: the run's record as JSON. The `results` row carries `answer`,
+/// `final_candidate_id`, `selected_candidates` and `unresolved_issues` (§14.2's inputs); a run
+/// that produced no result (cancelled, failed) has `null` there.
+async fn runs_show(run_id: String) -> Result<ExitCode, ConvergeError> {
+    let run_id = parse_run_id(&run_id)?;
+    let pool = storage::open(history_database()?).await?;
+    let Some(run) = storage::load_summary(&pool, run_id).await? else {
+        return Err(ConvergeError::Storage(format!("run {run_id} not found")));
+    };
+    let result = storage::load_result(&pool, run_id).await?;
+    let record = serde_json::json!({
+        "run_id": run.id,
+        "status": run.status,
+        "current_round": run.current_round,
+        "started_at": run.started_at,
+        "termination": run.termination,
+        "task": { "id": run.task_id, "prompt": run.prompt },
+        "result": result,
+    });
+    let json = serde_json::to_string_pretty(&record)
+        .map_err(|err| ConvergeError::Storage(format!("cannot write the run: {err}")))?;
+    println!("{json}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// §10 rule 20: the history lives in the `general.database` file; with persistence off
+/// nothing is recorded, so there is nothing to list.
+fn history_database() -> Result<std::path::PathBuf, ConvergeError> {
+    let config = Config::from_file(CONFIG_PATH)?;
+    config.general.database.ok_or_else(|| {
+        ConvergeError::Storage(
+            "`runs` needs a database; with persistence off nothing is recorded".to_string(),
+        )
+    })
+}
+
+/// §7.1: the snake_case name the database and the JSON forms carry.
+fn name(value: &impl Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => "?".to_string(),
+    }
+}
+
+/// The prompt on one line: the history is a table, not the task text.
+fn prompt_line(prompt: &str) -> String {
+    let line = prompt.replace('\n', " ");
+    if line.chars().count() <= 60 {
+        return line;
+    }
+    format!("{}…", line.chars().take(60).collect::<String>())
+}
+
+/// §9 `runs cancel`: one write of `runs.status`; no signal reaches the other process, which
+/// polls that column at a phase transition. Without a database (§10 rule 20) there is no run
+/// record to flip, so the command refuses instead of opening a throwaway one.
+async fn cancel(run_id: String) -> Result<ExitCode, ConvergeError> {
+    let run_id = parse_run_id(&run_id)?;
+    let config = Config::from_file(CONFIG_PATH)?;
+    if !Converge::cancel_at(config, run_id).await? {
+        return Err(ConvergeError::Storage(format!(
+            "run {run_id} is not running (already finished or unknown)"
+        )));
+    }
+    println!("cancelled {run_id}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The run id as typed on the command line.
+fn parse_run_id(run_id: &str) -> Result<Uuid, ConvergeError> {
+    Uuid::parse_str(run_id)
+        .map_err(|err| ConvergeError::Config(format!("`{run_id}` is not a run id: {err}")))
+}

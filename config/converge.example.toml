@@ -1,0 +1,41 @@
+# Örnek portföy (DESIGN §7.9/§10). Kopyalayıp kendi endpoint'lerinizi yazın:
+#   cp config/converge.example.toml converge.toml
+# Bölümler bütün olarak verilir; verilmeyen bölüm varsayılanlarıyla gelir.
+
+[general]
+default_strategy = "adaptive"
+default_consensus = "hybrid"
+database = "~/.local/share/converge/converge.db"
+seed = 42
+temperature = 0.2
+# profile_file = "profiles.json"   # converge profile çıktısı (§3.1); yoksa soğuk başlangıç
+
+[[models]]
+id = "qwen"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8000/v1"
+model = "Qwen/Qwen3-4B-Instruct-2507"
+family = "qwen"
+context_window = 32768
+enabled = true
+max_concurrency = 2
+
+[[models]]
+id = "gemma"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8001/v1"
+model = "google/gemma-3-4b-it"
+family = "gemma"
+context_window = 32768
+enabled = true
+max_concurrency = 2
+
+[[models]]
+id = "phi"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8002/v1"
+model = "microsoft/Phi-4-mini-instruct"
+family = "phi"
+context_window = 32768
+enabled = true
+max_concurrency = 2

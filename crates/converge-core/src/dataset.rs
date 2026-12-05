@@ -1,0 +1,422 @@
+//! The production dataset path (§15.1.9): a general JSONL dataset, one record per
+//! task and the §14.2 report.
+//!
+//! This is **not** the Phase 0 gate: `bench/phase0` measures the gate (§15.1) and
+//! keeps its own artifacts. Here the engine runs every task once and writes the two
+//! files the metrics are read from — `runs.jsonl` (one [`DatasetRecord`] per task)
+//! and `report.md` ([`report`]). The metrics are computed from the consensus
+//! results, so they cannot be produced without the review and consensus layers
+//! (§14.2). Golden-task seeding reads the Phase 0 arm-A artifacts instead
+//! ([`crate::seeding`]) — the two paths stay separate.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use converge_models::ConvergeError;
+use converge_models::consensus::{ConsensusResult, Flag};
+use converge_models::run::TerminationReason;
+use converge_models::task::{Task, TaskType};
+
+use crate::api::{Converge, parse_task_type};
+
+/// One line of the dataset: the task plus the golden answer when there is one.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DatasetTask {
+    pub task_id: String,
+    pub prompt: String,
+    /// A §9 task type name; absent means `general`.
+    pub task_type: Option<String>,
+    /// The golden answer, used for `Consensus Accuracy` (§14.2).
+    pub expected_output: Option<String>,
+}
+
+impl DatasetTask {
+    fn to_task(&self) -> Result<Task, ConvergeError> {
+        let mut task = Task::new(self.prompt.clone());
+        task.task_type = match &self.task_type {
+            Some(name) => parse_task_type(name)?,
+            None => TaskType::General,
+        };
+        task.expected_output = self.expected_output.clone();
+        Ok(task)
+    }
+}
+
+/// Reads the dataset: one JSON task per line, blank lines skipped. A repeated
+/// `task_id`, an empty prompt or an empty file is a config error (§10), because the
+/// report is keyed by task and would otherwise count the same task twice.
+pub fn load(path: impl AsRef<Path>) -> Result<Vec<DatasetTask>, ConvergeError> {
+    let path = path.as_ref();
+    let text = fs::read_to_string(path)
+        .map_err(|err| ConvergeError::Config(format!("dataset `{}`: {err}", path.display())))?;
+    let mut tasks = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let task: DatasetTask = serde_json::from_str(line).map_err(|err| {
+            ConvergeError::Config(format!(
+                "dataset `{}` line {}: {err}",
+                path.display(),
+                index + 1
+            ))
+        })?;
+        if task.prompt.trim().is_empty() {
+            return Err(ConvergeError::Config(format!(
+                "dataset `{}` line {}: empty prompt",
+                path.display(),
+                index + 1
+            )));
+        }
+        if !seen.insert(task.task_id.clone()) {
+            return Err(ConvergeError::Config(format!(
+                "dataset `{}` line {}: repeated task id `{}`",
+                path.display(),
+                index + 1,
+                task.task_id
+            )));
+        }
+        tasks.push(task);
+    }
+    if tasks.is_empty() {
+        return Err(ConvergeError::Config(format!(
+            "dataset `{}`: no tasks",
+            path.display()
+        )));
+    }
+    Ok(tasks)
+}
+
+/// One task's outcome, the row `runs.jsonl` stores and the report reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatasetRecord {
+    pub task_id: String,
+    pub run_id: Uuid,
+    pub answer: String,
+    pub termination: TerminationReason,
+    pub quality_score: f64,
+    pub consensus_score: f64,
+    pub rater_agreement: f64,
+    pub rounds: u8,
+    pub flags: Vec<Flag>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub latency_ms: u64,
+    pub expected_output: Option<String>,
+    /// `Some` only when the dataset carries a golden answer: the answer matched it.
+    pub expected_match: Option<bool>,
+}
+
+impl DatasetRecord {
+    /// §14.2 `Task Success Rate`: the run settled or reached the round cap. A run
+    /// that timed out, ran out of budget or was cancelled is not a success.
+    pub fn success(&self) -> bool {
+        matches!(
+            self.termination,
+            TerminationReason::Converged | TerminationReason::MaxRoundsReached
+        )
+    }
+
+    fn from_result(
+        task: &DatasetTask,
+        result: &ConsensusResult,
+        input_tokens: u64,
+        output_tokens: u64,
+        latency_ms: u64,
+    ) -> Self {
+        let expected_match = task
+            .expected_output
+            .as_ref()
+            .map(|expected| result.answer.trim() == expected.trim());
+        Self {
+            task_id: task.task_id.clone(),
+            run_id: result.run_id,
+            answer: result.answer.clone(),
+            termination: result.termination,
+            quality_score: result.quality_score,
+            consensus_score: result.consensus_score,
+            rater_agreement: result.rater_agreement,
+            rounds: result.rounds,
+            flags: result.flags.clone(),
+            input_tokens,
+            output_tokens,
+            latency_ms,
+            expected_output: task.expected_output.clone(),
+            expected_match,
+        }
+    }
+}
+
+impl Converge {
+    /// Runs every dataset task through the portfolio (at most `limit`) and returns one
+    /// record per task. A run's own termination is recorded, not raised: the batch only
+    /// stops on an error that leaves no result behind (a config or provider failure).
+    pub async fn run_dataset(
+        &self,
+        tasks: &[DatasetTask],
+        limit: Option<usize>,
+    ) -> Result<Vec<DatasetRecord>, ConvergeError> {
+        let mut records = Vec::new();
+        for dataset_task in tasks.iter().take(limit.unwrap_or(tasks.len())) {
+            let task = dataset_task.to_task()?;
+            let started = Instant::now();
+            let result = self.execute(task).await?;
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let (input_tokens, output_tokens) = self.run_tokens(result.run_id).await?;
+            records.push(DatasetRecord::from_result(
+                dataset_task,
+                &result,
+                input_tokens,
+                output_tokens,
+                latency_ms,
+            ));
+        }
+        Ok(records)
+    }
+}
+
+/// Writes `runs.jsonl` and the report rendered from those same records as
+/// `report.md` into `dir` (created when missing).
+pub fn write(dir: impl AsRef<Path>, records: &[DatasetRecord]) -> Result<(), ConvergeError> {
+    let dir = dir.as_ref();
+    fs::create_dir_all(dir)
+        .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
+    let mut lines = String::new();
+    for record in records {
+        let line = serde_json::to_string(record)
+            .map_err(|err| ConvergeError::Config(format!("record `{}`: {err}", record.task_id)))?;
+        lines.push_str(&line);
+        lines.push('\n');
+    }
+    fs::write(dir.join("runs.jsonl"), lines)
+        .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
+    fs::write(dir.join("report.md"), report(records))
+        .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
+    Ok(())
+}
+
+/// The §14.2 metrics the records support, as Markdown. Metrics that need a second
+/// baseline run (improvement rate) or reviewer self-reports are not invented here.
+pub fn report(records: &[DatasetRecord]) -> String {
+    let mut text = String::from("# Veri kümesi koşusu raporu\n\n");
+    let total = records.len();
+    if total == 0 {
+        text.push_str("Koşu yok.\n");
+        return text;
+    }
+    let successful = records.iter().filter(|record| record.success()).count();
+    text.push_str(&format!(
+        "- run sayısı: {total}\n- başarılı run oranı: {:.2} ({successful}/{total})\n",
+        ratio(successful, total)
+    ));
+
+    let scored: Vec<&DatasetRecord> = records
+        .iter()
+        .filter(|record| record.expected_match.is_some())
+        .collect();
+    if scored.is_empty() {
+        text.push_str("- konsensüs doğruluğu: altın cevaplı görev yok\n");
+    } else {
+        let matched = scored
+            .iter()
+            .filter(|record| record.expected_match == Some(true))
+            .count();
+        text.push_str(&format!(
+            "- konsensüs doğruluğu: {:.2} ({matched}/{})\n",
+            ratio(matched, scored.len()),
+            scored.len()
+        ));
+    }
+
+    let agreement = mean(records.iter().map(|record| record.rater_agreement));
+    let input_tokens: u64 = records.iter().map(|record| record.input_tokens).sum();
+    let output_tokens: u64 = records.iter().map(|record| record.output_tokens).sum();
+    let mut latencies: Vec<u64> = records.iter().map(|record| record.latency_ms).collect();
+    let rejection = records
+        .iter()
+        .filter(|record| record.flags.contains(&Flag::SynthesisRejected))
+        .count();
+    let gate = records
+        .iter()
+        .filter(|record| record.termination == TerminationReason::QualityGateFailed)
+        .count();
+    text.push_str(&format!(
+        "- ortalama hakem uyumu: {agreement:.2}\n\
+         - token tüketimi: giriş {input_tokens}, çıkış {output_tokens}\n\
+         - latency p50/p95: {} ms / {} ms\n\
+         - sentez reddi oranı: {:.2} ({rejection}/{total})\n\
+         - kalite kapısı düşme oranı: {:.2} ({gate}/{total})\n",
+        percentile(&mut latencies, 0.50),
+        percentile(&mut latencies, 0.95),
+        ratio(rejection, total),
+        ratio(gate, total),
+    ));
+
+    let quality_sd = dispersion(records.iter().map(|record| record.quality_score));
+    let consensus_sd = dispersion(records.iter().map(|record| record.consensus_score));
+    text.push_str(&format!(
+        "- skor dağılımı: quality σ = {quality_sd:.3}, consensus σ = {consensus_sd:.3}\n"
+    ));
+
+    let mut terminations: BTreeMap<&str, usize> = BTreeMap::new();
+    for record in records {
+        *terminations.entry(name(record.termination)).or_default() += 1;
+    }
+    text.push_str("\n## Bitiş dağılımı\n\n| Bitiş | Sayı |\n|---|---|\n");
+    for (termination, count) in terminations {
+        text.push_str(&format!("| {termination} | {count} |\n"));
+    }
+    text
+}
+
+fn ratio(part: usize, total: usize) -> f64 {
+    part as f64 / total as f64
+}
+
+fn mean(values: impl Iterator<Item = f64>) -> f64 {
+    let values: Vec<f64> = values.collect();
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+/// Population standard deviation — the §14.2 `Score Dispersion` over the batch.
+fn dispersion(values: impl Iterator<Item = f64>) -> f64 {
+    let values: Vec<f64> = values.collect();
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    let variance = values
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f64>()
+        / values.len() as f64;
+    variance.sqrt()
+}
+
+fn percentile(values: &mut [u64], p: f64) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    let last = values.len() - 1;
+    values[(p * last as f64).round() as usize]
+}
+
+fn name(termination: TerminationReason) -> &'static str {
+    match termination {
+        TerminationReason::Converged => "converged",
+        TerminationReason::MaxRoundsReached => "max_rounds_reached",
+        TerminationReason::BudgetExhausted => "budget_exhausted",
+        TerminationReason::Timeout => "timeout",
+        TerminationReason::InsufficientCandidates => "insufficient_candidates",
+        TerminationReason::QualityGateFailed => "quality_gate_failed",
+        TerminationReason::CriticalDisagreement => "critical_disagreement",
+        TerminationReason::Cancelled => "cancelled",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(task: &str, termination: TerminationReason) -> DatasetRecord {
+        DatasetRecord {
+            task_id: task.to_string(),
+            run_id: Uuid::new_v4(),
+            answer: "42".to_string(),
+            termination,
+            quality_score: 7.0,
+            consensus_score: 6.0,
+            rater_agreement: 0.5,
+            rounds: 2,
+            flags: Vec::new(),
+            input_tokens: 10,
+            output_tokens: 5,
+            latency_ms: 100,
+            expected_output: Some("42".to_string()),
+            expected_match: Some(true),
+        }
+    }
+
+    #[test]
+    fn a_dataset_is_read_one_task_per_line_and_rejects_a_repeated_id() {
+        let path = std::env::temp_dir().join(format!(
+            "converge-dataset-{}-{}.jsonl",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        fs::write(
+            &path,
+            "{\"task_id\":\"a\",\"prompt\":\"one\"}\n\n\
+             {\"task_id\":\"b\",\"prompt\":\"two\",\"task_type\":\"code\",\"expected_output\":\"42\"}\n",
+        )
+        .unwrap();
+        let tasks = load(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].task_type, None);
+        assert_eq!(tasks[1].task_type.as_deref(), Some("code"));
+
+        let duplicate = std::env::temp_dir().join(format!(
+            "converge-dataset-dup-{}-{}.jsonl",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        fs::write(
+            &duplicate,
+            "{\"task_id\":\"a\",\"prompt\":\"one\"}\n{\"task_id\":\"a\",\"prompt\":\"two\"}\n",
+        )
+        .unwrap();
+        assert!(load(&duplicate).is_err());
+        fs::remove_file(&duplicate).unwrap();
+    }
+
+    #[test]
+    fn the_report_reads_the_metrics_off_the_records() {
+        let mut failed = record("b", TerminationReason::QualityGateFailed);
+        failed.quality_score = 3.0;
+        failed.flags = vec![Flag::SynthesisRejected];
+        failed.expected_match = Some(false);
+        let text = report(&[record("a", TerminationReason::Converged), failed]);
+        assert!(text.contains("- run sayısı: 2"), "{text}");
+        assert!(text.contains("başarılı run oranı: 0.50 (1/2)"), "{text}");
+        assert!(text.contains("konsensüs doğruluğu: 0.50 (1/2)"), "{text}");
+        assert!(text.contains("giriş 20, çıkış 10"), "{text}");
+        assert!(text.contains("sentez reddi oranı: 0.50 (1/2)"), "{text}");
+        assert!(
+            text.contains("kalite kapısı düşme oranı: 0.50 (1/2)"),
+            "{text}"
+        );
+        assert!(text.contains("| quality_gate_failed | 1 |"), "{text}");
+    }
+
+    #[test]
+    fn writing_the_batch_leaves_one_record_per_task() {
+        let dir = std::env::temp_dir().join(format!(
+            "converge-dataset-out-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let records = vec![
+            record("a", TerminationReason::Converged),
+            record("b", TerminationReason::MaxRoundsReached),
+        ];
+        write(&dir, &records).unwrap();
+        let lines = fs::read_to_string(dir.join("runs.jsonl")).unwrap();
+        assert_eq!(lines.lines().count(), 2);
+        assert_eq!(
+            fs::read_to_string(dir.join("report.md")).unwrap(),
+            report(&records)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

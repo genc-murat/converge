@@ -1,0 +1,31 @@
+# phase0.portfolio.toml.example — the file `--portfolio` reads for a real run
+# (DESIGN §7.3, §15.1.13). Copy it to `phase0.portfolio.toml`, point the
+# endpoints at the local models and replace the judge with one outside the
+# portfolio; the procedure is RUNBOOK.md § "Gerçek koşu — portföy dosyası".
+#
+# `[judge].id` must be the model phase0.gate.toml names as
+# `blind_judge_model`, and that model must stay outside `[[models]]`.
+
+# Arm A ranks by these (§15.1.2); every enabled model needs one.
+[generation_quality]
+qwen = 0.90
+
+# One model outside the portfolio (§15.1.13); it never judges its own set.
+[judge]
+id = "judge-32b"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8001/v1"
+model = "Qwen2.5-32B"
+family = "qwen"
+context_window = 32768
+enabled = true
+
+# Exactly the `ModelConfig` keys (§7.3, `deny_unknown_fields`).
+[[models]]
+id = "qwen"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8000/v1"
+model = "Qwen2.5-3B"
+family = "qwen"
+context_window = 32768
+enabled = true
