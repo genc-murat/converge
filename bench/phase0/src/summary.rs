@@ -19,11 +19,12 @@
 //! sandboxed test runner (`code`, PR-03) and the blind judge (`generation`,
 //! PR-02). `MockScorer` only exercises the wiring for `--provider mock`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -58,6 +59,37 @@ impl TaskScorer for MockScorer {
             1 => 0.5,
             _ => 1.0,
         }
+    }
+}
+
+/// Memoizes `(task_id, answer)` scores so `RealSelector` and `RunRecord::new` do not
+/// re-run identical Docker `cargo test --offline` checks.
+pub struct CachedScorer<'a> {
+    inner: &'a dyn TaskScorer,
+    cache: Mutex<HashMap<(String, String), f64>>,
+}
+
+impl<'a> CachedScorer<'a> {
+    pub fn new(inner: &'a dyn TaskScorer) -> Self {
+        Self {
+            inner,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl TaskScorer for CachedScorer<'_> {
+    fn score(&self, task: &Phase0Task, answer: &str) -> f64 {
+        let key = (task.task_id.clone(), answer.to_string());
+        if let Some(cached) = self.cache.lock().expect("scorer cache lock").get(&key) {
+            return *cached;
+        }
+        let value = self.inner.score(task, answer);
+        self.cache
+            .lock()
+            .expect("scorer cache lock")
+            .insert(key, value);
+        value
     }
 }
 
@@ -547,5 +579,29 @@ sys.exit(1 if errors else 0)
         let score = MockScorer.score(&task, "an answer");
         assert_eq!(score, MockScorer.score(&task, "an answer"));
         assert!((0.0..=1.0).contains(&score), "{score}");
+    }
+
+    #[test]
+    fn cached_scorer_memoizes_by_task_and_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingScorer(AtomicUsize);
+        impl TaskScorer for CountingScorer {
+            fn score(&self, task: &Phase0Task, answer: &str) -> f64 {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                if task.task_id == "code-1" && answer == "ok" {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+        let inner = CountingScorer(AtomicUsize::new(0));
+        let cached = CachedScorer::new(&inner);
+        let t1 = task("code-1");
+        let t2 = task("code-2");
+        assert_eq!(cached.score(&t1, "ok"), 1.0);
+        assert_eq!(cached.score(&t1, "ok"), 1.0);
+        assert_eq!(cached.score(&t2, "ok"), 0.0);
+        assert_eq!(inner.0.load(Ordering::SeqCst), 2);
     }
 }

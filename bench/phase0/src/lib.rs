@@ -28,14 +28,17 @@ pub mod runs;
 pub mod schema;
 pub mod summary;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chrono::Utc;
 
-use arms::{ArmRunner, MockPeerReviewer, MockScoreSelector, Portfolio};
+use arms::{
+    ArmRunner, LlmPeerReviewer, MockPeerReviewer, MockScoreSelector, PeerReviewer, Portfolio,
+    RealSelector, Selector,
+};
 use cli::{BenchmarkArgs, BenchmarkCommand, RunArgs};
 use code::ContainerScorer;
 use converge_providers::{MockProvider, ModelProvider, OpenAiCompatibleProvider};
@@ -44,9 +47,10 @@ use judge::{Backend, BlindJudge};
 use portfolio::RealPortfolio;
 use power::GateConfig;
 use protocol::{Equalization, Protocol};
-use runs::{Pilot, RunRecord, read_runs, write_runs};
+use runs::{Pilot, RunRecord, append_run, read_runs, write_runs};
 use summary::{
-    ArmCost, ArtifactError, Cost, FamilySummary, MockScorer, Summary, TaskScorer, sha256_file,
+    ArmCost, ArtifactError, CachedScorer, Cost, FamilySummary, MockScorer, Summary, TaskScorer,
+    ensure_dir, sha256_file,
 };
 
 /// Mock portfolio size; §15.1.1 targets a portfolio of 3–5 small local models.
@@ -277,9 +281,6 @@ async fn run_arms(run: RunArgs) -> u8 {
         },
     );
 
-    let selector = MockScoreSelector;
-    let reviewer = MockPeerReviewer;
-    let runner = ArmRunner::new(provider, &portfolio, &selector, &reviewer, protocol.clone());
     // §15.1.12: `code` answers run `cargo test --offline` in the §7.8 container;
     // `--code-scorer mock` keeps the mock flow free of Docker.
     let container = match run.code_scorer {
@@ -290,10 +291,71 @@ async fn run_arms(run: RunArgs) -> u8 {
         },
     };
     let mock_scorer = MockScorer;
-    let scorer: &dyn TaskScorer = match &container {
+    let raw_scorer: &dyn TaskScorer = match &container {
         Some(container) => container,
         None => &mock_scorer,
     };
+    let cached_scorer = CachedScorer::new(raw_scorer);
+    let scorer: &dyn TaskScorer = &cached_scorer;
+
+    let selector_box: Box<dyn Selector> = if real.is_some() {
+        Box::new(RealSelector::new(
+            provider,
+            scorer,
+            portfolio.best_generation().config.model_name.clone(),
+            protocol.arm(arms[0]).temperature,
+        ))
+    } else {
+        Box::new(MockScoreSelector)
+    };
+    let reviewer_box: Box<dyn PeerReviewer> = if real.is_some() {
+        Box::new(LlmPeerReviewer::new(
+            provider,
+            protocol.arm(arms[0]).temperature,
+        ))
+    } else {
+        Box::new(MockPeerReviewer)
+    };
+    let runner = ArmRunner::new(
+        provider,
+        &portfolio,
+        selector_box.as_ref(),
+        reviewer_box.as_ref(),
+        protocol.clone(),
+    );
+
+    let mut resumed: HashMap<(String, String, u64), RunRecord> = HashMap::new();
+    if let Some(dir) = run.output.as_deref() {
+        if let Err(err) = ensure_dir(dir) {
+            return fail(EXIT_ERROR, err);
+        }
+        let runs_path = dir.join("runs.jsonl");
+        if run.resume && runs_path.exists() {
+            match read_runs(&runs_path) {
+                Ok(existing) => {
+                    eprintln!(
+                        "note: resuming from {} ({} existing row(s))",
+                        runs_path.display(),
+                        existing.len()
+                    );
+                    for record in existing {
+                        resumed.insert(
+                            (record.task_id.clone(), record.arm.clone(), record.seed),
+                            record,
+                        );
+                    }
+                }
+                Err(err) => return fail(EXIT_INVALID, err),
+            }
+        } else if !run.resume && runs_path.exists() {
+            if let Err(err) = std::fs::remove_file(&runs_path) {
+                return fail(
+                    EXIT_ERROR,
+                    format!("cannot reset {}: {err}", runs_path.display()),
+                );
+            }
+        }
+    }
 
     // Task order per family is the dataset order (§15.1.12), so `scores[arm][i]`
     // is the same task for every arm.
@@ -308,47 +370,65 @@ async fn run_arms(run: RunArgs) -> u8 {
     for (family, tasks) in &by_family {
         let mut scores: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         for (index, arm) in arms.iter().enumerate() {
-            for task in tasks {
+            let arm_name = arm.to_string();
+            for (task_pos, task) in tasks.iter().enumerate() {
+                let task_started = Instant::now();
                 let mut sum = 0.0;
                 for seed in 0..u64::from(run.seeds) {
-                    let started = Instant::now();
-                    match runner.run(*arm, task, seed).await {
-                        Ok(pair) => {
-                            let wall_ms = started.elapsed().as_millis() as u64;
-                            totals[index].add(&pair, wall_ms);
-                            let record = if task.family == Family::Generation {
-                                match judge::score_pair(&judge, task, seed, &pair).await {
-                                    Ok(scored) => {
-                                        RunRecord::judged(task, *arm, seed, &pair, &scored, wall_ms)
+                    let record = if let Some(cached) =
+                        resumed.get(&(task.task_id.clone(), arm_name.clone(), seed))
+                    {
+                        cached.clone()
+                    } else {
+                        let started = Instant::now();
+                        match runner.run(*arm, task, seed).await {
+                            Ok(pair) => {
+                                let wall_ms = started.elapsed().as_millis() as u64;
+                                let record = if task.family == Family::Generation {
+                                    match judge::score_pair(&judge, task, seed, &pair).await {
+                                        Ok(scored) => RunRecord::judged(
+                                            task, *arm, seed, &pair, &scored, wall_ms,
+                                        ),
+                                        Err(err) => {
+                                            return fail(
+                                                EXIT_ERROR,
+                                                format!("task {} seed {seed}: {err}", task.task_id),
+                                            );
+                                        }
                                     }
-                                    Err(err) => {
-                                        return fail(
-                                            EXIT_ERROR,
-                                            format!("task {} seed {seed}: {err}", task.task_id),
-                                        );
+                                } else {
+                                    RunRecord::new(task, *arm, seed, &pair, scorer, wall_ms)
+                                };
+                                if let Some(dir) = run.output.as_deref() {
+                                    if let Err(err) = append_run(dir, &record) {
+                                        return fail(EXIT_ERROR, err);
                                     }
                                 }
-                            } else {
-                                RunRecord::new(task, *arm, seed, &pair, scorer, wall_ms)
-                            };
-                            sum += record.score;
-                            totals[index].judge_requests += record.judge_requests;
-                            records.push(record);
+                                record
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "error: arm {arm}, task {}, seed {seed}: {err}",
+                                    task.task_id
+                                );
+                                return EXIT_ERROR;
+                            }
                         }
-                        Err(err) => {
-                            eprintln!(
-                                "error: arm {arm}, task {}, seed {seed}: {err}",
-                                task.task_id
-                            );
-                            return EXIT_ERROR;
-                        }
-                    }
+                    };
+                    sum += record.score;
+                    totals[index].add_record(&record);
+                    records.push(record);
                 }
+                let avg = sum / f64::from(run.seeds);
+                eprintln!(
+                    "[{family} {arm_name} {}/{}] {} score={avg:.2} ({:.1}s)",
+                    task_pos + 1,
+                    tasks.len(),
+                    task.task_id,
+                    task_started.elapsed().as_secs_f64()
+                );
                 // The task-level score is the seed average (§15.1.4).
-                scores
-                    .entry(arm.to_string())
-                    .or_default()
-                    .push(sum / f64::from(run.seeds));
+                scores.entry(arm_name.clone()).or_default().push(avg);
             }
         }
         match FamilySummary::new(*family, run.seeds, tasks.len(), scores) {
@@ -708,14 +788,15 @@ struct Totals {
 }
 
 impl Totals {
-    fn add(&mut self, pair: &arms::PairRun, wall_ms: u64) {
+    fn add_record(&mut self, record: &RunRecord) {
         self.pairs += 1;
-        self.generations += pair.generations;
-        self.reviews += pair.review_requests;
-        self.requests += pair.requests();
-        self.input_tokens += pair.input_tokens;
-        self.output_tokens += pair.output_tokens;
-        self.wall_ms += wall_ms;
+        self.generations += record.generations;
+        self.reviews += record.review_requests;
+        self.requests += record.requests;
+        self.judge_requests += record.judge_requests;
+        self.input_tokens += record.input_tokens;
+        self.output_tokens += record.output_tokens;
+        self.wall_ms += record.wall_clock_ms;
     }
 
     /// `cost[arm]` is per task, and every pair is one task × seed (§15.1.4).

@@ -176,9 +176,10 @@ pub fn review_prompt(task: &Phase0Task, blocks: &[(String, String)], nonce: &str
     user.push_str(&format!(
         "SCHEMA:\n{{\"ranking\":[{{\"rank\":0,\"candidate_ids\":[\"<uuid>\"]}}],\n \
          \"scores\":[{scores}],\n \"confidence\":0.0}}\n\
-         RULES: every visible candidate exactly once; rank starts at 0 and stays contiguous; \
-         equal candidates share a rank group; all scores are integers 0-10; confidence is 0-1; \
-         only visible candidates.\n"
+         RULES: every visible candidate exactly once; exactly {} entries in scores; \
+         rank starts at 0 and stays contiguous; equal candidates share a rank group; \
+         all scores are integers 0-10; confidence is 0-1; only visible candidates.\n",
+        blocks.len()
     ));
     Prompt {
         system: SYSTEM_PROMPT.to_string(),
@@ -190,6 +191,92 @@ pub fn review_prompt(task: &Phase0Task, blocks: &[(String, String)], nonce: &str
 pub struct BlindJudge<'a> {
     model: String,
     backend: Backend<'a>,
+}
+
+/// Result of a §4.9 rubric review call (with up to one resampled §8.4 repair).
+pub(crate) struct ReviewReply {
+    pub(crate) scores: BTreeMap<String, Rubric>,
+    pub(crate) requests: u32,
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+}
+
+/// Calls `provider` with a §4.9 rubric prompt and up to one resampled §8.4 repair.
+pub(crate) async fn review_with_repair(
+    provider: &dyn ModelProvider,
+    model: &str,
+    task: &Phase0Task,
+    seed: u64,
+    base_temperature: f32,
+    blocks: &[(String, String)],
+    nonce: &str,
+) -> Result<ReviewReply, (JudgeError, u32, u64, u64)> {
+    let prompt = review_prompt(task, blocks, nonce);
+    let expected: BTreeSet<&str> = blocks.iter().map(|(id, _)| id.as_str()).collect();
+    let expected_list = blocks
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let mut last = String::new();
+    let mut requests = 0u32;
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+
+    for attempt in 0..ATTEMPTS {
+        let (user_prompt, temperature, attempt_seed) = if attempt == 0 {
+            (prompt.user.clone(), base_temperature, seed)
+        } else {
+            (
+                format!(
+                    "{}\nREPAIR: your previous reply was rejected ({last}). Output ONLY the JSON object matching SCHEMA with exactly {} entries in \"scores\" covering every candidate_id: [{expected_list}].\n",
+                    prompt.user,
+                    blocks.len()
+                ),
+                (base_temperature + 0.4).min(1.0),
+                seed.wrapping_add(1),
+            )
+        };
+        let response = provider
+            .generate(GenerationRequest {
+                model: model.to_string(),
+                system_prompt: prompt.system.clone(),
+                user_prompt,
+                temperature,
+                max_output_tokens: 4096,
+                seed: Some(attempt_seed),
+            })
+            .await
+            .map_err(|err| {
+                (
+                    JudgeError::Provider(err.to_string()),
+                    requests,
+                    input_tokens,
+                    output_tokens,
+                )
+            })?;
+        requests += 1;
+        input_tokens += response.input_tokens.unwrap_or(0);
+        output_tokens += response.output_tokens.unwrap_or(0);
+        match parse_scores(&response.content, &expected) {
+            Ok(scores) => {
+                return Ok(ReviewReply {
+                    scores,
+                    requests,
+                    input_tokens,
+                    output_tokens,
+                });
+            }
+            Err(err) => last = err.to_string(),
+        }
+    }
+    Err((
+        JudgeError::Reply(last),
+        requests,
+        input_tokens,
+        output_tokens,
+    ))
 }
 
 impl<'a> BlindJudge<'a> {
@@ -221,52 +308,30 @@ impl<'a> BlindJudge<'a> {
         blocks.push((reference_id.clone(), reference.to_string()));
 
         let nonce = nonce(&task.task_id, seed);
-        let prompt = review_prompt(task, &blocks, &nonce);
-        let expected: BTreeSet<&str> = blocks.iter().map(|(id, _)| id.as_str()).collect();
-        let repair = format!(
-            "{}\nREPAIR: your previous reply was not valid JSON matching SCHEMA; output only the JSON object.\n",
-            prompt.user
-        );
-
-        let mut last = String::new();
-        for attempt in 0..ATTEMPTS {
-            let user_prompt = if attempt == 0 {
-                prompt.user.clone()
-            } else {
-                repair.clone()
-            };
-            let content = match &self.backend {
-                Backend::Provider(provider) => provider
-                    .generate(GenerationRequest {
-                        model: self.model.clone(),
-                        system_prompt: prompt.system.clone(),
-                        user_prompt,
-                        temperature: 0.0,
-                        max_output_tokens: 2048,
-                        seed: Some(seed),
-                    })
-                    .await
-                    .map(|response| response.content)
-                    .map_err(|err| JudgeError::Provider(err.to_string()))?,
-                Backend::Mock => mock_reply(&blocks),
-            };
-            match parse_scores(&content, &expected) {
-                Ok(scores) => {
-                    let reference = scores[&reference_id].normalized();
-                    let scores = blocks[..answers.len()]
-                        .iter()
-                        .map(|(id, _)| scores[id].normalized())
-                        .collect();
-                    return Ok(Judged {
-                        scores,
-                        reference,
-                        requests: attempt as u32 + 1,
-                    });
-                }
-                Err(err) => last = err.to_string(),
+        let (scores, requests) = match &self.backend {
+            Backend::Provider(provider) => {
+                let reply =
+                    review_with_repair(*provider, &self.model, task, seed, 0.0, &blocks, &nonce)
+                        .await
+                        .map_err(|(err, _, _, _)| err)?;
+                (reply.scores, reply.requests)
             }
-        }
-        Err(JudgeError::Reply(last))
+            Backend::Mock => {
+                let expected: BTreeSet<&str> = blocks.iter().map(|(id, _)| id.as_str()).collect();
+                let scores = parse_scores(&mock_reply(&blocks), &expected)?;
+                (scores, 1)
+            }
+        };
+        let reference = scores[&reference_id].normalized();
+        let scores = blocks[..answers.len()]
+            .iter()
+            .map(|(id, _)| scores[id].normalized())
+            .collect();
+        Ok(Judged {
+            scores,
+            reference,
+            requests,
+        })
     }
 }
 
@@ -386,13 +451,29 @@ pub fn read_human_labels(path: &Path) -> Result<BTreeMap<(String, usize), Option
     Ok(out)
 }
 
+/// Strips optional surrounding markdown code fences (` ```json ... ``` ` or ` ``` ... ``` `).
+pub(crate) fn strip_code_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let Some(newline) = after_open.find('\n') else {
+        return trimmed;
+    };
+    let body = &after_open[newline + 1..];
+    match body.rfind("```") {
+        Some(end) => body[..end].trim(),
+        None => trimmed,
+    }
+}
+
 /// Parses the strict `review` JSON: every expected candidate exactly once, four
 /// integer scores in 0–10 (§4.9).
-fn parse_scores(
+pub(crate) fn parse_scores(
     reply: &str,
     expected: &BTreeSet<&str>,
 ) -> Result<BTreeMap<String, Rubric>, JudgeError> {
-    let document: Value = serde_json::from_str(reply.trim())
+    let document: Value = serde_json::from_str(strip_code_fences(reply))
         .map_err(|err| JudgeError::Reply(format!("not JSON: {err}")))?;
     let scores = document
         .get("scores")
@@ -424,12 +505,12 @@ fn parse_scores(
 }
 
 /// Anonymous, deterministic block id: no model id, no position information.
-fn block_id(task_id: &str, seed: u64, index: usize) -> String {
+pub(crate) fn block_id(task_id: &str, seed: u64, index: usize) -> String {
     format!("c{:012x}", hash(&format!("{task_id}:{seed}:{index}")))
 }
 
 /// Deterministic 128-bit-looking nonce per (task, seed): replay repeats it.
-fn nonce(task_id: &str, seed: u64) -> String {
+pub(crate) fn nonce(task_id: &str, seed: u64) -> String {
     let first = hash(&format!("{task_id}:{seed}:nonce-a"));
     let second = hash(&format!("{task_id}:{seed}:nonce-b"));
     format!("{first:016x}{second:016x}")
@@ -640,14 +721,16 @@ mod tests {
     struct FlakyJudge {
         answered: AtomicBool,
         valid: String,
+        seen: std::sync::Mutex<Vec<GenerationRequest>>,
     }
 
     #[async_trait]
     impl ModelProvider for FlakyJudge {
         async fn generate(
             &self,
-            _request: GenerationRequest,
+            request: GenerationRequest,
         ) -> Result<GenerationResponse, ProviderError> {
+            self.seen.lock().unwrap().push(request);
             let content = if self.answered.swap(true, Ordering::SeqCst) {
                 self.valid.clone()
             } else {
@@ -671,21 +754,21 @@ mod tests {
         }
     }
 
-    /// A repair is a second call and it is counted (§8.4, §15.1.13).
+    /// A repair is a second call, resampled at higher temperature and a new seed (§8.4, §15.1.13).
     #[tokio::test]
     async fn a_repair_is_a_second_judge_request() {
         let task = task();
         // The visible set `score` builds: the one candidate, then the bar.
+        let id0 = block_id(&task.task_id, 0, 0);
+        let id1 = block_id(&task.task_id, 0, 1);
         let blocks = [
-            (block_id(&task.task_id, 0, 0), "alpha".to_string()),
-            (
-                block_id(&task.task_id, 0, 1),
-                task.expected_output.clone().unwrap(),
-            ),
+            (id0.clone(), "alpha".to_string()),
+            (id1.clone(), task.expected_output.clone().unwrap()),
         ];
         let provider = FlakyJudge {
             answered: AtomicBool::new(false),
             valid: mock_reply(&blocks),
+            seen: std::sync::Mutex::new(Vec::new()),
         };
         let judge = BlindJudge::new("flaky-judge", Backend::Provider(&provider));
 
@@ -693,6 +776,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(scored.requests, 2, "the repair is charged, not hidden");
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].temperature, 0.0);
+        assert_eq!(seen[0].seed, Some(0));
+        assert!(seen[1].temperature > 0.0, "repair must raise temperature");
+        assert_ne!(seen[1].seed, seen[0].seed, "repair must advance seed");
+        assert!(seen[1].user_prompt.contains("not JSON"));
+        assert!(seen[1].user_prompt.contains(&id0));
+        assert!(seen[1].user_prompt.contains(&id1));
+    }
+
+    #[test]
+    fn fenced_json_is_parsed_while_malformed_is_still_rejected() {
+        let expected: BTreeSet<&str> = ["c1", "c2"].into_iter().collect();
+        let fenced = "```json\n{\"scores\":[{\"candidate_id\":\"c1\",\"correctness\":5,\"completeness\":5,\"reasoning\":5,\"practicality\":5},{\"candidate_id\":\"c2\",\"correctness\":8,\"completeness\":8,\"reasoning\":8,\"practicality\":8}]}\n```";
+        assert_eq!(parse_scores(fenced, &expected).unwrap().len(), 2);
+
+        let missing_fenced = "```\n{\"scores\":[{\"candidate_id\":\"c1\",\"correctness\":5,\"completeness\":5,\"reasoning\":5,\"practicality\":5}]}\n```";
+        assert!(parse_scores(missing_fenced, &expected).is_err());
     }
 
     /// The request is blind: no model id, no family, no portfolio (§15.1.13).

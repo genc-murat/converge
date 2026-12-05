@@ -14,7 +14,7 @@
 //! `phase0.gate.toml` is P0-05's job.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -145,6 +145,21 @@ impl RunRecord {
             wall_clock_ms,
         }
     }
+}
+
+/// Appends one completed `RunRecord` line to `runs.jsonl` and flushes immediately.
+pub fn append_run(dir: &Path, record: &RunRecord) -> Result<(), ArtifactError> {
+    ensure_dir(dir)?;
+    let path = dir.join("runs.jsonl");
+    let mut out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|source| io_error(&path, source))?;
+    let line = serde_json::to_string(record).map_err(ArtifactError::Json)?;
+    writeln!(out, "{line}").map_err(|source| io_error(&path, source))?;
+    out.flush().map_err(|source| io_error(&path, source))?;
+    Ok(())
 }
 
 /// Writes `runs.jsonl`: one JSON object per line, in run order.

@@ -169,6 +169,10 @@ pub struct RunArgs {
     /// Validate the dataset and print the plan only; writes no artifact.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Resume from an existing `runs.jsonl` in `--output`, skipping completed pairs.
+    #[arg(long)]
+    pub resume: bool,
 }
 
 /// Step 3 of §15.1.9.

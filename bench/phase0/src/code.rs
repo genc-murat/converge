@@ -190,12 +190,28 @@ pub fn test_score(output: &str) -> f64 {
     }
 }
 
+/// Extracts the first Markdown fenced code block when present; otherwise returns `answer` verbatim.
+pub fn extract_code(answer: &str) -> &str {
+    let Some(open) = answer.find("```") else {
+        return answer;
+    };
+    let after_open = &answer[open + 3..];
+    let Some(newline) = after_open.find('\n') else {
+        return answer;
+    };
+    let body = &after_open[newline + 1..];
+    let Some(close) = body.find("```") else {
+        return answer;
+    };
+    body[..close].trim()
+}
+
 /// The task's crate, then the answer over `target`, then the task's tests.
 fn materialize(code: &CodeBlock, answer: &str, dir: &Path) -> io::Result<()> {
     for file in &code.files {
         write(dir, &file.path, &file.content)?;
     }
-    write(dir, &code.target, answer)?;
+    write(dir, &code.target, extract_code(answer))?;
     for test in &code.tests {
         write(dir, &test.path, &test.content)?;
     }
@@ -277,5 +293,20 @@ mod tests {
         assert!(dir.join("tests/spec.rs").exists());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extract_code_strips_markdown_fences_when_present() {
+        let raw = "pub fn add(a: i32, b: i32) -> i32 { a + b }";
+        assert_eq!(extract_code(raw), raw);
+
+        let fenced = "```rust\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```";
+        assert_eq!(
+            extract_code(fenced),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}"
+        );
+
+        let with_prose = "Here is the code:\n```\npub fn x() {}\n```\nDone.";
+        assert_eq!(extract_code(with_prose), "pub fn x() {}");
     }
 }

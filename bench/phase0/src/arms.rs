@@ -25,15 +25,20 @@
 
 use std::collections::BTreeMap;
 
+use async_trait::async_trait;
 use converge_models::{ModelConfig, ProviderError, ProviderType};
 use converge_providers::{GenerationRequest, ModelProvider};
 
 use crate::cli::Arm;
-use crate::dataset::Phase0Task;
+use crate::dataset::{Family, Phase0Task};
+use crate::judge::{block_id, nonce, review_with_repair};
 use crate::protocol::Protocol;
+use crate::summary::TaskScorer;
 
 /// Bench-local system prompt; the §4.9 template text arrives with PR-02.
 const SYSTEM_PROMPT: &str = "Answer the benchmark task. Reply with the answer only.";
+
+const SYNTHESIS_SYSTEM_PROMPT: &str = "You synthesize the best single answer to the given task from the tied candidate answers. Output ONLY the final answer, with no commentary or explanation.";
 
 /// A portfolio entry: the provider config plus the quality that ranks arm A.
 ///
@@ -113,27 +118,41 @@ pub struct Candidate {
 
 /// Picks the winning candidate: validator for verifiable tasks, rubric otherwise
 /// (§15.1.2). PR-03 and PR-02 provide the real implementations.
+#[async_trait]
 pub trait Selector: Send + Sync {
-    fn select(&self, task: &Phase0Task, candidates: &[Candidate]) -> usize;
+    async fn select(&self, task: &Phase0Task, seed: u64, candidates: &[Candidate]) -> usize;
+}
+
+/// Outcome of one reviewer's ballot (§8.4: `groups = None` when repair fails).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewVote {
+    pub groups: Option<Vec<Vec<usize>>>,
+    pub requests: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
 }
 
 /// One reviewer's ranking of the candidates it is allowed to see.
+#[async_trait]
 pub trait PeerReviewer: Send + Sync {
     /// Candidate indices grouped by rank, best first; every visible index once.
-    fn rank(
+    async fn rank(
         &self,
+        reviewer_model: &str,
         task: &Phase0Task,
+        seed: u64,
         candidates: &[Candidate],
         visible: &[usize],
-    ) -> Vec<Vec<usize>>;
+    ) -> ReviewVote;
 }
 
 /// Deterministic content-hash argmax. Mock flow only, never a measurement.
 #[derive(Debug, Default)]
 pub struct MockScoreSelector;
 
+#[async_trait]
 impl Selector for MockScoreSelector {
-    fn select(&self, _task: &Phase0Task, candidates: &[Candidate]) -> usize {
+    async fn select(&self, _task: &Phase0Task, _seed: u64, candidates: &[Candidate]) -> usize {
         best_by_score(candidates)
     }
 }
@@ -142,13 +161,16 @@ impl Selector for MockScoreSelector {
 #[derive(Debug, Default)]
 pub struct MockPeerReviewer;
 
+#[async_trait]
 impl PeerReviewer for MockPeerReviewer {
-    fn rank(
+    async fn rank(
         &self,
+        _reviewer_model: &str,
         _task: &Phase0Task,
+        _seed: u64,
         candidates: &[Candidate],
         visible: &[usize],
-    ) -> Vec<Vec<usize>> {
+    ) -> ReviewVote {
         let mut scored: Vec<(usize, f64)> = visible
             .iter()
             .map(|index| (*index, candidate_score(&candidates[*index].content)))
@@ -169,7 +191,201 @@ impl PeerReviewer for MockPeerReviewer {
             }
             previous = Some(score);
         }
-        groups
+        ReviewVote {
+            groups: Some(groups),
+            requests: 1,
+            input_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+}
+
+/// Real arm selector (§15.1.2): verifier score on `code`, portfolio model rubric on `generation`.
+pub struct RealSelector<'a> {
+    provider: &'a dyn ModelProvider,
+    scorer: &'a dyn TaskScorer,
+    model_name: String,
+    temperature: f32,
+}
+
+impl<'a> RealSelector<'a> {
+    pub fn new(
+        provider: &'a dyn ModelProvider,
+        scorer: &'a dyn TaskScorer,
+        model_name: impl Into<String>,
+        temperature: f32,
+    ) -> Self {
+        Self {
+            provider,
+            scorer,
+            model_name: model_name.into(),
+            temperature,
+        }
+    }
+}
+
+#[async_trait]
+impl Selector for RealSelector<'_> {
+    async fn select(&self, task: &Phase0Task, seed: u64, candidates: &[Candidate]) -> usize {
+        if candidates.is_empty() {
+            return 0;
+        }
+        match task.family {
+            Family::Code => {
+                let mut best: Option<(usize, f64)> = None;
+                for (index, candidate) in candidates.iter().enumerate() {
+                    let score = self.scorer.score(task, &candidate.content);
+                    if best.is_none_or(|(_, best_score)| score > best_score) {
+                        best = Some((index, score));
+                    }
+                }
+                best.map(|(index, _)| index).unwrap_or(0)
+            }
+            Family::Generation => {
+                let blocks: Vec<(String, String)> = candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(index, candidate)| {
+                        (
+                            block_id(&task.task_id, seed, index),
+                            candidate.content.clone(),
+                        )
+                    })
+                    .collect();
+                let nonce = nonce(&task.task_id, seed);
+                match review_with_repair(
+                    self.provider,
+                    &self.model_name,
+                    task,
+                    seed,
+                    self.temperature,
+                    &blocks,
+                    &nonce,
+                )
+                .await
+                {
+                    Ok(reply) => {
+                        let mut best: Option<(usize, f64)> = None;
+                        for (index, (id, _)) in blocks.iter().enumerate() {
+                            let score = reply.scores[id].normalized();
+                            if best.is_none_or(|(_, best_score)| score > best_score) {
+                                best = Some((index, score));
+                            }
+                        }
+                        best.map(|(index, _)| index).unwrap_or(0)
+                    }
+                    Err((err, _, _, _)) => {
+                        eprintln!(
+                            "warning: selector {} on {} seed {seed} fell back to index 0: {err}",
+                            self.model_name, task.task_id
+                        );
+                        0
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Real LLM peer reviewer (§15.1.2, §4.9): asks `reviewer_model` to rank visible candidates.
+pub struct LlmPeerReviewer<'a> {
+    provider: &'a dyn ModelProvider,
+    temperature: f32,
+}
+
+impl<'a> LlmPeerReviewer<'a> {
+    pub fn new(provider: &'a dyn ModelProvider, temperature: f32) -> Self {
+        Self {
+            provider,
+            temperature,
+        }
+    }
+}
+
+#[async_trait]
+impl PeerReviewer for LlmPeerReviewer<'_> {
+    async fn rank(
+        &self,
+        reviewer_model: &str,
+        task: &Phase0Task,
+        seed: u64,
+        candidates: &[Candidate],
+        visible: &[usize],
+    ) -> ReviewVote {
+        if visible.is_empty() {
+            return ReviewVote {
+                groups: Some(Vec::new()),
+                requests: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+            };
+        }
+        let blocks: Vec<(String, String)> = visible
+            .iter()
+            .enumerate()
+            .map(|(pos, &cand_idx)| {
+                (
+                    block_id(&task.task_id, seed, pos),
+                    candidates[cand_idx].content.clone(),
+                )
+            })
+            .collect();
+        let nonce = nonce(&task.task_id, seed);
+        match review_with_repair(
+            self.provider,
+            reviewer_model,
+            task,
+            seed,
+            self.temperature,
+            &blocks,
+            &nonce,
+        )
+        .await
+        {
+            Ok(reply) => {
+                let mut scored: Vec<(usize, u32)> = visible
+                    .iter()
+                    .zip(&blocks)
+                    .map(|(&cand_idx, (id, _))| {
+                        let r = reply.scores[id];
+                        let raw = u32::from(r.correctness) * 15
+                            + u32::from(r.completeness) * 40
+                            + u32::from(r.reasoning) * 10
+                            + u32::from(r.practicality) * 35;
+                        (cand_idx, raw)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+                let mut groups: Vec<Vec<usize>> = Vec::new();
+                let mut previous: Option<u32> = None;
+                for (cand_idx, raw) in scored {
+                    match groups.last_mut() {
+                        Some(group) if previous == Some(raw) => group.push(cand_idx),
+                        _ => groups.push(vec![cand_idx]),
+                    }
+                    previous = Some(raw);
+                }
+                ReviewVote {
+                    groups: Some(groups),
+                    requests: reply.requests,
+                    input_tokens: reply.input_tokens,
+                    output_tokens: reply.output_tokens,
+                }
+            }
+            Err((err, requests, input_tokens, output_tokens)) => {
+                eprintln!(
+                    "warning: reviewer {reviewer_model} dropped on {} seed {seed}: {err}",
+                    task.task_id
+                );
+                ReviewVote {
+                    groups: None,
+                    requests,
+                    input_tokens,
+                    output_tokens,
+                }
+            }
+        }
     }
 }
 
@@ -232,7 +448,7 @@ impl<'a> ArmRunner<'a> {
         match arm {
             Arm::SingleBestOfN => {
                 let mut draft = self.sample_single(task, seed, arm, samples).await?;
-                draft.answer = self.pick(task, &draft.candidates);
+                draft.answer = self.pick(task, seed, &draft.candidates).await;
                 Ok(draft.finish())
             }
             Arm::SingleSelfConsistency => {
@@ -244,7 +460,7 @@ impl<'a> ArmRunner<'a> {
             }
             Arm::PanelVerifyOnly => {
                 let mut draft = self.sample_panel(task, seed, arm, samples).await?;
-                draft.answer = self.pick(task, &draft.candidates);
+                draft.answer = self.pick(task, seed, &draft.candidates).await;
                 Ok(draft.finish())
             }
             Arm::PanelRank => self.panel_rank(task, seed).await,
@@ -252,8 +468,8 @@ impl<'a> ArmRunner<'a> {
     }
 
     /// Arms A and C both delegate the pick to the injected selector (§15.1.2).
-    fn pick(&self, task: &Phase0Task, candidates: &[Candidate]) -> String {
-        let index = self.selector.select(task, candidates);
+    async fn pick(&self, task: &Phase0Task, seed: u64, candidates: &[Candidate]) -> String {
+        let index = self.selector.select(task, seed, candidates).await;
         candidates[index].content.clone()
     }
 
@@ -306,6 +522,7 @@ impl<'a> ArmRunner<'a> {
                 draft,
                 arm,
                 model,
+                SYSTEM_PROMPT,
                 task.prompt.clone(),
                 sample_seed(seed, sample),
             )
@@ -323,13 +540,14 @@ impl<'a> ArmRunner<'a> {
         draft: &mut Draft,
         arm: Arm,
         model: &PortfolioModel,
+        system_prompt: &str,
         prompt: String,
         seed: u64,
     ) -> Result<String, ProviderError> {
         let conditions = self.protocol.arm(arm);
         let request = GenerationRequest {
             model: model.config.model_name.clone(),
-            system_prompt: SYSTEM_PROMPT.to_string(),
+            system_prompt: system_prompt.to_string(),
             user_prompt: prompt,
             temperature: conditions.temperature,
             max_output_tokens: conditions.max_tokens,
@@ -361,11 +579,24 @@ impl<'a> ArmRunner<'a> {
             if visible.is_empty() {
                 continue;
             }
-            let ranking = self.reviewer.rank(task, &draft.candidates, &visible);
-            draft.review_requests += 1;
-            for (position, group) in ranking.iter().enumerate() {
-                for index in group {
-                    ranks.entry(*index).or_default().push(position);
+            let vote = self
+                .reviewer
+                .rank(
+                    &reviewer.config.model_name,
+                    task,
+                    seed,
+                    &draft.candidates,
+                    &visible,
+                )
+                .await;
+            draft.review_requests += vote.requests;
+            draft.input_tokens += vote.input_tokens;
+            draft.output_tokens += vote.output_tokens;
+            if let Some(ranking) = vote.groups {
+                for (position, group) in ranking.iter().enumerate() {
+                    for index in group {
+                        ranks.entry(*index).or_default().push(position);
+                    }
                 }
             }
         }
@@ -422,16 +653,25 @@ impl<'a> ArmRunner<'a> {
             .unwrap_or_else(|| self.portfolio.best_generation())
             .clone();
 
-        let prompt = tied
-            .iter()
-            .map(|index| draft.candidates[*index].content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let mut prompt = format!("TASK:\n{}\n\n", task.prompt);
+        for (idx, cand_idx) in tied.iter().enumerate() {
+            prompt.push_str(&format!(
+                "CANDIDATE {}:\n{}\n\n",
+                idx + 1,
+                draft.candidates[*cand_idx].content
+            ));
+        }
+        prompt.push_str(
+            "Produce one final answer to TASK combining the strongest parts of the tied \
+             candidates. Output ONLY the final answer (for code tasks, output only valid \
+             Rust code with no explanation or markdown prose).",
+        );
         draft.answer = self
             .generate(
                 &mut draft,
                 arm,
                 &synthesizer,
+                SYNTHESIS_SYSTEM_PROMPT,
                 prompt,
                 sample_seed(seed, tied.len()),
             )
@@ -556,13 +796,16 @@ mod tests {
     #[derive(Debug, Default)]
     struct StrictReviewer;
 
+    #[async_trait]
     impl PeerReviewer for StrictReviewer {
-        fn rank(
+        async fn rank(
             &self,
+            _reviewer_model: &str,
             _task: &Phase0Task,
+            _seed: u64,
             candidates: &[Candidate],
             visible: &[usize],
-        ) -> Vec<Vec<usize>> {
+        ) -> ReviewVote {
             let mut ordered: Vec<(usize, f64)> = visible
                 .iter()
                 .map(|index| (*index, candidate_score(&candidates[*index].content)))
@@ -572,7 +815,12 @@ mod tests {
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.0.cmp(&b.0))
             });
-            ordered.into_iter().map(|(index, _)| vec![index]).collect()
+            ReviewVote {
+                groups: Some(ordered.into_iter().map(|(index, _)| vec![index]).collect()),
+                requests: 1,
+                input_tokens: 0,
+                output_tokens: 0,
+            }
         }
     }
 
@@ -580,14 +828,22 @@ mod tests {
     #[derive(Debug, Default)]
     struct TiedReviewer;
 
+    #[async_trait]
     impl PeerReviewer for TiedReviewer {
-        fn rank(
+        async fn rank(
             &self,
+            _reviewer_model: &str,
             _task: &Phase0Task,
+            _seed: u64,
             _candidates: &[Candidate],
             visible: &[usize],
-        ) -> Vec<Vec<usize>> {
-            vec![visible.to_vec()]
+        ) -> ReviewVote {
+            ReviewVote {
+                groups: Some(vec![visible.to_vec()]),
+                requests: 1,
+                input_tokens: 0,
+                output_tokens: 0,
+            }
         }
     }
 
@@ -728,5 +984,116 @@ mod tests {
         let portfolio = portfolio();
         assert_eq!(portfolio.best_generation().config.id, "mock-1");
         assert_eq!(portfolio.models().len(), 3);
+    }
+
+    struct StubScorer;
+    impl TaskScorer for StubScorer {
+        fn score(&self, _task: &Phase0Task, answer: &str) -> f64 {
+            if answer.contains("good") { 1.0 } else { 0.0 }
+        }
+    }
+
+    struct ScriptedProvider {
+        replies: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ScriptedProvider {
+        async fn generate(
+            &self,
+            _request: GenerationRequest,
+        ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+            let mut guard = self.replies.lock().unwrap();
+            let content = if guard.is_empty() {
+                "not json".to_string()
+            } else {
+                guard.remove(0)
+            };
+            Ok(converge_providers::GenerationResponse {
+                content,
+                finish_reason: converge_models::FinishReason::Stop,
+                input_tokens: Some(12),
+                output_tokens: Some(6),
+                latency_ms: 1,
+            })
+        }
+
+        async fn health_check(&self) -> Result<converge_models::ProviderHealth, ProviderError> {
+            Ok(converge_models::ProviderHealth {
+                healthy: true,
+                latency_ms: None,
+                message: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn real_selector_picks_verifier_winner_on_code() {
+        let mut code_task = task();
+        code_task.task_id = "code-0001".to_string();
+        code_task.family = Family::Code;
+        let provider = ScriptedProvider {
+            replies: std::sync::Mutex::new(Vec::new()),
+        };
+        let selector = RealSelector::new(&provider, &StubScorer, "unused", 0.2);
+        let candidates = vec![
+            Candidate {
+                model_id: "m1".into(),
+                content: "bad".into(),
+            },
+            Candidate {
+                model_id: "m2".into(),
+                content: "good".into(),
+            },
+        ];
+        assert_eq!(selector.select(&code_task, 0, &candidates).await, 1);
+    }
+
+    #[tokio::test]
+    async fn real_selector_and_llm_reviewer_rank_and_handle_repair_and_drop() {
+        let gen_task = task();
+        let id0 = block_id(&gen_task.task_id, 0, 0);
+        let id1 = block_id(&gen_task.task_id, 0, 1);
+        let valid = format!(
+            r#"{{"scores":[{{"candidate_id":"{id0}","correctness":4,"completeness":4,"reasoning":4,"practicality":4}},{{"candidate_id":"{id1}","correctness":9,"completeness":9,"reasoning":9,"practicality":9}}]}}"#
+        );
+
+        let provider = ScriptedProvider {
+            replies: std::sync::Mutex::new(vec!["bad json".to_string(), valid.clone()]),
+        };
+        let selector = RealSelector::new(&provider, &StubScorer, "best-model", 0.2);
+        let candidates = vec![
+            Candidate {
+                model_id: "m1".into(),
+                content: "first".into(),
+            },
+            Candidate {
+                model_id: "m2".into(),
+                content: "second".into(),
+            },
+        ];
+        assert_eq!(selector.select(&gen_task, 0, &candidates).await, 1);
+
+        let rev_provider = ScriptedProvider {
+            replies: std::sync::Mutex::new(vec!["bad".to_string(), valid]),
+        };
+        let reviewer = LlmPeerReviewer::new(&rev_provider, 0.2);
+        let vote = reviewer
+            .rank("rev-model", &gen_task, 0, &candidates, &[0, 1])
+            .await;
+        assert_eq!(vote.groups, Some(vec![vec![1], vec![0]]));
+        assert_eq!(vote.requests, 2);
+        assert_eq!(vote.input_tokens, 24);
+        assert_eq!(vote.output_tokens, 12);
+
+        let drop_provider = ScriptedProvider {
+            replies: std::sync::Mutex::new(vec!["bad1".to_string(), "bad2".to_string()]),
+        };
+        let drop_reviewer = LlmPeerReviewer::new(&drop_provider, 0.2);
+        let dropped = drop_reviewer
+            .rank("rev-model", &gen_task, 0, &candidates, &[0, 1])
+            .await;
+        assert_eq!(dropped.groups, None);
+        assert_eq!(dropped.requests, 2);
     }
 }
