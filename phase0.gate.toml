@@ -15,8 +15,8 @@ min_tasks_floor  = 150         # insurance when the pilot happens to estimate σ
 # min_tasks = 450
 seeds            = 3
 task_families    = ["code", "generation"]
-blind_judge_model = "judge-outside-portfolio"   # §15.1.13; PLACEHOLDER — replace with a
-                                                # real model outside the portfolio
+blind_judge_model = "qwen2.5-14b-judge"         # §15.1.13; qwen2.5:14b-instruct outside the
+                                                # 3-family portfolio (gemma, llama, mistral)
 
 # --- thresholds: PER FAMILY, used directly by G3/G4 (§15.1.7) ---
 min_gain_pp_review        = 2.0   # f = code,       G3 (Δ_review)

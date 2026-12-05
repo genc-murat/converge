@@ -1,0 +1,55 @@
+# Phase 0 real portfolio for local Ollama (`ollama list`) + out-of-family blind judge.
+# `bench/phase0` uses `Equalization::default().budget_per_task = 6`, which requires a
+# 3-model portfolio so both `equal-generations` (6/3 = 2) and `equal-requests` ((6-3)/3 = 1)
+# divide evenly. All 3 portfolio models belong to distinct families (gemma, llama, mistral),
+# and the blind judge (`qwen2.5-14b-judge`, family `qwen`) sits outside the portfolio
+# (§15.1.13).
+
+[generation_quality]
+gemma2-9b = 0.85
+llama3-1-8b = 0.82
+mistral-7b = 0.78
+
+[judge]
+id = "qwen2.5-14b-judge"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "qwen2.5:14b-instruct"
+family = "qwen"
+context_window = 32768
+max_concurrency = 1
+enabled = true
+capabilities = { streaming = false, structured_output = false, cancellation = false, seed = true }
+
+[[models]]
+id = "gemma2-9b"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "gemma2:9b"
+family = "gemma"
+context_window = 8192
+max_concurrency = 1
+enabled = true
+capabilities = { streaming = false, structured_output = false, cancellation = false, seed = true }
+
+[[models]]
+id = "llama3-1-8b"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "llama3.1:8b"
+family = "llama"
+context_window = 32768
+max_concurrency = 1
+enabled = true
+capabilities = { streaming = false, structured_output = false, cancellation = false, seed = true }
+
+[[models]]
+id = "mistral-7b"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "mistral:7b"
+family = "mistral"
+context_window = 32768
+max_concurrency = 1
+enabled = true
+capabilities = { streaming = false, structured_output = false, cancellation = false, seed = true }
