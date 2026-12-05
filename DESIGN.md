@@ -1001,7 +1001,7 @@ v0.1.0'da yalnızca 4 crate: `converge-models`, `converge-providers`, `converge-
 
 Sürümler başlangıç manifestidir; release öncesi uyumluluk testi ve sabit `Cargo.lock` gerekir. `sqlx` için `runtime-tokio-rustls` seçilir; OpenSSL bağımlılığı yoktur.
 
-**HTTP istemcisi (uygulama notu).** Yukarıdaki `reqwest` satırı hedeftir, bugünkü kod değil: OpenAI-uyumlu provider isteği `tokio` üzerinden düz HTTP/1.1 ile gönderir, çünkü `deny.toml` yalnız MIT/Apache-2.0/Unicode-3.0/Unlicense lisanslarını kabul eder ve OpenSSL'i yasaklar; TLS yığını (`rustls`) MVP'ye alınmadığı için istemci yalnız `http://` konuşur ve `https://` endpoint'ini kurulumda reddeder. TLS gerektiğinde `reqwest` bu satırdaki özelliklerle (`json`, `rustls-tls`, `default-features = false`) devreye alınır ve bu not kalkar.
+**HTTP istemcisi (uygulama notu).** Yukarıdaki `reqwest` satırı (`json`, `rustls-tls`, `default-features = false`) devrededir: OpenAI-uyumlu provider bağlantı havuzu ve `rustls` TLS yığınıyla hem `http://` hem `https://` konuşur; `deny.toml` OpenSSL bağımlılığını (`openssl`, `openssl-sys`) yasaklar.
 
 `config_hash` kanonikleştirmesi: `serde_json` ile anahtarları sıralı (`BTreeMap`/`sort_keys`) çıktı üretilir, sayılar normalize edilir ve SHA-256 ile özetlenir. `DefaultHasher` kullanılmaz (sürümler arası kararlı değildir). Nonce ve permütasyon için `rand`; epsilon-greedy için `StdRng::seed_from_u64(seed)` kullanılır; her hakemin permütasyonu `StdRng::seed_from_u64(seed ^ hash(run_id, round, reviewer_id))` ile türetilir.
 
@@ -1907,7 +1907,7 @@ Bu config compact moddur (3 model) ve geçerlidir; `max_models = 3` olduğundan 
 16. `cost_per_1k_* >= 0`.
 17. `default_strategy ∈ {"adaptive", "all_models"}`; `default_consensus ∈ {"hybrid", "rank_only"}`.
 18. `allow_public_endpoints = false` ise endpoint private olmalı (localhost, 10/8, 172.16/12, 192.168/16); aksi halde config hatası. Public endpoint ancak açıkça `true` ile kullanılır. Hostname'ler IP'ye çözümlenerek denetlenir; bu denetim config yüklenirken bir kez yapılır. İstek-öncesi tekrar doğrulama MVP kapsamı dışıdır: endpoint'ler operatörün yazdığı yerel adreslerdir, hostname çözümlemesi saldırgan denetiminde değildir (§12.2).
-19. Endpoint URL geçerli. Bu build TLS bağlamadığı için doğrulanan şema `http`'dir; `https://` config doğrulamasında reddedilir (yerel bir https proxy arkasında `http` ile bağlanın). `allow_public_endpoints = true` + `http` kombinasyonu API anahtarını plaintext taşır; config yüklenirken uyarı loglanır.
+19. Endpoint URL geçerli `http://` veya `https://` olmalıdır (TLS `rustls` üzerinden sağlanır). `allow_public_endpoints = true` + `http` kombinasyonu API anahtarını plaintext taşır; config yüklenirken uyarı loglanır.
 20. `sqlite` depolama modülü kapalıysa `database` yok sayılır; replay ve persistence devre dışıdır.
 21. `default_strategy = "all_models"` ise 9. kural `m = enabled_models` ile de sağlanmalıdır. `Strategy::AllModels` çalışma anında seçilip bütçe yetmiyorsa run ilk istekten önce `Config` hatasıyla durur (exit 2).
 22. `ConsensusMode::RankOnly` seçildiğinde sentez istekleri yapılmaz; 9. kural Hybrid üst sınırıyla uygulanmaya devam eder (güvenli üst sınır).

@@ -37,12 +37,11 @@ Bir sağlayıcı örneği tüm portföyü taşır: endpoint config'in, model ad�
 | Sağlık | endpoint başına bir kez `GET {prefix}/models`; 2xx sağlıklı |
 | `finish_reason = "length"` | Aday `truncated` işaretlenir; elenmez, `quality_score`u 5.0 ile tavanlanır |
 
-TLS yığını MVP'de yoktur: `https://` endpoint kurulumda reddedilir, çünkü yarıda düşen bir
-run yerine baştan açık hata tercih edilir. Yerel vLLM / llama.cpp / Ollama hedeflenir.
+İstemci `reqwest` (`rustls-tls`, bağlantı havuzu) üzerinden `http://` ve `https://` konuşur; OpenSSL bağlanmaz. Yerel vLLM / llama.cpp / Ollama ile birlikte TLS sonlandırmalı uç noktalar da desteklenir.
 
 ## 3. Endpoint kuralları (§10 kural 18/19)
 
-- Şema yalnız `http://`. `config_snapshot` API anahtarını taşımaz, yalnız `api_key_env` adını
+- Şema `http://` veya `https://` olabilir. `config_snapshot` API anahtarını taşımaz, yalnız `api_key_env` adını
   taşır. Endpoint URL'inde userinfo kabul edilmez (config hatası); kimliği `api_key_env` ile
   verin.
 - Varsayılan olarak özel/loopback adresler kabul edilir; genel bir adres

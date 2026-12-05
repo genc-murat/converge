@@ -68,6 +68,15 @@ impl<'a> Endpoint<'a> {
         self.scheme.eq_ignore_ascii_case("http")
     }
 
+    pub fn base_url(&self) -> String {
+        format!(
+            "{}://{}{}",
+            self.scheme.to_ascii_lowercase(),
+            self.authority,
+            self.prefix
+        )
+    }
+
     /// §10 rule 18: the host must resolve, and to private addresses only. The check
     /// runs once, when the config is loaded: an MVP run talks to operator-written local
     /// endpoints, so a per-request re-check against DNS rebinding is out of scope (§12.2).

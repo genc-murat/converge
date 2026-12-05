@@ -117,7 +117,7 @@ Koşu başlamadan provider bir kez `GET {endpoint}/models` ile yoklanır: sağl�
 değilse hiçbir kol koşmaz, hiçbir artefakt yazılmaz (exit 1). `code` ailesi
 koşulacaksa `--code-scorer container` zorunludur; mock skorlayıcı gerçek koşuda
 reddedilir (exit 2), çünkü mock `code` doğruluğu ölçüm sayılamaz (§15.1.12).
-İstemci yalnız `http://` konuşur (TLS yok, §6.4); endpoint'ler yerel ağdadır.
+İstemci `reqwest` + `rustls` üzerinden `http://` ve `https://` konuşur; bu portföydeki yerel Ollama uç noktaları `http://` üzerindedir.
 
 ## 6. CI duman testi — ölçüm değil
 

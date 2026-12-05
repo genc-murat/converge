@@ -18,7 +18,7 @@ Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 | `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır |
 | Tur döngüsü: generation, review, kalite kapısı, revision/re-eval, convergence, sentez, fallback | çalışır |
 | Kayıt: 8 tablo, WAL, checkpoint, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
-| Sağlayıcı | çalışma zamanında yalnızca `openai-compatible` (**yalnız `http://`**, TLS yığını MVP'de yok); config doğrulaması `"ollama"` adını da tanır (yerel Ollama modelleri `openai-compatible` `/v1` üzerinden bağlanır) |
+| Sağlayıcı | çalışma zamanında `openai-compatible` (`http://` ve `https://`, `reqwest` + `rustls`); config doğrulaması `"ollama"` adını da tanır (yerel Ollama modelleri `openai-compatible` `/v1` üzerinden bağlanır) |
 | Doğrulama | `code-compile`, `sandbox = "none"` (host) veya `"container"` (Docker) |
 | Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | repoda; gerçek endpoint/Docker olmadan ölçüm üretmez |
 

@@ -372,17 +372,6 @@ impl Config {
                 return;
             }
         };
-        if !endpoint.is_http() {
-            push_rule(
-                violations,
-                19,
-                format!(
-                    "model `{}`: `https://` needs a TLS stack this build does not link; put a \
-                     local https proxy in front and point the model at it over `http://`",
-                    model.id
-                ),
-            );
-        }
         if !self.security.allow_public_endpoints {
             if let Err(message) = endpoint.ensure_private() {
                 push_rule(violations, 18, format!("model `{}`: {message}", model.id));
@@ -898,13 +887,12 @@ enabled = true
         let err = Config::parse(&unsupported).unwrap_err();
         assert!(err.to_string().contains("rule 19"), "{err}");
 
-        // Rule 19: this build has no TLS stack, so a model cannot answer over `https`.
+        // Rule 19: both `http://` and `https://` endpoints are accepted (TLS via rustls).
         let tls = example_config().replace(
             "http://192.168.68.55:8000/v1",
             "https://192.168.68.55:8000/v1",
         );
-        let err = Config::parse(&tls).unwrap_err();
-        assert!(err.to_string().contains("rule 19"), "{err}");
+        Config::parse(&tls).expect("https endpoint is accepted");
     }
 
     /// Rule 2 / §8.3: the idempotency key is the upstream model name, so two entries under

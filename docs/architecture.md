@@ -131,6 +131,6 @@ olayları `run_events` tablosunda (`run_id`, tur, tür, yük). §11.2'nin tam me
 
 ## 8. Sınırlar
 
-- Yalnız `openai-compatible` sağlayıcı ve yalnız `http://` (TLS yığını MVP'de yok).
+- `openai-compatible` sağlayıcı `reqwest` + `rustls` ile `http://` ve `https://` konuşur (bağlantı havuzu, OpenSSL yok).
 - Tek süreç, tek SQLite dosyası; dağıtık koordinasyon yok.
 - Ayrı crate'lere bölünme, harici validator kaydı, kalibrasyon verisi ve streaming v0.2'dedir.

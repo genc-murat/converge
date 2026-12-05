@@ -16,9 +16,19 @@ ignore = [
 
 [licenses]
 version = 2
-# Licenses present in today's tree. A new dependency under another license fails
-# the gate until that license has been reviewed and added here.
-allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Unlicense"]
+# Licenses present in today's tree, including `reqwest` + `rustls` (`ISC`,
+# `BSD-3-Clause`, `CDLA-Permissive-2.0`) and `foldhash`/`sqlx` (`Zlib`). A new
+# dependency under another license fails the gate until reviewed and added here.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "ISC",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "Zlib",
+]
 # Workspace crates are unpublished (`publish = false`), so they need no license field.
 private = { ignore = true }
 
