@@ -1542,3 +1542,111 @@ fn the_review_policy_reads_the_round_budget() {
     assert_eq!(policy.request_timeout, Duration::from_secs(7));
     assert_eq!(policy.max_retries, 3);
 }
+
+#[tokio::test]
+async fn seeded_review_weights_affect_scoring_and_replay_reproduces_them() {
+    use converge_models::ModelProfile;
+    let path = temp_path();
+    let config = config(&path);
+    let mut profiles = std::collections::BTreeMap::new();
+    let mut strong = ModelProfile::cold_start("qwen");
+    strong.review_quality = 0.9;
+    strong.observations.review = 5;
+    profiles.insert("qwen".to_string(), strong);
+
+    let mut weak = ModelProfile::cold_start("gemma");
+    weak.review_quality = 0.1;
+    weak.observations.review = 5;
+    profiles.insert("gemma".to_string(), weak);
+
+    let pool = storage::open(&path).await.unwrap();
+    let engine = Engine {
+        pool: pool.clone(),
+        provider: Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+        config,
+        interrupted: Arc::new(AtomicBool::new(false)),
+        profiles,
+    };
+
+    let result = engine
+        .execute(Task::new("Summarize the incident report"))
+        .await
+        .unwrap();
+    assert!(
+        !result.flags.contains(&Flag::UncalibratedReviewers),
+        "calibrated reviewers must clear UncalibratedReviewers: {:?}",
+        result.flags
+    );
+    let replayed = engine.replay(result.run_id).await.unwrap();
+    assert_eq!(replayed, result);
+    close_databases(&[&pool], &path).await;
+}
+
+#[test]
+fn validation_aware_synthesis_pair_skips_sole_passed_and_pairs_multiple_passed() {
+    use super::decide::{RoundState, Ruled, synthesis_pair};
+    use converge_models::{Candidate, TokenUsage, ValidationCheck, ValidationStatus};
+
+    fn ruled_with(model_id: &str, consensus_score: f64, state: ValidationState) -> Ruled {
+        Ruled {
+            candidate: Candidate {
+                id: Uuid::new_v4(),
+                run_id: Uuid::new_v4(),
+                round: 1,
+                model_id: model_id.to_string(),
+                parent_id: None,
+                kind: CandidateKind::Initial,
+                content: model_id.to_string(),
+                truncated: false,
+                finish_reason: converge_models::FinishReason::Stop,
+                validation: Some(ValidationStatus {
+                    status: state,
+                    checks: Vec::<ValidationCheck>::new(),
+                }),
+                token_usage: TokenUsage::default(),
+                latency_ms: 1,
+                created_at: Utc::now(),
+            },
+            quality_score: 8.0,
+            v: if state == ValidationState::Passed {
+                1.0
+            } else {
+                0.0
+            },
+            consensus_score,
+        }
+    }
+
+    let sole_passed = RoundState {
+        ordered: vec![
+            ruled_with("p1", 6.0, ValidationState::Passed),
+            ruled_with("f1", 9.0, ValidationState::Failed),
+            ruled_with("f2", 8.0, ValidationState::Failed),
+        ],
+        flags: Vec::new(),
+        rater: 0.8,
+        answer_agreement: 0.8,
+        producers: Vec::new(),
+    };
+    assert!(
+        synthesis_pair(&sole_passed).is_none(),
+        "must not synthesize when only 1 candidate passed validation"
+    );
+
+    let two_passed = RoundState {
+        ordered: vec![
+            ruled_with("p1", 6.0, ValidationState::Passed),
+            ruled_with("p2", 5.0, ValidationState::Passed),
+            ruled_with("f1", 9.5, ValidationState::Failed),
+        ],
+        flags: Vec::new(),
+        rater: 0.8,
+        answer_agreement: 0.8,
+        producers: Vec::new(),
+    };
+    let (c1, c2) = synthesis_pair(&two_passed).unwrap();
+    assert_eq!(c1.candidate.model_id, "p1");
+    assert_eq!(c2.candidate.model_id, "p2");
+}

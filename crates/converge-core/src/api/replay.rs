@@ -1,8 +1,10 @@
 //! §11.5 deterministic replay and stored-reply reparse helpers for `Engine`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use converge_models::{Candidate, CandidateKind, ConsensusResult, ConvergeError, ReviewSession};
+use converge_models::{
+    Candidate, CandidateKind, ConsensusResult, ConvergeError, ModelProfile, ReviewSession,
+};
 use converge_providers::GenerationResponse;
 use uuid::Uuid;
 
@@ -42,6 +44,12 @@ impl Engine {
         let rubric: Rubric = serde_json::from_str(&inputs.rubric_snapshot).map_err(|err| {
             ConvergeError::ReplayUnavailable(format!("the rubric snapshot does not parse: {err}"))
         })?;
+        let profiles: BTreeMap<String, ModelProfile> =
+            serde_json::from_str(&inputs.profile_snapshot).map_err(|err| {
+                ConvergeError::ReplayUnavailable(format!(
+                    "the profile snapshot does not parse: {err}"
+                ))
+            })?;
         let task = storage::load_task(&self.pool, inputs.task_id)
             .await?
             .ok_or_else(|| ConvergeError::Storage(format!("task {} not found", inputs.task_id)))?;
@@ -56,7 +64,15 @@ impl Engine {
             .await?;
 
         let spent = storage::spent(&self.pool, run_id).await?;
-        let replay = decide(&config, &task, &candidates, &sessions, run_id, spent)?;
+        let replay = decide(
+            &config,
+            &task,
+            &candidates,
+            &sessions,
+            run_id,
+            spent,
+            &profiles,
+        )?;
 
         let differing = differences(&original, &replay);
         if !differing.is_empty() {

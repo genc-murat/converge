@@ -69,7 +69,15 @@ impl Engine {
             self.stop_if_done(run_id, round, deadline).await?;
 
             // §4.5: revision answers the critical-disagreement path once no reviewer is left.
-            let mut state = round_state(&self.config, task, &models, &active, &sessions, round);
+            let mut state = round_state(
+                &self.config,
+                task,
+                &models,
+                &active,
+                &sessions,
+                round,
+                &self.profiles,
+            );
             self.event(
                 run_id,
                 Some(round),
@@ -174,7 +182,15 @@ impl Engine {
         )
         .await?;
         let spent = storage::spent(&self.pool, run_id).await?;
-        let result = decide(&self.config, task, &candidates, &sessions, run_id, spent)?;
+        let result = decide(
+            &self.config,
+            task,
+            &candidates,
+            &sessions,
+            run_id,
+            spent,
+            &self.profiles,
+        )?;
         self.decision_events(run_id, round, &result).await?;
         storage::save_result(&self.pool, &result).await?;
         // §7.7: the checkpoint names the round that would run next.
@@ -400,7 +416,15 @@ impl Engine {
             serde_json::json!({ "revisions": replacements.len() }),
         )
         .await?;
-        *state = round_state(&self.config, task, models, active, sessions, round);
+        *state = round_state(
+            &self.config,
+            task,
+            models,
+            active,
+            sessions,
+            round,
+            &self.profiles,
+        );
         Ok(placed)
     }
 }

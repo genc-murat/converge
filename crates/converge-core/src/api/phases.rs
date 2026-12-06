@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::Engine;
-use super::decide::{RoundState, active_set, by_consensus, review_policy, round_state, score};
+use super::decide::{RoundState, active_set, review_policy, round_state, score, synthesis_pair};
 use crate::request::{Policy, Record};
 use crate::rubric::Rubric;
 use crate::storage::{self, Job, LlmPhase};
@@ -376,7 +376,7 @@ impl Engine {
                 .map(|model| reviewers::Reviewer {
                     id: model.id.clone(),
                     family: model.family.clone(),
-                    utility: 1.0,
+                    utility: self.reviewer_utility(&model.id),
                 })
                 .collect(),
         );
@@ -595,20 +595,25 @@ impl Engine {
         if active.len() < 2 {
             return Ok(());
         }
-        let state = round_state(&self.config, task, models, &active, sessions, round);
-        let by_consensus = by_consensus(&state);
-        let (Some(first), Some(second)) = (by_consensus.first(), by_consensus.get(1)) else {
+        let state = round_state(
+            &self.config,
+            task,
+            models,
+            &active,
+            sessions,
+            round,
+            &self.profiles,
+        );
+        let Some((first, second)) = synthesis_pair(&state) else {
             return Ok(());
         };
-        let (first, second) = (*first, *second);
         let pool = reviewers::Pool::new(
             models
                 .iter()
                 .map(|model| reviewers::Reviewer {
                     id: model.id.clone(),
                     family: model.family.clone(),
-                    // §3.2: an unseeded portfolio has one prior for every model.
-                    utility: 1.0,
+                    utility: self.model_utility(&model.id),
                 })
                 .collect(),
         );

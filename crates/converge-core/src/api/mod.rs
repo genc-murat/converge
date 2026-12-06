@@ -199,7 +199,8 @@ impl Engine {
             .map_err(|err| ConvergeError::Config(format!("cannot snapshot the config: {err}")))?;
         let rubric_snapshot = serde_json::to_string(&rubric)
             .map_err(|err| ConvergeError::Storage(format!("cannot snapshot the rubric: {err}")))?;
-        let profile_snapshot = self.profile_snapshot(&models)?;
+        let all_enabled: Vec<ModelConfig> = self.config.enabled_models().cloned().collect();
+        let profile_snapshot = self.profile_snapshot(&all_enabled)?;
         let prompt_snapshot = templates::snapshot()?;
 
         storage::insert_task(&self.pool, &task).await?;
@@ -295,7 +296,15 @@ impl Engine {
         // §5's compact arms read the previous round, so the resumed loop enters with it.
         let previous = (round > FIRST_ROUND).then(|| {
             let before = active_set(&candidates, round - 1);
-            round_state(&self.config, &task, &models, &before, &sessions, round - 1)
+            round_state(
+                &self.config,
+                &task,
+                &models,
+                &before,
+                &sessions,
+                round - 1,
+                &self.profiles,
+            )
         });
         let outcome = self
             .drive(run_id, &task, models, candidates, sessions, previous, round)
@@ -572,16 +581,49 @@ impl Engine {
         Ok(())
     }
 
+    /// §3.1: seeded generation utility when calibrated, cold prior `1.0` otherwise.
+    pub(super) fn model_utility(&self, id: &str) -> f64 {
+        self.profiles
+            .get(id)
+            .filter(|profile| profile.observations.generation > 0)
+            .map_or(1.0, |profile| profile.generation_quality)
+    }
+
+    /// §3.1: seeded review utility when calibrated, cold prior `1.0` otherwise.
+    pub(super) fn reviewer_utility(&self, id: &str) -> f64 {
+        self.profiles
+            .get(id)
+            .filter(|profile| profile.observations.review > 0)
+            .map_or(1.0, |profile| profile.review_quality)
+    }
+
     /// §3.7: `all_models` generates with the whole enabled portfolio, `adaptive` starts from
-    /// `initial_models` in config order.
+    /// `initial_models` (ordered by seeded `generation_quality` descending when calibrated,
+    /// preserving config order on cold start or ties).
     fn models_for(&self, task: &Task) -> Vec<ModelConfig> {
         let enabled: Vec<ModelConfig> = self.config.enabled_models().cloned().collect();
         match task.strategy {
             Strategy::AllModels => enabled,
-            Strategy::Adaptive => enabled
-                .into_iter()
-                .take(self.config.orchestration.initial_models)
-                .collect(),
+            Strategy::Adaptive => {
+                let mut indexed: Vec<(usize, ModelConfig)> =
+                    enabled.into_iter().enumerate().collect();
+                if indexed.iter().any(|(_, model)| {
+                    self.profiles
+                        .get(&model.id)
+                        .is_some_and(|profile| profile.observations.generation > 0)
+                }) {
+                    indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+                        self.model_utility(&b.id)
+                            .total_cmp(&self.model_utility(&a.id))
+                            .then_with(|| idx_a.cmp(idx_b))
+                    });
+                }
+                indexed
+                    .into_iter()
+                    .take(self.config.orchestration.initial_models)
+                    .map(|(_, model)| model)
+                    .collect()
+            }
         }
     }
 
@@ -599,7 +641,7 @@ impl Engine {
             .config
             .enabled_models()
             .filter(|model| !models.iter().any(|used| used.id == model.id))
-            .map(|model| (model.id.as_str(), 1.0))
+            .map(|model| (model.id.as_str(), self.model_utility(&model.id)))
             .collect();
         let id = utility::growth(budget, round, producers, used_requests, &unused)?;
         self.config

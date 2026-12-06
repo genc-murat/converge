@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use converge_models::{
     Candidate, CandidateKind, ConfidenceBand, ConsensusResult, ConvergeError, ExecutionBudget,
-    Flag, ModelConfig, ReviewSession, Task, TerminationReason, ValidationState,
+    Flag, ModelConfig, ModelProfile, ReviewSession, Task, TerminationReason, ValidationState,
 };
 use uuid::Uuid;
 
@@ -59,6 +59,7 @@ pub(super) fn decide(
     sessions: &[ReviewSession],
     run_id: Uuid,
     spent: Spending,
+    profiles: &BTreeMap<String, ModelProfile>,
 ) -> Result<ConsensusResult, ConvergeError> {
     let budget = config.resolve_budget(task.budget.as_ref(), None)?;
     // §11.5: the ceiling is judged on the run's recorded requests, the same rows `replay`
@@ -87,7 +88,15 @@ pub(super) fn decide(
     let mut terminal = None;
     for &round in &rounds {
         let active = active_set(candidates, round);
-        let state = round_state(config, task, &config.models, &active, sessions, round);
+        let state = round_state(
+            config,
+            task,
+            &config.models,
+            &active,
+            sessions,
+            round,
+            profiles,
+        );
         let stopped = convergence::stop(
             &convergence::AfterRound {
                 round,
@@ -296,17 +305,40 @@ pub(super) fn limits(config: &Config, budget: &ExecutionBudget) -> convergence::
     }
 }
 
-/// §4.7.1: the round's candidates by `consensus_score` descending, ties by `candidate_id`
-/// ascending — the first two are `C1` and `C2`.
-pub(super) fn by_consensus(state: &RoundState) -> Vec<&Ruled> {
-    let mut ruled: Vec<&Ruled> = state.ordered.iter().collect();
-    ruled.sort_by(|left, right| {
-        right
-            .consensus_score
-            .total_cmp(&left.consensus_score)
-            .then_with(|| left.candidate.id.cmp(&right.candidate.id))
+/// §4.7.1: validation-aware synthesis pair — when any candidate passed external
+/// validation, only `Passed` candidates are eligible (preserving `state.ordered` order,
+/// and returning `None` if fewer than 2 passed so a sole verified winner is never
+/// overwritten by synthesis). Otherwise falls back to the top two by consensus score.
+pub(super) fn synthesis_pair(state: &RoundState) -> Option<(&Ruled, &Ruled)> {
+    let has_passed = state.ordered.iter().any(|ruled| {
+        ruled
+            .candidate
+            .validation
+            .as_ref()
+            .is_some_and(|validation| validation.status == ValidationState::Passed)
     });
-    ruled
+    if has_passed {
+        let passed: Vec<&Ruled> = state
+            .ordered
+            .iter()
+            .filter(|ruled| {
+                ruled
+                    .candidate
+                    .validation
+                    .as_ref()
+                    .is_some_and(|validation| validation.status == ValidationState::Passed)
+            })
+            .collect();
+        let (Some(first), Some(second)) = (passed.first(), passed.get(1)) else {
+            return None;
+        };
+        return Some((*first, *second));
+    }
+    let ranked = by_consensus(state);
+    let (Some(first), Some(second)) = (ranked.first(), ranked.get(1)) else {
+        return None;
+    };
+    Some((*first, *second))
 }
 
 /// §5: compact mode's Δ — the best candidate's producer's `quality_score` against the same
@@ -345,6 +377,19 @@ pub(super) fn score(previous: Option<&[Ruled]>, candidate: &Candidate) -> f64 {
         .map_or(1.0, |ruled| ruled.consensus_score)
 }
 
+/// §4.7.1: the round's candidates by `consensus_score` descending, ties by `candidate_id`
+/// ascending — the first two are `C1` and `C2`.
+pub(super) fn by_consensus(state: &RoundState) -> Vec<&Ruled> {
+    let mut ruled: Vec<&Ruled> = state.ordered.iter().collect();
+    ruled.sort_by(|left, right| {
+        right
+            .consensus_score
+            .total_cmp(&left.consensus_score)
+            .then_with(|| left.candidate.id.cmp(&right.candidate.id))
+    });
+    ruled
+}
+
 /// §4.2–§4.6 over one round's recorded answers: weights, the §4.2.4 ranks and scores, the
 /// §4.2.7 order, the §4.3 agreements and the §5 producer ranking.
 pub(super) fn round_state(
@@ -354,6 +399,7 @@ pub(super) fn round_state(
     candidates: &[Candidate],
     sessions: &[ReviewSession],
     round: u8,
+    profiles: &BTreeMap<String, ModelProfile>,
 ) -> RoundState {
     let sessions = round_sessions(sessions, round, candidates);
     let validators_enabled = code_compile_enabled(config);
@@ -374,9 +420,11 @@ pub(super) fn round_state(
             .into_iter()
             .map(|id| weights::Reviewer {
                 family: family(models, &id).to_string(),
+                review_quality: profiles
+                    .get(&id)
+                    .filter(|profile| profile.observations.review > 0)
+                    .map(|profile| profile.review_quality),
                 id,
-                // §4.2.3: calibration is a v0.2 input; an uncalibrated panel is neutral.
-                review_quality: None,
             })
             .collect::<Vec<_>>(),
         config.orchestration.family_weight_cap,
@@ -522,11 +570,7 @@ fn synthesis_outcome(
     let synthesis = candidates
         .iter()
         .find(|candidate| candidate.round == round && candidate.kind == CandidateKind::Synthesis)?;
-    let by_consensus = by_consensus(state);
-    let (Some(first), Some(second)) = (by_consensus.first(), by_consensus.get(1)) else {
-        return None;
-    };
-    let (first, second) = (*first, *second);
+    let (first, second) = synthesis_pair(state)?;
     let judged: Vec<&ReviewSession> = sessions
         .iter()
         .filter(|session| {

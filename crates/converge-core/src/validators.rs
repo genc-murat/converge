@@ -38,6 +38,22 @@ pub struct CodeCompile {
     pub timeout: Duration,
 }
 
+/// Extracts the first Markdown fenced code block when present; otherwise returns `content` verbatim.
+pub fn extract_code(content: &str) -> &str {
+    let Some(open) = content.find("```") else {
+        return content;
+    };
+    let after_open = &content[open + 3..];
+    let Some(newline) = after_open.find('\n') else {
+        return content;
+    };
+    let body = &after_open[newline + 1..];
+    let Some(close) = body.find("```") else {
+        return content;
+    };
+    body[..close].trim()
+}
+
 impl CodeCompile {
     pub const NAME: &'static str = "code-compile";
 
@@ -47,7 +63,7 @@ impl CodeCompile {
         if task.task_type != TaskType::Code {
             return check(CheckStatus::Skipped, "only Code tasks are compiled");
         }
-        let status = self.compile(&candidate.content);
+        let status = self.compile(extract_code(&candidate.content));
         let details = match status {
             CheckStatus::Passed => "cargo check exited 0",
             CheckStatus::Failed => "cargo check exited non-zero",
@@ -294,6 +310,12 @@ mod tests {
         );
         assert_eq!(ok.status, CheckStatus::Passed);
         assert_eq!(ok.name, "code-compile");
+
+        let fenced = compiler().check(
+            &candidate("```rust\npub fn add(left: u8, right: u8) -> u8 { left + right }\n```"),
+            &task(TaskType::Code),
+        );
+        assert_eq!(fenced.status, CheckStatus::Passed);
 
         let broken = compiler().check(&candidate("pub fn add( {"), &task(TaskType::Code));
         assert_eq!(broken.status, CheckStatus::Failed);

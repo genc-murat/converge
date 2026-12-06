@@ -409,6 +409,8 @@ CalibrationFactor = 1.0   # MVP
 
 `review_quality` verisi yoksa tüm `W_j = 1.0`; `uncalibrated_reviewers` bayrağı atılır.
 
+**Consensus v2 notu:** `ModelProfile` (`profile_snapshot`) içinde `observations.review > 0` ise her hakemin `review_quality` değeri doğrudan `W_j` ağırlığına girer; soğuk başlangıçta (`observations.review == 0`) nötr `1.0` korunur ve `uncalibrated_reviewers` atılır. `replay` modülü aynı ağırlıkları kaydedilmiş `profile_snapshot`'tan yeniden kurar.
+
 **Aile tavanı (v1.3.12: opt-in, varsayılan kapalı).** `family_weight_cap` tanımlıysa (`0 < x <= 1`) bir ailenin toplam `W_j`'si toplam ağırlığın bu oranını aşarsa, o ailenin ağırlıkları cap'e çekilir; kalan ağırlıklar diğer aileler arasında yeniden normalize edilir ve `family_weight_capped` bayrağı atılır. Tanımsızsa (varsayılan) cap uygulanmaz.
 
 **Neden varsayılan kapalı (v1.3.12).** Cap'in gerekçesi "aynı aileden iki model aynı hatayı yapar" varsayımıydı; ölçüm bunu desteklemiyor. Kohli (2026, §20): aynı aile çiftlerinde φ ≈ 0.44, aileler arası ortalamada φ ≈ 0.39 — fark yalnızca 0.047; en yüksek korelasyonlu üç çift **aileler arası** (Claude×Gemini 0.60, GPT-4o×Claude 0.59, Mistral×DeepSeek 0.56); her aileden bir model seçmek `n_eff`'i artırmıyor (9 hakem → 2.18, aile başına bir → 1.93). Korelasyonun kaynağı aile değil **madde zorluğu**: tüm modeller aynı sorularda aynı hatayı yapıyor. Bu yüzden cap gerçek korelasyon kaynağını hedeflemiyor, yalnızca ağırlıkları keyfî biçimde bozuyor. Bağımsızlık `n_eff` ile **ölçülür** (§4.3.3), aile adıyla varsayılmaz.
@@ -682,6 +684,8 @@ S  = sentezleyici çıktısı
 ```
 
 `C1`/`C2` her iki modda `consensus_score` sırasıyla seçilir; `ValidationFirst` yalnızca **final seçimi** etkiler, sentez çiftini değiştirmez (doğrulama-farkında çift seçimi v0.2).
+
+**Consensus v2 notu:** `synthesis_pair` artık doğrulama-farkındadır: `Passed` durumundaki aday sayısı ≥ 2 ise yalnızca `Passed` adaylar arasından en yüksek `consensus_score`'lu ilk iki aday eşleştirilir; yalnızca 1 aday `Passed` ise zayıf/hatalı bir adayla birleştirilerek bozulmaması için sentez atlanır; hiç `Passed` aday yoksa `consensus_score` sırasındaki ilk iki aday seçilir.
 
 **Sentezleyici seçimi (v1.3.2):** Sentezleyici, aktif aday setinin üreticileri arasından şu kuralla seçilir:
 
@@ -1454,6 +1458,8 @@ pub enum SandboxMode { Container, None }
 **Built-in `code-compile` (MVP):** Adayı, görev `task_type = Code` iken `cargo check` (edition 2024) ile derler; çıkış kodu 0 → `Passed`, ≠0 → `Failed`, timeout/crash → `Error`, Code dışı görevde → `Skipped`. `sandbox = "container"` ise derleme, non-root + read-only FS + ağ yok + CPU/bellek/süreç limiti + `timeout_seconds` limitli, digest'e pinlenmiş sabit container image'iyle yapılır: MVP'de **`rust:1.85-slim@sha256:9f841bbe…`** (Docker Hub resmi Rust image'ı; etiket MSRV 1.85'e karşılık gelir, digest retag'e karşı sabitler, §6.3) — image referansı kodda sabittir, config'de taşınmaz; `"none"` ise host'ta çalışır. Keyfi shell komutu çalıştırılmaz (§12.2).
 
 **Seçimdeki rolü (v1.3.11):** `[validators].enabled` boş değilse ve en az bir aday `Passed`/`Failed` ürettiyse run `ValidationFirst` modundadır; final seçim §4.2.7'deki doğrulama-öncelikli sırayla yapılır. `code-compile` yalnızca derleme kanıtıdır; yürütme/test kanıtı (`code-test`, v0.2) doğrulama gücünü artırır.
+
+**Consensus v2 notu:** `CodeCompile::check`, markdown kod çitleriyle (ör. ````rust ... ````) sarılı yanıtların derleme öncesi yanlış biçimde reddedilmesini önlemek için `extract_code` ile saf Rust kodunu çıkarır.
 
 **Uygulama notu (v1.3.26, `P4-09`):** Validator `converge-core` içindeki `validators` modülündedir. `CodeCompile` yalnız `task_type = Code` için derler; diğer tiplerde kontrol `Skipped`'tır. Aday içeriği geçici bir dizinde tek dosyalık crate olarak (`edition 2024`) yazılır, `cargo check --offline` çalışır ve **yalnız çıkış kodu** okunur: 0 → `Passed`, ≠0 → `Failed`, süreç başlamazsa ya da `timeout_seconds` aşılırsa süreç öldürülür ve `Error` döner. `sandbox = none` host'ta `cargo`, `container` sabit `rust:1.85-slim` imajında `docker run --rm --network none` ile çalışır; geçici dizin tek mount'tur ve iş bitince silinir. `CodeCompile::check` senkrondur (çocuk süreç bekler); §7.8'deki async `Validator` yüzeyi motorda bunun üzerine sarılır, bu yüzden modül şimdilik ayrı bir trait ya da `async-trait` bağımlılığı taşımıyor. `assess` §4.6'yı uygular: validator yapılandırılmamışsa `NotConfigured`/0.5, karar veren kontrol yoksa (hepsi `Skipped`) `Skipped`/0.5, aksi halde `V = P/(P+F+E)` ve `F+E > 0` ise `Failed`, değilse `Passed`; `Skipped` paydaya girmez, `Error` başarısız sayılır. `Failed` aday fallback zincirinde atlanır (`synthesis::fallback`), hiçbiri geçmezse en iyi kalite skoru `BestCandidate` + `Low` olur.
 
