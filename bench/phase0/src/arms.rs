@@ -124,9 +124,10 @@ pub trait Selector: Send + Sync {
 }
 
 /// Outcome of one reviewer's ballot (§8.4: `groups = None` when repair fails).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReviewVote {
     pub groups: Option<Vec<Vec<usize>>>,
+    pub scores: BTreeMap<usize, f64>,
     pub requests: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -193,6 +194,7 @@ impl PeerReviewer for MockPeerReviewer {
         }
         ReviewVote {
             groups: Some(groups),
+            scores: BTreeMap::new(),
             requests: 1,
             input_tokens: 0,
             output_tokens: 0,
@@ -315,6 +317,7 @@ impl PeerReviewer for LlmPeerReviewer<'_> {
         if visible.is_empty() {
             return ReviewVote {
                 groups: Some(Vec::new()),
+                scores: BTreeMap::new(),
                 requests: 0,
                 input_tokens: 0,
                 output_tokens: 0,
@@ -343,11 +346,13 @@ impl PeerReviewer for LlmPeerReviewer<'_> {
         .await
         {
             Ok(reply) => {
+                let mut scores_by_index = BTreeMap::new();
                 let mut scored: Vec<(usize, u32)> = visible
                     .iter()
                     .zip(&blocks)
                     .map(|(&cand_idx, (id, _))| {
                         let r = reply.scores[id];
+                        scores_by_index.insert(cand_idx, r.normalized());
                         let raw = u32::from(r.correctness) * 15
                             + u32::from(r.completeness) * 40
                             + u32::from(r.reasoning) * 10
@@ -368,6 +373,7 @@ impl PeerReviewer for LlmPeerReviewer<'_> {
                 }
                 ReviewVote {
                     groups: Some(groups),
+                    scores: scores_by_index,
                     requests: reply.requests,
                     input_tokens: reply.input_tokens,
                     output_tokens: reply.output_tokens,
@@ -380,6 +386,7 @@ impl PeerReviewer for LlmPeerReviewer<'_> {
                 );
                 ReviewVote {
                     groups: None,
+                    scores: BTreeMap::new(),
                     requests,
                     input_tokens,
                     output_tokens,
@@ -418,6 +425,7 @@ pub struct ArmRunner<'a> {
     portfolio: &'a Portfolio,
     selector: &'a dyn Selector,
     reviewer: &'a dyn PeerReviewer,
+    verifier: Option<&'a dyn TaskScorer>,
     protocol: Protocol,
 }
 
@@ -434,8 +442,14 @@ impl<'a> ArmRunner<'a> {
             portfolio,
             selector,
             reviewer,
+            verifier: None,
             protocol,
         }
+    }
+
+    pub fn with_verifier(mut self, verifier: &'a dyn TaskScorer) -> Self {
+        self.verifier = Some(verifier);
+        self
     }
 
     pub async fn run(
@@ -560,21 +574,50 @@ impl<'a> ArmRunner<'a> {
         Ok(response.content)
     }
 
-    /// Peer review, rank aggregation, and synthesis only when the top rank ties.
+    /// Verify-first filtering, profile-weighted leniency-normalized peer review, and gated
+    /// synthesis only when the top score ties (Consensus v2).
     async fn panel_rank(&self, task: &Phase0Task, seed: u64) -> Result<PairRun, ProviderError> {
         let arm = Arm::PanelRank;
         let samples = self.protocol.samples(arm);
         let mut draft = self.sample_panel(task, seed, arm, samples).await?;
 
-        // Every model reviews the candidates it did not produce (self-review ban, §3.4).
-        let mut ranks: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for reviewer in self.portfolio.models() {
-            let visible: Vec<usize> = draft
+        // 1. Verify-first filter for verifiable (`code`) tasks when a verifier is attached.
+        let mut pool_indices: Vec<usize> = (0..draft.candidates.len()).collect();
+        let mut verifier_scores: Option<Vec<f64>> = None;
+        if task.family == Family::Code
+            && let Some(verifier) = self.verifier
+        {
+            let scores: Vec<f64> = draft
                 .candidates
                 .iter()
-                .enumerate()
-                .filter(|(_, candidate)| candidate.model_id != reviewer.config.id)
-                .map(|(index, _)| index)
+                .map(|candidate| verifier.score(task, &candidate.content))
+                .collect();
+            let max_v = scores.iter().copied().fold(0.0_f64, f64::max);
+            if max_v > 0.0 {
+                let best: Vec<usize> = scores
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, score)| (**score - max_v).abs() < 1e-12)
+                    .map(|(index, _)| index)
+                    .collect();
+                if best.len() == 1 || identical_code(&draft.candidates, &best) {
+                    draft.answer = draft.candidates[best[0]].content.clone();
+                    return Ok(draft.finish());
+                }
+                pool_indices = best;
+            }
+            verifier_scores = Some(scores);
+        }
+
+        // 2. Peer review over `pool_indices` (self-review ban, §3.4), with profile weights
+        //    and leniency-centered rubric scores.
+        let mut stats: BTreeMap<usize, (f64, f64, f64)> = BTreeMap::new();
+        let mut saw_real_scores = false;
+        for reviewer in self.portfolio.models() {
+            let visible: Vec<usize> = pool_indices
+                .iter()
+                .copied()
+                .filter(|&index| draft.candidates[index].model_id != reviewer.config.id)
                 .collect();
             if visible.is_empty() {
                 continue;
@@ -593,40 +636,62 @@ impl<'a> ArmRunner<'a> {
             draft.input_tokens += vote.input_tokens;
             draft.output_tokens += vote.output_tokens;
             if let Some(ranking) = vote.groups {
+                let weight = reviewer.generation_quality.max(0.01);
+                let has_scores = !vote.scores.is_empty();
+                if has_scores {
+                    saw_real_scores = true;
+                }
+                let mean_score = if has_scores {
+                    vote.scores.values().sum::<f64>() / vote.scores.len() as f64
+                } else {
+                    0.0
+                };
+                let levels = ranking.len();
                 for (position, group) in ranking.iter().enumerate() {
-                    for index in group {
-                        ranks.entry(*index).or_default().push(position);
+                    let norm_rank = if levels <= 1 {
+                        0.0
+                    } else {
+                        position as f64 / (levels - 1) as f64
+                    };
+                    for &index in group {
+                        let centered = vote
+                            .scores
+                            .get(&index)
+                            .map_or(0.0, |score| score - mean_score);
+                        let entry = stats.entry(index).or_insert((0.0, 0.0, 0.0));
+                        entry.0 += weight;
+                        entry.1 += weight * norm_rank;
+                        entry.2 += weight * centered;
                     }
                 }
             }
         }
 
-        // Mean rank per candidate; lower is better, index breaks exact ties.
-        let mut ranked: Vec<(usize, f64)> = ranks
-            .iter()
-            .map(|(index, positions)| {
-                let mean = positions.iter().sum::<usize>() as f64 / positions.len() as f64;
-                (*index, mean)
+        let mut ranked: Vec<(usize, f64)> = stats
+            .into_iter()
+            .filter(|(_, (w_sum, _, _))| *w_sum > 0.0)
+            .map(|(index, (w_sum, rank_sum, centered_sum))| {
+                let weighted_norm_rank = rank_sum / w_sum;
+                let weighted_centered = centered_sum / w_sum;
+                let combined = (1.0 - weighted_norm_rank) + weighted_centered;
+                (index, combined)
             })
             .collect();
-        ranked.sort_by(|a, b| {
-            a.1.partial_cmp(&b.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        // A single-model portfolio leaves no candidate visible to its reviewer.
-        let Some((best, best_mean)) = ranked.first().copied() else {
+        // A single-model portfolio or all-dropped panel keeps the best available candidate.
+        let Some((best, best_combined)) = ranked.first().copied() else {
+            let fallback_idx = pool_indices.first().copied().unwrap_or(0);
             draft.answer = draft
                 .candidates
-                .first()
+                .get(fallback_idx)
                 .map(|candidate| candidate.content.clone())
                 .unwrap_or_default();
             return Ok(draft.finish());
         };
         let tied: Vec<usize> = ranked
             .iter()
-            .filter(|(_, mean)| *mean == best_mean)
+            .filter(|(_, score)| (best_combined - *score).abs() <= 1e-9)
             .map(|(index, _)| *index)
             .collect();
 
@@ -635,8 +700,25 @@ impl<'a> ArmRunner<'a> {
             return Ok(draft.finish());
         }
 
-        // Tie: synthesize from the tied candidates with a model that owns none of
-        // them; when every model owns a tied candidate, the best one does it.
+        // 3. Gated tie synthesis: pick the best tied candidate as safe fallback and require
+        //    synthesis `S` to beat or match (for code) the fallback before accepting it.
+        let model_quality = |model_id: &str| -> f64 {
+            self.portfolio
+                .models()
+                .iter()
+                .find(|model| model.config.id == model_id)
+                .map_or(0.0, |model| model.generation_quality)
+        };
+        let best_tied = *tied
+            .iter()
+            .max_by(|&&a, &&b| {
+                model_quality(&draft.candidates[a].model_id)
+                    .total_cmp(&model_quality(&draft.candidates[b].model_id))
+                    .then_with(|| b.cmp(&a))
+            })
+            .expect("tied is non-empty");
+        let max_tied_quality = model_quality(&draft.candidates[best_tied].model_id);
+
         let synthesizer = self
             .portfolio
             .models()
@@ -644,12 +726,9 @@ impl<'a> ArmRunner<'a> {
             .filter(|model| {
                 tied.iter()
                     .all(|index| draft.candidates[*index].model_id != model.config.id)
+                    && model.generation_quality >= 0.9 * max_tied_quality
             })
-            .max_by(|a, b| {
-                a.generation_quality
-                    .partial_cmp(&b.generation_quality)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .max_by(|a, b| a.generation_quality.total_cmp(&b.generation_quality))
             .unwrap_or_else(|| self.portfolio.best_generation())
             .clone();
 
@@ -666,7 +745,7 @@ impl<'a> ArmRunner<'a> {
              candidates. Output ONLY the final answer (for code tasks, output only valid \
              Rust code with no explanation or markdown prose).",
         );
-        draft.answer = self
+        let synth_text = self
             .generate(
                 &mut draft,
                 arm,
@@ -676,8 +755,71 @@ impl<'a> ArmRunner<'a> {
                 sample_seed(seed, tied.len()),
             )
             .await?;
+
+        let fallback_content = draft.candidates[best_tied].content.clone();
+        if task.family == Family::Code
+            && let Some(verifier) = self.verifier
+        {
+            let fallback_v = verifier_scores
+                .as_ref()
+                .map_or_else(|| verifier.score(task, &fallback_content), |v| v[best_tied]);
+            let synth_v = verifier.score(task, &synth_text);
+            draft.answer = if synth_v >= fallback_v {
+                synth_text
+            } else {
+                fallback_content
+            };
+        } else if task.family == Family::Generation && saw_real_scores {
+            let gate_reviewer = self
+                .portfolio
+                .models()
+                .iter()
+                .find(|model| model.config.id != synthesizer.config.id)
+                .unwrap_or_else(|| self.portfolio.best_generation());
+            let pair_cands = [
+                Candidate {
+                    model_id: synthesizer.config.id.clone(),
+                    content: synth_text.clone(),
+                },
+                draft.candidates[best_tied].clone(),
+            ];
+            let vote = self
+                .reviewer
+                .rank(
+                    &gate_reviewer.config.model_name,
+                    task,
+                    sample_seed(seed, tied.len() + 1),
+                    &pair_cands,
+                    &[0, 1],
+                )
+                .await;
+            draft.review_requests += vote.requests;
+            draft.input_tokens += vote.input_tokens;
+            draft.output_tokens += vote.output_tokens;
+            let synth_wins = match (vote.scores.get(&0), vote.scores.get(&1)) {
+                (Some(s_synth), Some(s_fallback)) => s_synth > s_fallback,
+                _ => false,
+            };
+            draft.answer = if synth_wins {
+                synth_text
+            } else {
+                fallback_content
+            };
+        } else {
+            draft.answer = synth_text;
+        }
         Ok(draft.finish())
     }
+}
+
+fn identical_code(candidates: &[Candidate], indices: &[usize]) -> bool {
+    let Some(&first) = indices.first() else {
+        return true;
+    };
+    let expected = crate::code::extract_code(&candidates[first].content).trim();
+    indices[1..]
+        .iter()
+        .all(|&index| crate::code::extract_code(&candidates[index].content).trim() == expected)
 }
 
 #[derive(Debug, Default)]
@@ -817,6 +959,7 @@ mod tests {
             });
             ReviewVote {
                 groups: Some(ordered.into_iter().map(|(index, _)| vec![index]).collect()),
+                scores: BTreeMap::new(),
                 requests: 1,
                 input_tokens: 0,
                 output_tokens: 0,
@@ -840,6 +983,7 @@ mod tests {
         ) -> ReviewVote {
             ReviewVote {
                 groups: Some(vec![visible.to_vec()]),
+                scores: BTreeMap::new(),
                 requests: 1,
                 input_tokens: 0,
                 output_tokens: 0,
@@ -1082,6 +1226,8 @@ mod tests {
             .rank("rev-model", &gen_task, 0, &candidates, &[0, 1])
             .await;
         assert_eq!(vote.groups, Some(vec![vec![1], vec![0]]));
+        assert!((vote.scores[&0] - 0.4).abs() < 1e-9);
+        assert!((vote.scores[&1] - 0.9).abs() < 1e-9);
         assert_eq!(vote.requests, 2);
         assert_eq!(vote.input_tokens, 24);
         assert_eq!(vote.output_tokens, 12);
@@ -1094,6 +1240,168 @@ mod tests {
             .rank("rev-model", &gen_task, 0, &candidates, &[0, 1])
             .await;
         assert_eq!(dropped.groups, None);
+        assert!(dropped.scores.is_empty());
         assert_eq!(dropped.requests, 2);
+    }
+
+    #[tokio::test]
+    async fn panel_rank_verify_first_short_circuits_sole_passing_code() {
+        struct Mock2Passes;
+        impl TaskScorer for Mock2Passes {
+            fn score(&self, _task: &Phase0Task, answer: &str) -> f64 {
+                if answer.contains("mock[mock-2]") {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+        struct PanicReviewer;
+        #[async_trait]
+        impl PeerReviewer for PanicReviewer {
+            async fn rank(
+                &self,
+                _reviewer_model: &str,
+                _task: &Phase0Task,
+                _seed: u64,
+                _candidates: &[Candidate],
+                _visible: &[usize],
+            ) -> ReviewVote {
+                panic!("peer reviewer must not be called when verify-first yields one unique pass");
+            }
+        }
+
+        let mut code_task = task();
+        code_task.task_id = "code-0001".to_string();
+        code_task.family = Family::Code;
+        let portfolio = portfolio();
+        let provider = MockProvider::from_models(&portfolio.configs());
+        let verifier = Mock2Passes;
+        let run = runner(
+            &provider,
+            &portfolio,
+            &MockScoreSelector,
+            &PanicReviewer,
+            BudgetProfile::EqualRequests,
+        )
+        .with_verifier(&verifier)
+        .run(Arm::PanelRank, &code_task, 0)
+        .await
+        .unwrap();
+
+        assert_eq!(run.review_requests, 0);
+        assert!(run.answer.contains("mock[mock-2]"));
+    }
+
+    #[tokio::test]
+    async fn panel_rank_gated_synthesis_rejects_broken_code_synthesis() {
+        struct Mock1And3Pass;
+        impl TaskScorer for Mock1And3Pass {
+            fn score(&self, _task: &Phase0Task, answer: &str) -> f64 {
+                if (answer.contains("mock[mock-1]") || answer.contains("mock[mock-3]"))
+                    && !answer.contains("CANDIDATE")
+                {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+
+        let mut code_task = task();
+        code_task.task_id = "code-0002".to_string();
+        code_task.family = Family::Code;
+        let portfolio = portfolio();
+        let provider = MockProvider::from_models(&portfolio.configs());
+        let verifier = Mock1And3Pass;
+        let run = runner(
+            &provider,
+            &portfolio,
+            &MockScoreSelector,
+            &TiedReviewer,
+            BudgetProfile::EqualRequests,
+        )
+        .with_verifier(&verifier)
+        .run(Arm::PanelRank, &code_task, 0)
+        .await
+        .unwrap();
+
+        assert_eq!(run.generations, 4); // 3 planned + 1 attempted synthesis
+        // Gated fallback picks best-quality passing tied model (`mock-1`), rejecting broken synthesis.
+        assert!(run.answer.contains("mock[mock-1]"));
+        assert!(!run.answer.contains("CANDIDATE"));
+    }
+
+    #[tokio::test]
+    async fn panel_rank_centered_scores_break_ties_and_cancel_leniency_bias() {
+        struct CenteredReviewer {
+            bias: f64,
+        }
+        #[async_trait]
+        impl PeerReviewer for CenteredReviewer {
+            async fn rank(
+                &self,
+                reviewer_model: &str,
+                _task: &Phase0Task,
+                _seed: u64,
+                _candidates: &[Candidate],
+                visible: &[usize],
+            ) -> ReviewVote {
+                let mut scores = BTreeMap::new();
+                // Equal ordinal rank (all tied in groups) except reviewer gives explicit rubric margin:
+                // cand 1 outperforms cand 0 by +0.25 under mock-3, while mock-1 and mock-2 both
+                // rate cand 1 slightly below/equal to cand 0 or absent: specifically ensure cand 1 wins
+                // purely via centered margin regardless of additive `bias`.
+                for &idx in visible {
+                    let base = match (reviewer_model, idx) {
+                        (_, 1) => 0.85,
+                        (_, 0) => 0.60,
+                        _ => 0.40,
+                    };
+                    scores.insert(idx, base + self.bias);
+                }
+                let mut ordered: Vec<(usize, f64)> =
+                    visible.iter().map(|&idx| (idx, scores[&idx])).collect();
+                ordered.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                // Force an exact rank tie across the visible items so only centered rubric scores separate 1 from 0.
+                let groups = vec![ordered.into_iter().map(|(idx, _)| idx).collect()];
+                ReviewVote {
+                    groups: Some(groups),
+                    scores,
+                    requests: 1,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                }
+            }
+        }
+
+        let portfolio = portfolio();
+        let provider = MockProvider::from_models(&portfolio.configs());
+        let run_unshifted = runner(
+            &provider,
+            &portfolio,
+            &MockScoreSelector,
+            &CenteredReviewer { bias: 0.0 },
+            BudgetProfile::EqualRequests,
+        )
+        .run(Arm::PanelRank, &task(), 0)
+        .await
+        .unwrap();
+        let run_shifted = runner(
+            &provider,
+            &portfolio,
+            &MockScoreSelector,
+            &CenteredReviewer { bias: 0.15 },
+            BudgetProfile::EqualRequests,
+        )
+        .run(Arm::PanelRank, &task(), 0)
+        .await
+        .unwrap();
+
+        // Candidate 1 (`mock-2`) wins deterministically via centered score without synthesis.
+        assert!(run_unshifted.answer.contains("mock[mock-2]"));
+        assert_eq!(run_unshifted.generations, 3);
+        assert_eq!(run_shifted.answer, run_unshifted.answer);
+        assert_eq!(run_shifted.generations, 3);
     }
 }

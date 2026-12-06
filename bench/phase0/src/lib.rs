@@ -316,13 +316,16 @@ async fn run_arms(run: RunArgs) -> u8 {
     } else {
         Box::new(MockPeerReviewer)
     };
-    let runner = ArmRunner::new(
+    let mut runner = ArmRunner::new(
         provider,
         &portfolio,
         selector_box.as_ref(),
         reviewer_box.as_ref(),
         protocol.clone(),
     );
+    if real.is_some() {
+        runner = runner.with_verifier(scorer);
+    }
 
     let mut resumed: HashMap<(String, String, u64), RunRecord> = HashMap::new();
     if let Some(dir) = run.output.as_deref() {
