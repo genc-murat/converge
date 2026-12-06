@@ -12,7 +12,7 @@ min_tasks_floor  = 150         # insurance when the pilot happens to estimate σ
 # min_tasks is NOT hand-written (DESIGN §15.1.5): step 0b prints the plan from the
 # pilot and the line is added here before step 1 — the run records the hash of the
 # file that carries it. Default σ̂_d = 0.15, Δ = 2pp → computed 442 → rounded 450.
-# min_tasks = 450
+min_tasks = 4650
 seeds            = 3
 task_families    = ["code", "generation"]
 blind_judge_model = "qwen2.5-14b-judge"         # §15.1.13; qwen2.5:14b-instruct outside the
