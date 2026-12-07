@@ -36,6 +36,7 @@ pub struct Panel {
 }
 
 /// §4.2.3: the panel's `W_j` for `cap = family_weight_cap` (the cap is off when `None`).
+#[must_use]
 pub fn reviewer_weights(reviewers: &[Reviewer], cap: Option<f64>) -> Panel {
     let quality = |reviewer: &Reviewer| reviewer.review_quality.unwrap_or(1.0);
     let total: f64 = reviewers.iter().map(quality).sum();
@@ -117,6 +118,7 @@ pub struct WeightedRank {
 
 impl WeightedRank {
     /// §4.2.4: `consensus_score_i = 10 · (1 − r̄_i)`; 10 is best.
+    #[must_use]
     pub fn consensus_score(&self) -> f64 {
         10.0 * (1.0 - self.rank)
     }
@@ -124,6 +126,7 @@ impl WeightedRank {
 
 /// §4.2.4: `r̄_i` from the candidate's `(rank, weight)` pairs; `None` when no reviewer
 /// with a weight ranked it.
+#[must_use]
 pub fn weighted_rank(ranks: &[(f64, f64)]) -> Option<WeightedRank> {
     let (rank, reviewers) = trimmed(ranks)?;
     Some(WeightedRank {

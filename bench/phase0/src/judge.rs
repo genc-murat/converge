@@ -75,6 +75,7 @@ pub struct Rubric {
 
 impl Rubric {
     /// `j = normalize(weighted_score)` ∈ [0, 1] (§15.1.13).
+    #[must_use]
     pub fn normalized(self) -> f64 {
         let weighted = f64::from(self.correctness) * WEIGHTS[0]
             + f64::from(self.completeness) * WEIGHTS[1]
@@ -114,6 +115,7 @@ pub struct Judged {
 
 impl Judged {
     /// `x_i(t) = 1 ⟺ j_i(t) ≥ j_ref(t)` (§15.1.13), equality included.
+    #[must_use]
     pub fn label(&self, index: usize) -> bool {
         self.scores[index] >= self.reference
     }
@@ -153,6 +155,7 @@ pub struct Prompt {
 /// The request carries no model id, no family and no portfolio information; the
 /// blocks are ordered by the caller and the nonce is derived from (task, seed),
 /// so the same run reproduces the same prompt.
+#[must_use]
 pub fn review_prompt(task: &Phase0Task, blocks: &[(String, String)], nonce: &str) -> Prompt {
     let mut user = format!(
         "TASK_TYPE: {}\nRUBRIC: correctness, completeness, reasoning, practicality (integer 0-10)\n\
@@ -376,6 +379,7 @@ pub async fn score_pair(
 }
 
 /// `j_i(t) ≥ j_ref(t)` per candidate (§15.1.13): the proxy label `x_i(t)`.
+#[must_use]
 pub fn labels(judged: &Judged) -> Vec<bool> {
     (0..judged.scores.len())
         .map(|index| judged.label(index))
@@ -384,6 +388,7 @@ pub fn labels(judged: &Judged) -> Vec<bool> {
 
 /// §15.1.13: `floor(target/tasks)` items per task, the remainder to the first
 /// tasks in file order; `tasks ≥ target` gives the first `target` tasks one item.
+#[must_use]
 pub fn human_item_counts(tasks: usize, target: usize) -> Vec<usize> {
     if tasks == 0 {
         return Vec::new();
@@ -396,6 +401,7 @@ pub fn human_item_counts(tasks: usize, target: usize) -> Vec<usize> {
 }
 
 /// The item's candidate inside the judge's visible set, from `seed` + `task_id`.
+#[must_use]
 pub fn human_item_index(seed: u64, task_id: &str, item: usize, candidates: usize) -> usize {
     if candidates == 0 {
         return 0;
@@ -406,6 +412,7 @@ pub fn human_item_index(seed: u64, task_id: &str, item: usize, candidates: usize
 /// `human_agreement = matching binary labels / comparable items` (§15.1.13, 4dp
 /// by §15.1.10 rule 3). A rater disagreement leaves the item out (`None`); no
 /// comparable item gives `None` (not measured, §15.1.11/5).
+#[must_use]
 pub fn human_agreement(items: &[(Option<bool>, bool)]) -> Option<f64> {
     let mut comparable = 0usize;
     let mut matched = 0usize;

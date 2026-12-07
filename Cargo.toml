@@ -16,6 +16,9 @@ rust-version = "1.85"
 # MVP crates stay unpublished; this also marks them private for `cargo deny`.
 publish = false
 
+[workspace.lints.clippy]
+must_use_candidate = "warn"
+
 [workspace.dependencies]
 converge-models = { path = "crates/converge-models" }
 converge-providers = { path = "crates/converge-providers" }
@@ -24,7 +27,7 @@ converge-core = { path = "crates/converge-core" }
 converge-bench-phase0 = { path = "bench/phase0" }
 
 async-trait = "0.1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 chrono = { version = "0.4", features = ["serde"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

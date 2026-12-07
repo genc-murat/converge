@@ -63,8 +63,9 @@ Her model kendi `endpoint`'ini ve `family`'sini taşır; `id` portföy anahtarı
 model ister (§10); `minimum_model_diversity` farklı `family` hedefidir ve sağlanamazsa run
 `reviewer_diversity_limited` bayrağıyla devam eder.
 
-2. Config'i §10 kurallarıyla doğrulayın, sonra bir görev koşturun (komutlar `converge.toml`
-   dosyasını çalışma dizininden okur; ayrı bir `--config` bayrağı yoktur):
+2. Config'i §10 kurallarıyla doğrulayın, sonra bir görev koşturun (komutlar varsayılan
+   olarak çalışma dizinindeki `converge.toml` dosyasını okur; `--config <yol>` bayrağı
+   veya `CONVERGE_CONFIG` ortam değişkeni ile farklı bir dosya verilebilir):
 
 ```bash
 converge validate converge.toml

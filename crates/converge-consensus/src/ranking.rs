@@ -23,6 +23,7 @@ pub struct ProducerGroup {
 /// §5: the producer ranking of one round — `r̄` ascending, ties by `quality_score`
 /// descending then `model_id` ascending, and equal `r̄` sharing a group. `(model_id, r̄,
 /// quality_score)` per producer.
+#[must_use]
 pub fn producers(entries: &[(&str, f64, f64)]) -> Vec<ProducerGroup> {
     let mut sorted = entries.to_vec();
     sorted.sort_by(|left, right| {
@@ -62,6 +63,7 @@ pub enum Mode {
 
 impl Mode {
     /// §3.4: `Full` from 4 successful candidates up, `Compact` at exactly 3.
+    #[must_use]
     pub fn of(actual_candidates: usize) -> Self {
         if actual_candidates >= 4 {
             Self::Full
@@ -149,6 +151,7 @@ fn average_rank(position: usize, count: usize, total: usize) -> f64 {
     (position as f64 + (count as f64 - 1.0) / 2.0) / (total as f64 - 1.0)
 }
 
+#[must_use]
 pub fn invalid(message: String) -> ConvergeError {
     ConvergeError::Provider(ProviderError::InvalidResponse(message))
 }

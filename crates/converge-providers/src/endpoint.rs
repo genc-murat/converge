@@ -64,10 +64,12 @@ impl<'a> Endpoint<'a> {
         })
     }
 
+    #[must_use]
     pub fn is_http(&self) -> bool {
         self.scheme.eq_ignore_ascii_case("http")
     }
 
+    #[must_use]
     pub fn base_url(&self) -> String {
         format!(
             "{}://{}{}",

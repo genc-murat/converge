@@ -9,9 +9,9 @@
 mod observability;
 mod report;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
 #[cfg(feature = "benchmark")]
@@ -24,12 +24,29 @@ use converge_core::{
 use serde::Serialize;
 use uuid::Uuid;
 
-/// §9: the config both `run` and `validate` read when no path is given.
+/// §9: the config every command reads when neither `--config` nor `CONVERGE_CONFIG` names one.
 const CONFIG_PATH: &str = "converge.toml";
+
+/// The config path this invocation resolved (`--config`, `CONVERGE_CONFIG`, or the default),
+/// set once in `main` before any command runs.
+static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+
+fn config_path() -> &'static Path {
+    CONFIG.get_or_init(|| PathBuf::from(CONFIG_PATH))
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "converge", version, about = "Multi-model consensus runner")]
-enum Cli {
+struct Cli {
+    /// Config file to read (default: `converge.toml` in the working directory).
+    #[arg(long, global = true, env = "CONVERGE_CONFIG", value_name = "PATH")]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
     /// Run one task through the portfolio.
     Run(RunArgs),
     /// Recompute a finished run's decisions from its snapshots (§11.5).
@@ -49,7 +66,7 @@ enum Cli {
     },
     /// Check a TOML config file against the §10 rules.
     Validate {
-        /// Defaults to the standard config path.
+        /// Defaults to `--config` (or the standard config path).
         path: Option<PathBuf>,
     },
     /// Phase 0 decision gate (§15.1): run arms, build matrix.json, evaluate gate.
@@ -145,22 +162,26 @@ struct ProfileSeedArgs {
 async fn main() -> ExitCode {
     observability::init_tracing();
 
-    match Cli::parse() {
+    let cli = Cli::parse();
+    if let Some(path) = cli.config {
+        let _ = CONFIG.set(path);
+    }
+    match cli.command {
         #[cfg(feature = "benchmark")]
-        Cli::Benchmark(args) => ExitCode::from(converge_bench_phase0::execute(*args).await),
-        Cli::Dataset(args) => match dataset_run(args).await {
+        Command::Benchmark(args) => ExitCode::from(converge_bench_phase0::execute(*args).await),
+        Command::Dataset(args) => match dataset_run(args).await {
             Ok(code) => code,
             Err(error) => report::fail(&error),
         },
-        Cli::Profile(args) => match profile_seed(args) {
+        Command::Profile(args) => match profile_seed(args) {
             Ok(code) => code,
             Err(error) => report::fail(&error),
         },
-        Cli::Run(args) => match run(args).await {
+        Command::Run(args) => match run(args).await {
             Ok(code) => code,
             Err(error) => report::fail(&error),
         },
-        Cli::Replay {
+        Command::Replay {
             run_id,
             output,
             diff,
@@ -168,7 +189,7 @@ async fn main() -> ExitCode {
             Ok(code) => code,
             Err(error) => report::fail(&error),
         },
-        Cli::Runs { command } => match command {
+        Command::Runs { command } => match command {
             RunsCommand::Cancel { run_id } => match cancel(run_id).await {
                 Ok(code) => code,
                 Err(error) => report::fail(&error),
@@ -186,8 +207,8 @@ async fn main() -> ExitCode {
                 Err(error) => report::fail(&error),
             },
         },
-        Cli::Validate { path } => {
-            let path = path.unwrap_or_else(|| PathBuf::from(CONFIG_PATH));
+        Command::Validate { path } => {
+            let path = path.unwrap_or_else(|| config_path().to_path_buf());
             match Config::from_file(&path) {
                 Ok(config) => {
                     println!(
@@ -208,7 +229,7 @@ async fn main() -> ExitCode {
 /// result written to stdout or `--output`. The exit code is the termination's (§9 table),
 /// so a quality-gate veto still writes its result and exits 4.
 async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
-    let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
+    let converge = Arc::new(Converge::from_file(config_path()).await?);
     let mut task = match (&args.task, &args.file) {
         (Some(prompt), _) => {
             let mut task = Task::new(prompt.clone());
@@ -269,7 +290,7 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
 /// unless it could not run at all.
 async fn dataset_run(args: DatasetRunArgs) -> Result<ExitCode, ConvergeError> {
     let tasks = converge_core::dataset::load(&args.dataset)?;
-    let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
+    let converge = Arc::new(Converge::from_file(config_path()).await?);
     install_shutdown(&converge);
     if args.compare {
         let options = converge_core::dataset::ComparisonOptions {
@@ -334,7 +355,7 @@ fn profile_seed(args: ProfileSeedArgs) -> Result<ExitCode, ConvergeError> {
 /// one is refused — both without spending a request.
 async fn resume(run_id: String) -> Result<ExitCode, ConvergeError> {
     let run_id = parse_run_id(&run_id)?;
-    let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
+    let converge = Arc::new(Converge::from_file(config_path()).await?);
     install_shutdown(&converge);
     let result = converge.resume(run_id).await?;
     let json = serde_json::to_string_pretty(&result)
@@ -366,7 +387,7 @@ async fn replay(
     diff: bool,
 ) -> Result<ExitCode, ConvergeError> {
     let run_id = parse_run_id(&run_id)?;
-    let converge = Converge::from_file(CONFIG_PATH).await?;
+    let converge = Converge::from_file(config_path()).await?;
     let result = match converge.replay(run_id).await {
         Ok(result) => result,
         Err(ConvergeError::ReplayMismatch(message)) if diff => {
@@ -435,7 +456,7 @@ async fn runs_show(run_id: String) -> Result<ExitCode, ConvergeError> {
 /// §10 rule 20: the history lives in the `general.database` file; with persistence off
 /// nothing is recorded, so there is nothing to list.
 fn history_database() -> Result<std::path::PathBuf, ConvergeError> {
-    let config = Config::from_file(CONFIG_PATH)?;
+    let config = Config::from_file(config_path())?;
     config.general.database.ok_or_else(|| {
         ConvergeError::Storage(
             "`runs` needs a database; with persistence off nothing is recorded".to_string(),
@@ -465,7 +486,7 @@ fn prompt_line(prompt: &str) -> String {
 /// record to flip, so the command refuses instead of opening a throwaway one.
 async fn cancel(run_id: String) -> Result<ExitCode, ConvergeError> {
     let run_id = parse_run_id(&run_id)?;
-    let config = Config::from_file(CONFIG_PATH)?;
+    let config = Config::from_file(config_path())?;
     if !Converge::cancel_at(config, run_id).await? {
         return Err(ConvergeError::Storage(format!(
             "run {run_id} is not running (already finished or unknown)"
@@ -479,4 +500,25 @@ async fn cancel(run_id: String) -> Result<ExitCode, ConvergeError> {
 fn parse_run_id(run_id: &str) -> Result<Uuid, ConvergeError> {
     Uuid::parse_str(run_id)
         .map_err(|err| ConvergeError::Config(format!("`{run_id}` is not a run id: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--config` is global: it parses before or after the subcommand, and is optional.
+    #[test]
+    fn config_flag_is_global_and_optional() {
+        let before = Cli::try_parse_from(["converge", "--config", "a.toml", "runs", "list"])
+            .expect("flag before the subcommand");
+        assert_eq!(before.config, Some(PathBuf::from("a.toml")));
+
+        let after = Cli::try_parse_from(["converge", "validate", "--config", "b.toml"])
+            .expect("flag after the subcommand");
+        assert_eq!(after.config, Some(PathBuf::from("b.toml")));
+        assert!(matches!(after.command, Command::Validate { path: None }));
+
+        let absent = Cli::try_parse_from(["converge", "runs", "show", "x"]).expect("no flag");
+        assert!(absent.config.is_none() || std::env::var_os("CONVERGE_CONFIG").is_some());
+    }
 }

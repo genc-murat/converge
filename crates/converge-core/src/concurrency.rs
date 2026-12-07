@@ -81,6 +81,7 @@ impl Limiter {
     }
 
     /// §8.3: the permits the endpoint has free right now.
+    #[must_use]
     pub fn available(&self, endpoint: &str) -> usize {
         self.endpoints.get(endpoint).map_or_else(
             || self.global.available_permits(),

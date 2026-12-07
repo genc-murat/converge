@@ -16,6 +16,7 @@
 use converge_models::{Candidate, ConfidenceBand, Flag, TerminationReason};
 
 /// §4.5 trigger: critical disagreement with no reviewer left to add instead.
+#[must_use]
 pub fn required(
     rater_agreement: f64,
     critical_disagreement_below: f64,
@@ -38,6 +39,7 @@ pub struct Stopped {
 /// §5: `Some` when the critical-disagreement path ends the run — [`required`] holds and no
 /// revision request can be spent any more (the caller's §7.2 request budget), so neither
 /// answer is left.
+#[must_use]
 pub fn stop(
     rater_agreement: f64,
     critical_disagreement_below: f64,

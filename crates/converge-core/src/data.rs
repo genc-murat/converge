@@ -14,6 +14,7 @@ use rand::RngCore;
 pub const MAX_DATA_CHARS: usize = 120_000;
 
 /// §4.9 rule 2: 128 bits of randomness as 32 hex characters, fresh for every request.
+#[must_use]
 pub fn nonce() -> String {
     let mut bytes = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -24,6 +25,7 @@ pub fn nonce() -> String {
 /// so `<<<` becomes `<\<\<` and a longer run — where a single replacement pass would leave a
 /// fresh `<<<` behind — still ends up with no `<<` anywhere. A lone `<` (comparisons, code)
 /// is left alone.
+#[must_use]
 pub fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     let mut previous = None;
@@ -39,17 +41,20 @@ pub fn escape(text: &str) -> String {
 
 /// §4.9 rule 2: whether `text` forges a delimiter (`<<<`). [`escape`] already makes it
 /// harmless; this only reports that the attempt happened.
+#[must_use]
 pub fn forged(text: &str) -> bool {
     text.contains("<<<")
 }
 
 /// §4.9 rule 3: whether one block fits. A longer candidate is eliminated with
 /// `context_overflow`, never truncated.
+#[must_use]
 pub fn fits(text: &str) -> bool {
     text.chars().count() <= MAX_DATA_CHARS
 }
 
 /// §4.9 rules 2–3: one escaped data block under `nonce`.
+#[must_use]
 pub fn block(nonce: &str, text: &str) -> String {
     format!(
         "<<<DATA_{nonce}>>>\n{}\n<<<END_DATA_{nonce}>>>",

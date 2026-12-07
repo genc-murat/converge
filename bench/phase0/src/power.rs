@@ -75,6 +75,7 @@ impl Default for GateConfig {
 impl GateConfig {
     /// Parses the embedded `phase0.gate.toml`; the file is committed and validated,
     /// so a failure here is a build-time mistake surfaced by the tests below.
+    #[must_use]
     pub fn committed() -> Self {
         let file: GateFile = toml::from_str(COMMITTED)
             .expect("phase0.gate.toml is committed and parses (test-enforced)");
@@ -160,6 +161,7 @@ impl GateConfig {
     }
 
     /// §15.1.7: `generation` overrides both rules with `min_gain_pp_nonverifiable`.
+    #[must_use]
     pub fn threshold_pp(&self, family: Family, rule: Rule) -> f64 {
         match family {
             Family::Code => match rule {

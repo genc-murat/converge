@@ -105,6 +105,7 @@ pub struct Verdict {
 /// §3.7/§4.7.1: the synthesis verdict for `mode`. `RankOnly` makes no synthesis call at
 /// all, so it has no verdict, no `synthesis_*` flag and no `consensus_score(S)`; the
 /// fallback chain runs instead.
+#[must_use]
 pub fn verdict(mode: ConsensusMode, tally: &Tally) -> Option<Verdict> {
     (mode == ConsensusMode::Hybrid).then(|| tally.decide())
 }
@@ -116,6 +117,7 @@ pub fn verdict(mode: ConsensusMode, tally: &Tally) -> Option<Verdict> {
 /// `BestCandidate` (whose `Low` band and `quality_gate_failed` come from
 /// [`quality::gate`]). Ties keep the earlier candidate. Step 5, no candidates at all, is
 /// the caller's `InsufficientCandidates`.
+#[must_use]
 pub fn fallback(
     ordered: &[(Candidate, f64)],
     minimum_quality_score: f64,

@@ -36,6 +36,7 @@ pub enum Job {
 
 impl Job {
     /// The stored and keyed name of the job; `job_from_name` is its only inverse.
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Job::Round => "round",
@@ -46,6 +47,7 @@ impl Job {
     /// §11.1: the phase a job's own answer is recorded in — a round reviewer's in `review`, a
     /// synthesis judge's in `synthesis`; both repairs answer in `format_repair` (§8.4). The
     /// mapping lives here so no call site can pair a job with the other phase.
+    #[must_use]
     pub fn phase(self) -> LlmPhase {
         match self {
             Job::Round => LlmPhase::Review,

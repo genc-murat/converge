@@ -141,6 +141,7 @@ pub enum ComparisonArm {
 impl ComparisonArm {
     const ALL: [Self; 3] = [Self::SingleBest, Self::MajorityVote, Self::AdaptiveHybrid];
 
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::SingleBest => "single_best",
@@ -203,6 +204,7 @@ pub struct ComparisonReport {
 impl DatasetRecord {
     /// §14.2 `Task Success Rate`: the run settled or reached the round cap. A run
     /// that timed out, ran out of budget, failed or was cancelled is not a success.
+    #[must_use]
     pub fn success(&self) -> bool {
         self.error.is_none()
             && matches!(
@@ -660,6 +662,7 @@ pub fn write(dir: impl AsRef<Path>, records: &[DatasetRecord]) -> Result<(), Con
 
 /// The §14.2 metrics the records support, as Markdown. Metrics that need a second
 /// baseline run (improvement rate) or reviewer self-reports are not invented here.
+#[must_use]
 pub fn report(records: &[DatasetRecord]) -> String {
     let mut text = String::from("# Veri kümesi koşusu raporu\n\n");
     let total = records.len();
@@ -753,6 +756,7 @@ pub fn report(records: &[DatasetRecord]) -> String {
 }
 
 /// Equal-width binned Expected Calibration Error (`ECE`) over `bins` buckets in `[0, 1]` (C5).
+#[must_use]
 pub fn ece(samples: &[(f64, bool)], bins: usize) -> Option<f64> {
     if samples.is_empty() || bins == 0 {
         return None;

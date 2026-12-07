@@ -17,6 +17,7 @@ pub const TRUNCATION_QUALITY_CAP: f64 = 5.0;
 /// §4.2.5: `quality_score_i` from the candidate's `(S_i, W_j)` pairs, or `None` when no
 /// reviewer with a weight scored it. The §4.4 ceiling is profile-independent, so no task
 /// type enters here.
+#[must_use]
 pub fn quality_score(scores: &[(f64, f64)], truncated: bool) -> Option<f64> {
     let (score, _) = weights::trimmed(scores)?;
     Some(if truncated {
@@ -28,6 +29,7 @@ pub fn quality_score(scores: &[(f64, f64)], truncated: bool) -> Option<f64> {
 
 /// §4.2.6: the quality gate; `None` when the final candidate's `quality_score` reaches
 /// `minimum_quality_score`, `Some` with what a failure does to the result.
+#[must_use]
 pub fn gate(quality_score_final: f64, minimum_quality_score: f64) -> Option<Veto> {
     if quality_score_final >= minimum_quality_score {
         return None;

@@ -1,5 +1,13 @@
 # Sürüm notları
 
+## [Unreleased]
+
+- **HTTP timeout aktarımı (`HttpTimeouts`)**: `OpenAiCompatibleProvider::from_models_with_timeouts` eklendi ve `Engine::new`, yapılandırılan `connect_timeout_seconds` değerini `reqwest` istemcisine geçirip istek timeout'unu `request::generate` katmanındaki çözülmüş bütçeye bırakacak şekilde bağlandı; `health_check` kendi timeout'unu korur.
+- **Paralel, tek derlemeli ve async doğrulama**: `CodeCompile` ve `CodeTest` süreçleri `tokio::process` (`run_with_timeout`) üzerinden asenkron koşar; `Engine::validate` adayları `JoinSet` + `Semaphore` (en fazla 4 eşzamanlı aday) ile doğrular; `code-compile` ve `code-test` birlikte etkin olduğunda `compile_and_test` tek derleme kullanır.
+- **Derleme/test geri bildirimi ve kod çıkarımı**: Başarısız `code-compile` ve `code-test` çıktılarından ilk hata/panic özeti (`compiler_excerpt`, `panic_excerpt`) `details` alanına yazılır ve revizyon turlarında `VALIDATION_FEEDBACK` veri bloğu olarak modele iletilir; `extract_code` (`converge-core` ve `bench/phase0`) `rust`/`rs` etiketli en uzun kapalı bloğu seçer.
+- **CLI `--config` / `CONVERGE_CONFIG` ve depo temizliği**: Tüm alt komutlar için global `--config <PATH>` bayrağı ve `CONVERGE_CONFIG` ortam değişkeni eklendi; kökteki eski `gate_proto.py` kopyası kaldırıldı.
+- **Lint ve imza sadeleştirmesi**: `BudgetValues`, `DriveInput`, `RoundContext` ve `RevisionState` ile tüm `#[allow(clippy::too_many_arguments)]` istisnaları kaldırıldı; çalışma alanında `clippy::must_use_candidate = "warn"` etkinleştirildi ve 108 fonksiyon/metoda `#[must_use]` eklendi.
+
 ## v0.2.0 — 2026-12-07
 
 `Cargo.toml` sürümü `0.2.0`; workspace crate'leri ve `bench/phase0` `publish = false` ile kalır (`git tag` / yayın adımı ayrı açık onay ister).

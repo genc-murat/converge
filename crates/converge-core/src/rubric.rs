@@ -52,6 +52,7 @@ impl Rubric {
     };
 
     /// The profile of `task_type` before any `[consensus]` override (§4.1 table).
+    #[must_use]
     pub fn for_task_type(task_type: TaskType) -> Self {
         match task_type {
             TaskType::Generation => Self::GENERATION,
@@ -108,6 +109,7 @@ impl Rubric {
     }
 
     /// `S_i` for one reviewer's four raw scores, 0–10 (§4.1).
+    #[must_use]
     pub fn score(&self, scores: &ScoreEntry) -> f64 {
         self.correctness * f64::from(scores.correctness)
             + self.completeness * f64::from(scores.completeness)

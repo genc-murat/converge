@@ -18,22 +18,60 @@ use super::phases::{ReviewRound, RevisionRound, SynthesisRound};
 use crate::rubric::Rubric;
 use crate::{convergence, orchestration, revision, seeding, storage};
 
+/// Inputs to [`Engine::drive`] from either a fresh `execute` or `runs resume`.
+pub(super) struct DriveInput<'a> {
+    pub(super) run_id: Uuid,
+    pub(super) task: &'a Task,
+    pub(super) models: Vec<ModelConfig>,
+    pub(super) candidates: Vec<Candidate>,
+    pub(super) sessions: Vec<ReviewSession>,
+    pub(super) previous: Option<RoundState>,
+    pub(super) round: u8,
+    pub(super) seed: u64,
+    pub(super) temperature: f32,
+}
+
+/// Immutable per-round parameters shared across the generation, review, and revision phases.
+#[derive(Clone, Copy)]
+struct RoundContext<'a> {
+    run_id: Uuid,
+    round: u8,
+    task: &'a Task,
+    models: &'a [ModelConfig],
+    rubric: &'a Rubric,
+    budget: &'a ExecutionBudget,
+    seed: u64,
+    temperature: f32,
+}
+
+/// Mutable round-loop state updated by [`Engine::run_revision_phase`].
+struct RevisionState<'a> {
+    active: &'a mut Vec<Candidate>,
+    candidates: &'a mut Vec<Candidate>,
+    round_sessions: &'a [ReviewSession],
+    sessions: &'a mut Vec<ReviewSession>,
+    previous: Option<&'a RoundState>,
+    state: &'a mut RoundState,
+}
+
 impl Engine {
     /// §5's round loop and the closing decision: what `execute` runs once the run and its task
     /// are recorded, and what `runs resume` enters with the rows already written (§12.1).
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn drive(
         &self,
-        run_id: Uuid,
-        task: &Task,
-        mut models: Vec<ModelConfig>,
-        mut candidates: Vec<Candidate>,
-        mut sessions: Vec<ReviewSession>,
-        mut previous: Option<RoundState>,
-        mut round: u8,
-        seed: u64,
-        temperature: f32,
+        input: DriveInput<'_>,
     ) -> Result<ConsensusResult, ConvergeError> {
+        let DriveInput {
+            run_id,
+            task,
+            mut models,
+            mut candidates,
+            mut sessions,
+            mut previous,
+            mut round,
+            seed,
+            temperature,
+        } = input;
         let budget = self.config.resolve_budget(task.budget.as_ref(), None)?;
         self.config
             .validate_for_run(task.strategy, task.consensus_mode, &budget)?;
@@ -49,9 +87,17 @@ impl Engine {
             if !ceiling.can_request() || ceiling.exhausted() {
                 break;
             }
-            let mut active = self
-                .run_generation_phase(run_id, round, task, &models, &budget, seed, temperature)
-                .await?;
+            let ctx = RoundContext {
+                run_id,
+                round,
+                task,
+                models: &models,
+                rubric: &rubric,
+                budget: &budget,
+                seed,
+                temperature,
+            };
+            let mut active = self.run_generation_phase(ctx).await?;
             self.stop_if_done(run_id, round, deadline).await?;
 
             self.run_validation_phase(run_id, round, task, &mut active)
@@ -96,18 +142,7 @@ impl Engine {
             }
 
             let round_sessions = self
-                .run_review_phase(
-                    run_id,
-                    round,
-                    task,
-                    &models,
-                    &active,
-                    previous.as_ref(),
-                    &rubric,
-                    &budget,
-                    seed,
-                    temperature,
-                )
+                .run_review_phase(ctx, &active, previous.as_ref())
                 .await?;
             sessions.extend(round_sessions.iter().cloned());
             self.stop_if_done(run_id, round, deadline).await?;
@@ -138,20 +173,15 @@ impl Engine {
 
             let revised = self
                 .run_revision_phase(
-                    run_id,
-                    round,
-                    task,
-                    &models,
-                    &mut active,
-                    &mut candidates,
-                    &round_sessions,
-                    &mut sessions,
-                    previous.as_ref(),
-                    &rubric,
-                    &budget,
-                    seed,
-                    temperature,
-                    &mut state,
+                    ctx,
+                    RevisionState {
+                        active: &mut active,
+                        candidates: &mut candidates,
+                        round_sessions: &round_sessions,
+                        sessions: &mut sessions,
+                        previous: previous.as_ref(),
+                        state: &mut state,
+                    },
                 )
                 .await?;
 
@@ -315,17 +345,20 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_generation_phase(
         &self,
-        run_id: Uuid,
-        round: u8,
-        task: &Task,
-        models: &[ModelConfig],
-        budget: &ExecutionBudget,
-        seed: u64,
-        temperature: f32,
+        ctx: RoundContext<'_>,
     ) -> Result<Vec<Candidate>, ConvergeError> {
+        let RoundContext {
+            run_id,
+            round,
+            task,
+            models,
+            budget,
+            seed,
+            temperature,
+            ..
+        } = ctx;
         let generation = Instant::now();
         let active = orchestration::GenerationRound {
             run_id,
@@ -401,20 +434,22 @@ impl Engine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_review_phase(
         &self,
-        run_id: Uuid,
-        round: u8,
-        task: &Task,
-        models: &[ModelConfig],
+        ctx: RoundContext<'_>,
         active: &[Candidate],
         previous: Option<&RoundState>,
-        rubric: &Rubric,
-        budget: &ExecutionBudget,
-        seed: u64,
-        temperature: f32,
     ) -> Result<Vec<ReviewSession>, ConvergeError> {
+        let RoundContext {
+            run_id,
+            round,
+            task,
+            models,
+            rubric,
+            budget,
+            seed,
+            temperature,
+        } = ctx;
         let reviewing = Instant::now();
         let round_sessions = self
             .review(&ReviewRound {
@@ -445,24 +480,29 @@ impl Engine {
         Ok(round_sessions)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_revision_phase(
         &self,
-        run_id: Uuid,
-        round: u8,
-        task: &Task,
-        models: &[ModelConfig],
-        active: &mut Vec<Candidate>,
-        candidates: &mut Vec<Candidate>,
-        round_sessions: &[ReviewSession],
-        sessions: &mut Vec<ReviewSession>,
-        previous: Option<&RoundState>,
-        rubric: &Rubric,
-        budget: &ExecutionBudget,
-        seed: u64,
-        temperature: f32,
-        state: &mut RoundState,
+        ctx: RoundContext<'_>,
+        rev: RevisionState<'_>,
     ) -> Result<bool, ConvergeError> {
+        let RoundContext {
+            run_id,
+            round,
+            task,
+            models,
+            rubric,
+            budget,
+            seed,
+            temperature,
+        } = ctx;
+        let RevisionState {
+            active,
+            candidates,
+            round_sessions,
+            sessions,
+            previous,
+            state,
+        } = rev;
         if !revision::required(
             state.rater,
             self.config.orchestration.critical_disagreement_below,

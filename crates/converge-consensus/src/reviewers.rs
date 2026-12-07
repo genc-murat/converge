@@ -64,6 +64,7 @@ pub struct Assignment {
 }
 
 impl Pool {
+    #[must_use]
     pub fn new(mut models: Vec<Reviewer>) -> Self {
         models.sort_by(|left, right| {
             right
@@ -76,6 +77,7 @@ impl Pool {
 
     /// §3.4 rules 1–4: reviewers for `owner`'s candidate, at most
     /// `min(minimum_reviewers, max_reviewers, pool)`, each preferring a fresh family.
+    #[must_use]
     pub fn assign(&self, owner: &str, minimum: usize, maximum: usize) -> Assignment {
         let eligible: Vec<&Reviewer> = self
             .models
@@ -121,6 +123,7 @@ impl Pool {
     /// both owners free to review. The reviewers then come from the whole pool minus the
     /// synthesizer (rule 3), the pair's owners filling the first seats so both `(S, C1)`
     /// and `(S, C2)` are seen, the rest in pool order up to `min(3, a−1)`.
+    #[must_use]
     pub fn synthesis(
         &self,
         producers: &[&str],

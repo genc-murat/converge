@@ -2,22 +2,30 @@
 //! and the §4.6 validation score.
 //!
 //! `code-compile` is compilation evidence, not execution evidence: a `Code` candidate is
-//! compiled with `cargo check` (edition 2024) and only the exit code is read — 0 is
-//! `Passed`, anything else `Failed`, an unfinished attempt (timeout, crash, missing tool)
-//! `Error`. `code-test` runs `cargo test --offline` (inline `#[test]` or external tests
-//! from `task.expected_output`) to produce execution evidence. A non-`Code` task is never
+//! compiled with `cargo check` (edition 2024) and the exit code decides — 0 is `Passed`,
+//! anything else `Failed`, an unfinished attempt (timeout, crash, missing tool) `Error`.
+//! A failed compile keeps the first compiler error in `details`, so the record says *why*.
+//! `code-test` runs `cargo test --offline` (inline `#[test]` or external tests from
+//! `task.expected_output`) to produce execution evidence. A non-`Code` task is never
 //! compiled or tested, so its check is `Skipped`.
+//!
+//! Child processes run on `tokio::process`: a timeout drops the wait, kills the child and,
+//! for the container sandbox, removes the container — no blocking thread is held meanwhile.
+//! [`compile_and_test`] serves both built-ins from one build when the test build already
+//! proves the candidate compiles.
 //!
 //! [`assess`] is the other half: `V = P/(P+F+E)` over the final candidate's checks, with
 //! `Skipped` outside the denominator and `Error` counted as a failure (§4.6).
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Stdio;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use converge_models::{Candidate, CheckStatus, Task, TaskType, ValidationCheck, ValidationState};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::config::SandboxMode;
@@ -40,31 +48,111 @@ const SANDBOX_IMAGE: &str =
 /// §12.2: the unprivileged fallback when the mount's owner cannot be read.
 const NOBODY: &str = "65534:65534";
 
-/// How often a running compile is asked whether it is done.
-const POLL: Duration = Duration::from_millis(20);
+/// The longest compiler or test excerpt a check keeps in `details`.
+const MAX_DETAIL_BYTES: usize = 2_000;
 
-/// §7.8: the built-in `code-compile` check. The engine's `Validator` surface (§7.8) wraps
-/// this; the check itself is synchronous because it waits on a child process.
+/// How much of each output stream is kept; the rest is drained and dropped so a chatty
+/// candidate cannot grow the host process without bound.
+const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+
+/// §7.8: the built-in `code-compile` check.
 #[derive(Debug, Clone, Copy)]
 pub struct CodeCompile {
     pub sandbox: SandboxMode,
     pub timeout: Duration,
 }
 
-/// Extracts the first Markdown fenced code block when present; otherwise returns `content` verbatim.
-pub fn extract_code(content: &str) -> &str {
-    let Some(open) = content.find("```") else {
-        return content;
-    };
+/// One fenced Markdown block: its info string (language tag) and its body.
+struct Fence<'a> {
+    lang: &'a str,
+    body: &'a str,
+}
+
+/// Every closed, line-delimited fenced block in `content`, in order.
+fn fenced_blocks(content: &str) -> Vec<Fence<'_>> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(&str, usize)> = None;
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let trimmed = line.trim();
+        let Some(info) = trimmed.strip_prefix("```") else {
+            continue;
+        };
+        match open.take() {
+            None => open = Some((info.trim(), offset)),
+            Some((lang, body_start)) => blocks.push(Fence {
+                lang,
+                body: &content[body_start..start],
+            }),
+        }
+    }
+    blocks
+}
+
+/// The legacy reading, kept for replies whose fence does not start a line: the first
+/// substring-delimited block, if it closes.
+fn first_inline_fence(content: &str) -> Option<&str> {
+    let open = content.find("```")?;
     let after_open = &content[open + 3..];
-    let Some(newline) = after_open.find('\n') else {
-        return content;
-    };
+    let newline = after_open.find('\n')?;
     let body = &after_open[newline + 1..];
-    let Some(close) = body.find("```") else {
-        return content;
+    let close = body.find("```")?;
+    Some(body[..close].trim())
+}
+
+/// Extracts the code from a Markdown answer.
+///
+/// Among closed fenced blocks, `rust`/`rs`-tagged ones are preferred, then untagged ones,
+/// then any; of those the longest wins, so a short usage example before (or after) the real
+/// implementation is not what gets compiled. A reply whose only fence never closes (a
+/// truncated answer) yields that fence's body. Without any fence, `content` is returned
+/// verbatim.
+#[must_use]
+pub fn extract_code(content: &str) -> &str {
+    let blocks = fenced_blocks(content);
+    let is_rust = |fence: &&Fence<'_>| {
+        let lang = fence.lang.split([' ', ',']).next().unwrap_or("");
+        lang.eq_ignore_ascii_case("rust") || lang.eq_ignore_ascii_case("rs")
     };
-    body[..close].trim()
+    let rust: Vec<&Fence<'_>> = blocks.iter().filter(is_rust).collect();
+    let untagged: Vec<&Fence<'_>> = blocks
+        .iter()
+        .filter(|fence| fence.lang.is_empty())
+        .collect();
+    let pool: Vec<&Fence<'_>> = if !rust.is_empty() {
+        rust
+    } else if !untagged.is_empty() {
+        untagged
+    } else {
+        blocks.iter().collect()
+    };
+    // `max_by_key` keeps the last maximum; reversing first keeps the earliest of equals.
+    if let Some(best) = pool
+        .iter()
+        .rev()
+        .max_by_key(|fence| fence.body.trim().len())
+    {
+        return best.body.trim();
+    }
+    if let Some(inline) = first_inline_fence(content) {
+        return inline;
+    }
+    unclosed_fence_body(content).unwrap_or(content)
+}
+
+/// The body after an opening fence line that never closes.
+fn unclosed_fence_body(content: &str) -> Option<&str> {
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim_start().starts_with("```") {
+            let body = content[offset..].trim();
+            return (!body.is_empty()).then_some(body);
+        }
+    }
+    None
 }
 
 impl CodeCompile {
@@ -72,7 +160,7 @@ impl CodeCompile {
 
     /// §7.8: the check for one candidate. The task type decides whether anything compiles;
     /// the sandbox only decides where.
-    pub fn check(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
+    pub async fn check(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
         if task.task_type != TaskType::Code {
             return check(
                 Self::NAME,
@@ -80,23 +168,21 @@ impl CodeCompile {
                 "only Code tasks are compiled",
             );
         }
-        let status = self.compile(extract_code(&candidate.content));
-        let details = match status {
-            CheckStatus::Passed => "cargo check exited 0",
-            CheckStatus::Failed => "cargo check exited non-zero",
-            _ => "cargo check did not finish",
-        };
-        check(Self::NAME, status, details)
+        self.compile(extract_code(&candidate.content)).await
     }
 
     /// The candidate becomes a one-file crate in a temporary directory, so the compile
     /// cannot see the workspace or touch the project.
-    fn compile(&self, code: &str) -> CheckStatus {
+    async fn compile(&self, code: &str) -> ValidationCheck {
         let Some(directory) = write_candidate_crate("converge-check", code) else {
-            return CheckStatus::Error;
+            return check(
+                Self::NAME,
+                CheckStatus::Error,
+                "failed to materialize candidate crate",
+            );
         };
 
-        let (mut command, container) = match self.sandbox {
+        let (command, container) = match self.sandbox {
             SandboxMode::None => {
                 let mut command = Command::new("cargo");
                 command
@@ -110,13 +196,26 @@ impl CodeCompile {
                 (command, Some(name))
             }
         };
-        let status = wait_with_timeout(
-            command.stdout(Stdio::null()).stderr(Stdio::null()),
-            self.timeout,
-            container.as_deref(),
-        );
+        let outcome = run_with_timeout(command, self.timeout, container.as_deref()).await;
         let _ = fs::remove_dir_all(&directory);
-        status
+        match outcome {
+            Outcome::Exited { success: true, .. } => {
+                check(Self::NAME, CheckStatus::Passed, "cargo check exited 0")
+            }
+            Outcome::Exited {
+                success: false,
+                output,
+            } => check(
+                Self::NAME,
+                CheckStatus::Failed,
+                &with_excerpt("cargo check exited non-zero", compiler_excerpt(&output)),
+            ),
+            Outcome::Unfinished(reason) => check(
+                Self::NAME,
+                CheckStatus::Error,
+                &format!("cargo check did not finish: {reason}"),
+            ),
+        }
     }
 }
 
@@ -127,17 +226,7 @@ impl Validator for CodeCompile {
     }
 
     async fn validate(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
-        let validator = *self;
-        let checked = candidate.clone();
-        let judged = task.clone();
-        match tokio::task::spawn_blocking(move || validator.check(&checked, &judged)).await {
-            Ok(check) => check,
-            Err(err) => check(
-                Self::NAME,
-                CheckStatus::Error,
-                &format!("validator task failed: {err}"),
-            ),
-        }
+        self.check(candidate, task).await
     }
 }
 
@@ -150,25 +239,45 @@ pub struct CodeTest {
     pub timeout: Duration,
 }
 
+/// What a `cargo test` attempt says about the build, beyond its own check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestOutcome {
+    /// Nothing was built: not a `Code` task, or the crate could not be written.
+    NotRun,
+    /// The build succeeded and every test (possibly none) passed.
+    Passed,
+    /// The build succeeded and at least one test failed.
+    TestsFailed,
+    /// The build itself failed (or no test harness ever reported).
+    BuildFailed,
+    /// Timeout, crash or a missing tool.
+    Unfinished,
+}
+
+struct TestRun {
+    check: ValidationCheck,
+    outcome: TestOutcome,
+}
+
 impl CodeTest {
     pub const NAME: &'static str = "code-test";
 
     /// Executes `cargo test --offline` for `Code` tasks; non-`Code` tasks are `Skipped`.
-    pub fn check(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
+    pub async fn check(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
+        self.run(candidate, task).await.check
+    }
+
+    async fn run(&self, candidate: &Candidate, task: &Task) -> TestRun {
+        let not_run = |status, details: &str| TestRun {
+            check: check(Self::NAME, status, details),
+            outcome: TestOutcome::NotRun,
+        };
         if task.task_type != TaskType::Code {
-            return check(
-                Self::NAME,
-                CheckStatus::Skipped,
-                "only Code tasks are tested",
-            );
+            return not_run(CheckStatus::Skipped, "only Code tasks are tested");
         }
         let code = extract_code(&candidate.content);
         let Some(directory) = write_candidate_crate("converge-test", code) else {
-            return check(
-                Self::NAME,
-                CheckStatus::Error,
-                "failed to materialize candidate crate",
-            );
+            return not_run(CheckStatus::Error, "failed to materialize candidate crate");
         };
         if let Some(expected) = task.expected_output.as_deref() {
             let test_src = extract_code(expected).trim();
@@ -185,36 +294,12 @@ impl CodeTest {
                 };
                 if injected.is_err() {
                     let _ = fs::remove_dir_all(&directory);
-                    return check(
-                        Self::NAME,
-                        CheckStatus::Error,
-                        "failed to write external test suite",
-                    );
+                    return not_run(CheckStatus::Error, "failed to write external test suite");
                 }
             }
         }
 
-        let log_path =
-            std::env::temp_dir().join(format!("converge-test-log-{}.log", Uuid::new_v4()));
-        let Ok(stdout_log) = File::create(&log_path) else {
-            let _ = fs::remove_dir_all(&directory);
-            return check(
-                Self::NAME,
-                CheckStatus::Error,
-                "failed to create cargo-test.log",
-            );
-        };
-        let Ok(stderr_log) = stdout_log.try_clone() else {
-            let _ = fs::remove_file(&log_path);
-            let _ = fs::remove_dir_all(&directory);
-            return check(
-                Self::NAME,
-                CheckStatus::Error,
-                "failed to clone cargo-test.log handle",
-            );
-        };
-
-        let (mut command, container) = match self.sandbox {
+        let (command, container) = match self.sandbox {
             SandboxMode::None => {
                 let mut command = Command::new("cargo");
                 command.arg("test").arg("--offline").current_dir(&directory);
@@ -225,33 +310,65 @@ impl CodeTest {
                 (command, Some(name))
             }
         };
-        let status = wait_with_timeout(
-            command
-                .stdout(Stdio::from(stdout_log))
-                .stderr(Stdio::from(stderr_log)),
-            self.timeout,
-            container.as_deref(),
-        );
-        let log_content = fs::read_to_string(&log_path).ok();
-        let _ = fs::remove_file(&log_path);
+        let outcome = run_with_timeout(command, self.timeout, container.as_deref()).await;
         let _ = fs::remove_dir_all(&directory);
 
-        let ran_count = log_content.as_deref().and_then(executed_test_count);
-        if status == CheckStatus::Passed && ran_count.unwrap_or(0) == 0 {
-            return check(
-                Self::NAME,
-                CheckStatus::Skipped,
-                "cargo test ran 0 tests; no execution evidence",
-            );
+        let (success, output) = match outcome {
+            Outcome::Exited { success, output } => (success, output),
+            Outcome::Unfinished(reason) => {
+                return TestRun {
+                    check: check(
+                        Self::NAME,
+                        CheckStatus::Error,
+                        &format!("cargo test did not finish: {reason}"),
+                    ),
+                    outcome: TestOutcome::Unfinished,
+                };
+            }
+        };
+
+        let summary = last_test_result_line(&output);
+        if success {
+            if executed_test_count(&output).unwrap_or(0) == 0 {
+                return TestRun {
+                    check: check(
+                        Self::NAME,
+                        CheckStatus::Skipped,
+                        "cargo test ran 0 tests; no execution evidence",
+                    ),
+                    outcome: TestOutcome::Passed,
+                };
+            }
+            return TestRun {
+                check: check(
+                    Self::NAME,
+                    CheckStatus::Passed,
+                    &summary.unwrap_or_else(|| "cargo test exited 0".to_string()),
+                ),
+                outcome: TestOutcome::Passed,
+            };
         }
 
-        let summary = log_content.as_deref().and_then(last_test_result_line);
-        let details = summary.unwrap_or_else(|| match status {
-            CheckStatus::Passed => "cargo test exited 0".to_string(),
-            CheckStatus::Failed => "cargo test exited non-zero".to_string(),
-            _ => "cargo test did not finish".to_string(),
-        });
-        check(Self::NAME, status, &details)
+        if output.contains("test result: FAILED") {
+            let headline = summary.unwrap_or_else(|| "cargo test exited non-zero".to_string());
+            TestRun {
+                check: check(
+                    Self::NAME,
+                    CheckStatus::Failed,
+                    &with_excerpt(&headline, panic_excerpt(&output)),
+                ),
+                outcome: TestOutcome::TestsFailed,
+            }
+        } else {
+            TestRun {
+                check: check(
+                    Self::NAME,
+                    CheckStatus::Failed,
+                    &with_excerpt("cargo test could not build", compiler_excerpt(&output)),
+                ),
+                outcome: TestOutcome::BuildFailed,
+            }
+        }
     }
 }
 
@@ -262,18 +379,34 @@ impl Validator for CodeTest {
     }
 
     async fn validate(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
-        let validator = *self;
-        let checked = candidate.clone();
-        let judged = task.clone();
-        match tokio::task::spawn_blocking(move || validator.check(&checked, &judged)).await {
-            Ok(check) => check,
-            Err(err) => check(
-                Self::NAME,
-                CheckStatus::Error,
-                &format!("validator task failed: {err}"),
-            ),
-        }
+        self.check(candidate, task).await
     }
+}
+
+/// §7.8: both built-in checks for one candidate, `(code-compile, code-test)`, from as few
+/// builds as the evidence allows. `cargo test` runs first; when it got as far as running
+/// the harness (every test passed, or some failed) the candidate demonstrably compiled, so
+/// `code-compile` is `Passed` without a second build. Only when the test build failed — where
+/// the fault may sit in the test code rather than the candidate — or never finished does the
+/// separate `cargo check` run to give the compile check its own answer.
+pub async fn compile_and_test(
+    compile: CodeCompile,
+    test: CodeTest,
+    candidate: &Candidate,
+    task: &Task,
+) -> (ValidationCheck, ValidationCheck) {
+    let run = test.run(candidate, task).await;
+    let compiled = match run.outcome {
+        TestOutcome::Passed | TestOutcome::TestsFailed => check(
+            CodeCompile::NAME,
+            CheckStatus::Passed,
+            "implied by code-test: the candidate built under cargo test",
+        ),
+        TestOutcome::NotRun | TestOutcome::BuildFailed | TestOutcome::Unfinished => {
+            compile.check(candidate, task).await
+        }
+    };
+    (compiled, run.check)
 }
 
 fn write_candidate_crate(prefix: &str, code: &str) -> Option<PathBuf> {
@@ -318,35 +451,132 @@ fn executed_test_count(log: &str) -> Option<u64> {
     saw.then_some(total)
 }
 
-/// §7.8: `timeout_seconds` bounds the child process; a timeout kills it — and the
-/// container, which outlives the client that started it — and reports `Error`.
-fn wait_with_timeout(
-    command: &mut Command,
-    timeout: Duration,
-    container: Option<&str>,
-) -> CheckStatus {
-    let Ok(mut child) = command.spawn() else {
-        return CheckStatus::Error;
-    };
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return CheckStatus::Passed,
-            Ok(Some(_)) => return CheckStatus::Failed,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
-            _ => break,
+/// The compiler output from the first real error on, clipped to [`MAX_DETAIL_BYTES`].
+/// Cargo's closing `could not compile` / `aborting` lines carry no information and are not
+/// a starting point.
+fn compiler_excerpt(output: &str) -> Option<String> {
+    let mut offset = 0;
+    for line in output.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let is_error = trimmed.starts_with("error[") || trimmed.starts_with("error:");
+        let is_noise = trimmed.starts_with("error: could not compile")
+            || trimmed.starts_with("error: aborting");
+        if is_error && !is_noise {
+            return Some(clip(output[offset..].trim(), MAX_DETAIL_BYTES));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// The `panicked at` lines of failed tests with the message line that follows each.
+fn panic_excerpt(output: &str) -> Option<String> {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut picked = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if line.contains("panicked at") {
+            picked.push(line.trim());
+            if let Some(next) = lines.get(index + 1) {
+                if !next.trim().is_empty() {
+                    picked.push(next.trim());
+                }
+            }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    if let Some(name) = container {
-        let _ = Command::new("docker")
-            .args(["rm", "--force", name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    (!picked.is_empty()).then(|| clip(&picked.join("\n"), MAX_DETAIL_BYTES))
+}
+
+fn with_excerpt(headline: &str, excerpt: Option<String>) -> String {
+    match excerpt {
+        Some(excerpt) => format!("{headline}\n{excerpt}"),
+        None => headline.to_string(),
     }
-    CheckStatus::Error
+}
+
+/// `text` cut to at most `max` bytes on a character boundary, marked when cut.
+fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// How a validator's child process ended.
+enum Outcome {
+    /// The process exited; `output` is its captured stdout followed by its stderr.
+    Exited { success: bool, output: String },
+    /// It never finished: could not start, or the timeout killed it.
+    Unfinished(String),
+}
+
+/// Reads at most [`MAX_CAPTURE_BYTES`] of a stream and drains the rest.
+async fn read_capped<R: AsyncRead + Unpin>(stream: Option<R>) -> Vec<u8> {
+    let Some(mut stream) = stream else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let room = MAX_CAPTURE_BYTES.saturating_sub(kept.len());
+                kept.extend_from_slice(&buffer[..read.min(room)]);
+            }
+        }
+    }
+    kept
+}
+
+/// §7.8: `timeout_seconds` bounds the child process; a timeout kills it — and the
+/// container, which outlives the client that started it — and reports it unfinished.
+async fn run_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+    container: Option<&str>,
+) -> Outcome {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => return Outcome::Unfinished(format!("could not start: {err}")),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let finished = tokio::time::timeout(timeout, async {
+        tokio::join!(read_capped(stdout), read_capped(stderr), child.wait())
+    })
+    .await;
+    match finished {
+        Ok((stdout, stderr, Ok(status))) => {
+            let mut output = String::from_utf8_lossy(&stdout).into_owned();
+            output.push_str(&String::from_utf8_lossy(&stderr));
+            Outcome::Exited {
+                success: status.success(),
+                output,
+            }
+        }
+        Ok((_, _, Err(err))) => Outcome::Unfinished(format!("wait failed: {err}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            if let Some(name) = container {
+                let _ = Command::new("docker")
+                    .args(["rm", "--force", name])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+            Outcome::Unfinished(format!("timed out after {}s", timeout.as_secs()))
+        }
+    }
 }
 
 /// Hardened `docker run` for `code-test`: mounts `/tmp` with `exec` so compiled test
@@ -422,6 +652,7 @@ pub struct Assessment {
 /// failure, so a partly failing candidate keeps a visible score. With no validator enabled
 /// (`configured = false`) the state is `not_configured`, and with nothing decided it is
 /// `Skipped` — both carry the neutral `V = 0.5`.
+#[must_use]
 pub fn assess(checks: &[ValidationCheck], configured: bool) -> Assessment {
     if !configured {
         return Assessment {
@@ -482,6 +713,24 @@ mod tests {
         }
     }
 
+    /// Drives one async check to completion on a fresh runtime with the IO driver that
+    /// `tokio::process` needs.
+    fn block<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime")
+            .block_on(future)
+    }
+
+    fn compile_now(candidate: &Candidate, task: &Task) -> ValidationCheck {
+        block(compiler().check(candidate, task))
+    }
+
+    fn test_now(runner: &CodeTest, candidate: &Candidate, task: &Task) -> ValidationCheck {
+        block(runner.check(candidate, task))
+    }
+
     fn compiler() -> CodeCompile {
         CodeCompile {
             sandbox: SandboxMode::None,
@@ -496,6 +745,7 @@ mod tests {
         let directory = std::env::temp_dir();
         let (command, name) = container_command(&directory);
         let args: Vec<String> = command
+            .as_std()
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
@@ -533,23 +783,23 @@ mod tests {
     /// `cargo`, the same one running the tests.
     #[test]
     fn code_compile_reads_the_exit_code_and_skips_other_task_types() {
-        let ok = compiler().check(
+        let ok = compile_now(
             &candidate("pub fn add(left: u8, right: u8) -> u8 { left + right }"),
             &task(TaskType::Code),
         );
         assert_eq!(ok.status, CheckStatus::Passed);
         assert_eq!(ok.name, "code-compile");
 
-        let fenced = compiler().check(
+        let fenced = compile_now(
             &candidate("```rust\npub fn add(left: u8, right: u8) -> u8 { left + right }\n```"),
             &task(TaskType::Code),
         );
         assert_eq!(fenced.status, CheckStatus::Passed);
 
-        let broken = compiler().check(&candidate("pub fn add( {"), &task(TaskType::Code));
+        let broken = compile_now(&candidate("pub fn add( {"), &task(TaskType::Code));
         assert_eq!(broken.status, CheckStatus::Failed);
 
-        let skipped = compiler().check(&candidate("pub fn add() {}"), &task(TaskType::Generation));
+        let skipped = compile_now(&candidate("pub fn add() {}"), &task(TaskType::Generation));
         assert_eq!(skipped.status, CheckStatus::Skipped);
     }
 
@@ -610,6 +860,7 @@ mod tests {
         let directory = std::env::temp_dir();
         let (command, name) = container_test_command(&directory);
         let args: Vec<String> = command
+            .as_std()
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
@@ -634,7 +885,8 @@ mod tests {
             sandbox: SandboxMode::None,
             timeout: Duration::from_secs(60),
         };
-        let pass_inline = runner.check(
+        let pass_inline = test_now(
+            &runner,
             &candidate(
                 "pub fn add(a: u8, b: u8) -> u8 { a + b }\n\
                  #[cfg(test)] mod tests { use super::*; #[test] fn t() { assert_eq!(add(2, 3), 5); } }",
@@ -645,7 +897,8 @@ mod tests {
         assert_eq!(pass_inline.name, "code-test");
         assert!(pass_inline.details.contains("test result:"));
 
-        let fail_inline = runner.check(
+        let fail_inline = test_now(
+            &runner,
             &candidate(
                 "pub fn add(a: u8, b: u8) -> u8 { a - b }\n\
                  #[cfg(test)] mod tests { use super::*; #[test] fn t() { assert_eq!(add(2, 3), 5); } }",
@@ -657,29 +910,157 @@ mod tests {
         let mut ext_task = task(TaskType::Code);
         ext_task.expected_output =
             Some("```rust\n#[test]\nfn ext_add() { assert_eq!(add(2, 3), 5); }\n```".to_string());
-        let pass_ext = runner.check(
+        let pass_ext = test_now(
+            &runner,
             &candidate("```rust\npub fn add(a: u8, b: u8) -> u8 { a + b }\n```"),
             &ext_task,
         );
         assert_eq!(pass_ext.status, CheckStatus::Passed);
 
-        let fail_ext = runner.check(
+        let fail_ext = test_now(
+            &runner,
             &candidate("pub fn add(a: u8, b: u8) -> u8 { a * b }"),
             &ext_task,
         );
         assert_eq!(fail_ext.status, CheckStatus::Failed);
 
-        let broken = runner.check(&candidate("pub fn add( {"), &task(TaskType::Code));
+        let broken = test_now(&runner, &candidate("pub fn add( {"), &task(TaskType::Code));
         assert_eq!(broken.status, CheckStatus::Failed);
 
-        let no_tests = runner.check(
+        let no_tests = test_now(
+            &runner,
             &candidate("pub fn add(a: u8, b: u8) -> u8 { a + b }"),
             &task(TaskType::Code),
         );
         assert_eq!(no_tests.status, CheckStatus::Skipped);
         assert!(no_tests.details.contains("0 tests"));
 
-        let skipped = runner.check(&candidate("hello"), &task(TaskType::Generation));
+        let skipped = test_now(&runner, &candidate("hello"), &task(TaskType::Generation));
         assert_eq!(skipped.status, CheckStatus::Skipped);
+    }
+
+    /// A rust-tagged block beats an untagged one, the longest block wins among equals, a
+    /// truncated (unclosed) fence still yields its body, and plain text is kept verbatim.
+    #[test]
+    fn extract_code_prefers_the_longest_rust_block() {
+        let example_first = "Usage:\n```rust\nlet x = add(1, 2);\n```\nImplementation:\n```rust\npub fn add(a: u8, b: u8) -> u8 {\n    a + b\n}\n```\n";
+        assert_eq!(
+            extract_code(example_first),
+            "pub fn add(a: u8, b: u8) -> u8 {\n    a + b\n}"
+        );
+
+        let tagged_wins = "```\nsome shell output that is much longer than the code\n```\n```rs\nfn f() {}\n```\n";
+        assert_eq!(extract_code(tagged_wins), "fn f() {}");
+
+        let truncated = "Here you go:\n```rust\npub fn add(a: u8, b: u8) -> u8 { a + b }\n";
+        assert_eq!(
+            extract_code(truncated),
+            "pub fn add(a: u8, b: u8) -> u8 { a + b }"
+        );
+
+        let inline = "Here: ```rust\npub fn x() {}\n```";
+        assert_eq!(extract_code(inline), "pub fn x() {}");
+
+        let plain = "pub fn x() {}";
+        assert_eq!(extract_code(plain), plain);
+    }
+
+    /// A failed compile keeps the first compiler error, not cargo's closing noise.
+    #[test]
+    fn compiler_excerpt_starts_at_the_first_real_error() {
+        let output = "   Compiling candidate v0.0.0\nerror[E0425]: cannot find value `y` in this scope\n --> src/lib.rs:1:30\n  |\nerror: could not compile `candidate` (lib) due to 1 previous error\n";
+        let excerpt = compiler_excerpt(output).unwrap();
+        assert!(excerpt.starts_with("error[E0425]"), "{excerpt}");
+        assert!(compiler_excerpt("error: could not compile `x`\n").is_none());
+
+        let long = format!("error: boom\n{}", "é".repeat(MAX_DETAIL_BYTES));
+        let clipped = compiler_excerpt(&long).unwrap();
+        assert!(clipped.len() <= MAX_DETAIL_BYTES + '…'.len_utf8());
+        assert!(clipped.ends_with('…'));
+    }
+
+    /// The failure details name the cause: the compiler error for a broken build, the panic
+    /// for a failing test.
+    #[test]
+    fn failed_checks_carry_the_reason() {
+        let broken = compile_now(
+            &candidate("pub fn add(a: u8) -> u8 { a + missing }"),
+            &task(TaskType::Code),
+        );
+        assert_eq!(broken.status, CheckStatus::Failed);
+        assert!(broken.details.contains("missing"), "{}", broken.details);
+
+        let runner = CodeTest {
+            sandbox: SandboxMode::None,
+            timeout: Duration::from_secs(60),
+        };
+        let failing = test_now(
+            &runner,
+            &candidate(
+                "pub fn add(a: u8, b: u8) -> u8 { a - b }\n\
+                 #[cfg(test)] mod tests { use super::*; #[test] fn t() { assert_eq!(add(3, 2), 5, \"sum\"); } }",
+            ),
+            &task(TaskType::Code),
+        );
+        assert_eq!(failing.status, CheckStatus::Failed);
+        assert!(
+            failing.details.contains("panicked at"),
+            "{}",
+            failing.details
+        );
+    }
+
+    /// One build serves both checks when the tests ran; a broken build still gets its own
+    /// `cargo check` verdict; a non-`Code` task skips both.
+    #[test]
+    fn compile_and_test_reuses_the_test_build() {
+        let runner = CodeTest {
+            sandbox: SandboxMode::None,
+            timeout: Duration::from_secs(60),
+        };
+        let passing = candidate(
+            "pub fn add(a: u8, b: u8) -> u8 { a + b }\n\
+             #[cfg(test)] mod tests { use super::*; #[test] fn t() { assert_eq!(add(2, 3), 5); } }",
+        );
+        let (compiled, tested) = block(compile_and_test(
+            compiler(),
+            runner,
+            &passing,
+            &task(TaskType::Code),
+        ));
+        assert_eq!(compiled.status, CheckStatus::Passed);
+        assert!(compiled.details.contains("implied by code-test"));
+        assert_eq!(tested.status, CheckStatus::Passed);
+
+        let broken = candidate("pub fn add( {");
+        let (compiled, tested) = block(compile_and_test(
+            compiler(),
+            runner,
+            &broken,
+            &task(TaskType::Code),
+        ));
+        assert_eq!(compiled.status, CheckStatus::Failed);
+        assert!(compiled.details.starts_with("cargo check exited non-zero"));
+        assert_eq!(tested.status, CheckStatus::Failed);
+
+        let (compiled, tested) = block(compile_and_test(
+            compiler(),
+            runner,
+            &passing,
+            &task(TaskType::Generation),
+        ));
+        assert_eq!(compiled.status, CheckStatus::Skipped);
+        assert_eq!(tested.status, CheckStatus::Skipped);
+    }
+
+    /// A run past its timeout is killed and reported unfinished.
+    #[test]
+    fn a_child_past_its_timeout_is_unfinished() {
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let started = std::time::Instant::now();
+        let outcome = block(run_with_timeout(command, Duration::from_millis(100), None));
+        assert!(matches!(outcome, Outcome::Unfinished(ref reason) if reason.contains("timed out")));
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }

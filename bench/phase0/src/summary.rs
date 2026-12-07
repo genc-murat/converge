@@ -163,6 +163,7 @@ pub struct Summary {
 }
 
 impl Summary {
+    #[must_use]
     pub fn new(
         provider: String,
         gate_config_hash: Option<String>,
@@ -214,6 +215,7 @@ pub struct Cost {
 }
 
 impl Cost {
+    #[must_use]
     pub fn new(cost: BTreeMap<String, ArmCost>) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
@@ -236,6 +238,7 @@ pub fn sha256_file(path: &Path) -> Result<String, ArtifactError> {
 
 /// The one binary rule of the harness: a task counts as passed only at a full
 /// score (§15.1.4 `accuracy`). `runs.jsonl` and `pilot.json` use the same rule.
+#[must_use]
 pub fn passed(score: f64) -> bool {
     score == 1.0
 }

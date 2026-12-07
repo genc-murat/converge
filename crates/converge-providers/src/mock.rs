@@ -26,6 +26,7 @@ pub struct MockProvider {
 }
 
 impl MockProvider {
+    #[must_use]
     pub fn from_models(models: &[ModelConfig]) -> Self {
         let mut by_id = BTreeMap::new();
         let mut by_name: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -42,6 +43,7 @@ impl MockProvider {
         }
     }
 
+    #[must_use]
     pub fn from_model(model: &ModelConfig) -> Self {
         Self::from_models(std::slice::from_ref(model))
     }

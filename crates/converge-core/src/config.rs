@@ -589,39 +589,8 @@ impl Config {
     }
 }
 
-/// Rules 8, 10 and 11 — the ones decidable from `[budget]` alone.
-fn check_budget_section(budget: &BudgetConfig, violations: &mut Vec<String>) {
-    check_budget_values(
-        budget.max_rounds,
-        budget.max_models,
-        budget.max_parallel_requests,
-        budget.max_requests,
-        budget.max_total_tokens,
-        budget.max_output_tokens,
-        budget.connect_timeout_seconds,
-        budget.request_timeout_seconds,
-        budget.run_timeout_seconds,
-        violations,
-    );
-}
-
-fn check_execution_budget(budget: &ExecutionBudget, violations: &mut Vec<String>) {
-    check_budget_values(
-        budget.max_rounds,
-        budget.max_models,
-        budget.max_parallel_requests,
-        budget.max_requests,
-        budget.max_total_tokens,
-        budget.max_output_tokens,
-        budget.connect_timeout_seconds,
-        budget.request_timeout_seconds,
-        budget.run_timeout_seconds,
-        violations,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_budget_values(
+/// The subset of budget fields shared by [`BudgetConfig`] and [`ExecutionBudget`] checks.
+struct BudgetValues {
     max_rounds: u8,
     max_models: usize,
     max_parallel_requests: usize,
@@ -631,8 +600,61 @@ fn check_budget_values(
     connect: u64,
     request: u64,
     run: u64,
-    violations: &mut Vec<String>,
-) {
+}
+
+impl From<&BudgetConfig> for BudgetValues {
+    fn from(budget: &BudgetConfig) -> Self {
+        Self {
+            max_rounds: budget.max_rounds,
+            max_models: budget.max_models,
+            max_parallel_requests: budget.max_parallel_requests,
+            max_requests: budget.max_requests,
+            max_total_tokens: budget.max_total_tokens,
+            max_output_tokens: budget.max_output_tokens,
+            connect: budget.connect_timeout_seconds,
+            request: budget.request_timeout_seconds,
+            run: budget.run_timeout_seconds,
+        }
+    }
+}
+
+impl From<&ExecutionBudget> for BudgetValues {
+    fn from(budget: &ExecutionBudget) -> Self {
+        Self {
+            max_rounds: budget.max_rounds,
+            max_models: budget.max_models,
+            max_parallel_requests: budget.max_parallel_requests,
+            max_requests: budget.max_requests,
+            max_total_tokens: budget.max_total_tokens,
+            max_output_tokens: budget.max_output_tokens,
+            connect: budget.connect_timeout_seconds,
+            request: budget.request_timeout_seconds,
+            run: budget.run_timeout_seconds,
+        }
+    }
+}
+
+/// Rules 8, 10 and 11 — the ones decidable from `[budget]` alone.
+fn check_budget_section(budget: &BudgetConfig, violations: &mut Vec<String>) {
+    check_budget_values(BudgetValues::from(budget), violations);
+}
+
+fn check_execution_budget(budget: &ExecutionBudget, violations: &mut Vec<String>) {
+    check_budget_values(BudgetValues::from(budget), violations);
+}
+
+fn check_budget_values(values: BudgetValues, violations: &mut Vec<String>) {
+    let BudgetValues {
+        max_rounds,
+        max_models,
+        max_parallel_requests,
+        max_requests,
+        max_total_tokens,
+        max_output_tokens,
+        connect,
+        request,
+        run,
+    } = values;
     if max_rounds < 1 {
         push_rule(violations, 8, "max_rounds must be >= 1");
     }

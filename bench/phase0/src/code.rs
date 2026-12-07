@@ -164,6 +164,7 @@ fn run_container(code: &CodeBlock, answer: &str, dir: &Path) -> io::Result<Strin
 /// `score = passed / total` over the tests cargo ran (§15.1.12). A reply with no
 /// test line at all — a compile error, a timeout — is `0`; `ignored` counts as
 /// neither passed nor run.
+#[must_use]
 pub fn test_score(output: &str) -> f64 {
     let (mut passed, mut total) = (0u32, 0u32);
     for line in output.lines() {
@@ -190,20 +191,89 @@ pub fn test_score(output: &str) -> f64 {
     }
 }
 
-/// Extracts the first Markdown fenced code block when present; otherwise returns `answer` verbatim.
-pub fn extract_code(answer: &str) -> &str {
-    let Some(open) = answer.find("```") else {
-        return answer;
-    };
-    let after_open = &answer[open + 3..];
-    let Some(newline) = after_open.find('\n') else {
-        return answer;
-    };
+struct Fence<'a> {
+    lang: &'a str,
+    body: &'a str,
+}
+
+fn fenced_blocks(content: &str) -> Vec<Fence<'_>> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(&str, usize)> = None;
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let trimmed = line.trim();
+        let Some(info) = trimmed.strip_prefix("```") else {
+            continue;
+        };
+        match open.take() {
+            None => open = Some((info.trim(), offset)),
+            Some((lang, body_start)) => blocks.push(Fence {
+                lang,
+                body: &content[body_start..start],
+            }),
+        }
+    }
+    blocks
+}
+
+fn first_inline_fence(content: &str) -> Option<&str> {
+    let open = content.find("```")?;
+    let after_open = &content[open + 3..];
+    let newline = after_open.find('\n')?;
     let body = &after_open[newline + 1..];
-    let Some(close) = body.find("```") else {
-        return answer;
+    let close = body.find("```")?;
+    Some(body[..close].trim())
+}
+
+fn unclosed_fence_body(content: &str) -> Option<&str> {
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim_start().starts_with("```") {
+            let body = content[offset..].trim();
+            return (!body.is_empty()).then_some(body);
+        }
+    }
+    None
+}
+
+/// Extracts the code from a Markdown answer.
+///
+/// Among closed fenced blocks, `rust`/`rs`-tagged ones are preferred, then untagged ones,
+/// then any; of those the longest wins. Falls back to an inline fence or unclosed fence body,
+/// and otherwise returns `answer` verbatim.
+#[must_use]
+pub fn extract_code(answer: &str) -> &str {
+    let blocks = fenced_blocks(answer);
+    let is_rust = |fence: &&Fence<'_>| {
+        let lang = fence.lang.split([' ', ',']).next().unwrap_or("");
+        lang.eq_ignore_ascii_case("rust") || lang.eq_ignore_ascii_case("rs")
     };
-    body[..close].trim()
+    let rust: Vec<&Fence<'_>> = blocks.iter().filter(is_rust).collect();
+    let untagged: Vec<&Fence<'_>> = blocks
+        .iter()
+        .filter(|fence| fence.lang.is_empty())
+        .collect();
+    let pool: Vec<&Fence<'_>> = if !rust.is_empty() {
+        rust
+    } else if !untagged.is_empty() {
+        untagged
+    } else {
+        blocks.iter().collect()
+    };
+    if let Some(best) = pool
+        .iter()
+        .rev()
+        .max_by_key(|fence| fence.body.trim().len())
+    {
+        return best.body.trim();
+    }
+    if let Some(inline) = first_inline_fence(answer) {
+        return inline;
+    }
+    unclosed_fence_body(answer).unwrap_or(answer)
 }
 
 /// The task's crate, then the answer over `target`, then the task's tests.
@@ -308,5 +378,21 @@ mod tests {
 
         let with_prose = "Here is the code:\n```\npub fn x() {}\n```\nDone.";
         assert_eq!(extract_code(with_prose), "pub fn x() {}");
+
+        let example_first = "Usage:\n```rust\nlet x = add(1, 2);\n```\nImplementation:\n```rust\npub fn add(a: u8, b: u8) -> u8 {\n    a + b\n}\n```\n";
+        assert_eq!(
+            extract_code(example_first),
+            "pub fn add(a: u8, b: u8) -> u8 {\n    a + b\n}"
+        );
+
+        let rust_wins =
+            "```\nsome long prose or shell output block here\n```\n```rs\nfn f() {}\n```\n";
+        assert_eq!(extract_code(rust_wins), "fn f() {}");
+
+        let truncated = "Here you go:\n```rust\npub fn add(a: u8, b: u8) -> u8 { a + b }\n";
+        assert_eq!(
+            extract_code(truncated),
+            "pub fn add(a: u8, b: u8) -> u8 { a + b }"
+        );
     }
 }

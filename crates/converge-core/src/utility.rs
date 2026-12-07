@@ -18,6 +18,7 @@ pub const NEUTRAL: f64 = 0.5;
 /// `Qg_eff = min(1, Q_n + B)` is where the weak-signal bonus enters and stays bounded
 /// (§3.1), `St = 0.7·specialty_match + 0.3·reasoning_quality` with a match worth 1.0 and
 /// a miss 0.5, and the score is clamped to [0, 1] (§3.2).
+#[must_use]
 pub fn utility(profile: &ModelProfile, task_type: TaskType, latency: f64, cost: f64) -> f64 {
     let qg_eff = (profile.generation_quality + profile.weak_signal_bonus).min(1.0);
     let match_term = if profile.task_specialties.contains(&task_type) {
@@ -55,6 +56,7 @@ pub fn normalized(value: Option<f64>, observations: impl IntoIterator<Item = f64
 
 /// §3.2 `cost_i` for one request, `(input·price_in + output·price_out) / 1000`. `None`
 /// when either price is 0 — no price data (§7.3), so `C` stays neutral.
+#[must_use]
 pub fn request_cost(input_tokens: u64, output_tokens: u64, model: &ModelConfig) -> Option<f64> {
     let (input_price, output_price) = (
         model.cost_per_1k_input_tokens,
@@ -93,6 +95,7 @@ fn best<'a>(scored: &[(&'a str, f64)]) -> Option<&'a str> {
 /// `enabled` models not in play with their `U`. At most one model per round, chosen by
 /// [`best`], and the caller records the §11.2 `model_added` event for it. `AllModels`
 /// never grows (§3.7), so only `Adaptive` asks.
+#[must_use]
 pub fn growth<'a>(
     budget: &ExecutionBudget,
     current_round: u8,

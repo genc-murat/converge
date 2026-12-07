@@ -239,6 +239,7 @@ pub struct ReplayInputs {
 impl ReplayInputs {
     /// §11.5 rule 2: the first snapshot a replay cannot do without, by its stored name. The
     /// columns are `NOT NULL`, so an empty value is the only way one can be missing.
+    #[must_use]
     pub fn missing(&self) -> Option<&'static str> {
         [
             ("config_snapshot", &self.config_snapshot),

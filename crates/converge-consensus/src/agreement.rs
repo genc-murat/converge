@@ -45,6 +45,7 @@ impl Agreement {
 }
 
 /// §4.3.1: the review panel's agreement, `0` (no agreement) to `1` (full agreement).
+#[must_use]
 pub fn rater_agreement(votes: &[ReviewVote], mode: Mode) -> Agreement {
     let ordered = if mode == Mode::Full {
         concordance(votes)
@@ -190,6 +191,7 @@ fn validation_priority(candidate: &Candidate) -> u8 {
 /// `answer_agreement` cluster, returning `(winner, cluster_votes, total_votes)`.
 /// Ties break by whether a cluster holds a `Passed` validation, then lowest
 /// `candidate_id`.
+#[must_use]
 pub fn majority_winner<'a>(
     candidates: &'a [Candidate],
     task_type: TaskType,

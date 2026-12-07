@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 use converge_models::{
-    Candidate, CandidateKind, ConsensusMode, ConvergeError, ExecutionBudget, FinishReason,
-    ModelConfig, ProviderError, ReviewSession, Strategy, Task, TokenUsage, ValidationStatus,
+    Candidate, CandidateKind, CheckStatus, ConsensusMode, ConvergeError, ExecutionBudget,
+    FinishReason, ModelConfig, ProviderError, ReviewSession, Strategy, Task, TokenUsage,
+    ValidationCheck, ValidationStatus,
 };
 use converge_providers::{GenerationRequest, ModelProvider};
 use sqlx::SqlitePool;
@@ -23,6 +24,35 @@ use crate::request::{Policy, Record};
 use crate::rubric::Rubric;
 use crate::storage::{self, Job, LlmPhase};
 use crate::{concurrency, data, review, reviewers, validators, visible};
+
+/// §7.8: the most candidates validated at once. Each may be a `cargo` build (or a container),
+/// so the bound follows the host's cores and stays small regardless.
+const MAX_PARALLEL_VALIDATIONS: usize = 4;
+
+fn validation_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, MAX_PARALLEL_VALIDATIONS)
+}
+
+/// One position in a candidate's ordered check list.
+enum Slot {
+    Single(Arc<dyn validators::Validator>),
+    /// The built-in `code-compile`, answered by the shared [`validators::compile_and_test`].
+    PairedCompile,
+    /// The built-in `code-test`, answered by the shared [`validators::compile_and_test`].
+    PairedTest,
+}
+
+impl Slot {
+    fn name(&self) -> &str {
+        match self {
+            Self::Single(validator) => validator.name(),
+            Self::PairedCompile => validators::CodeCompile::NAME,
+            Self::PairedTest => validators::CodeTest::NAME,
+        }
+    }
+}
 
 /// One round's review phase: what is reviewed and with which resolved parameters — the
 /// review analogue of [`crate::orchestration::GenerationRound`].
@@ -225,42 +255,111 @@ pub(super) struct SynthesisRound<'a> {
 impl Engine {
     /// §4.6/§7.8: runs every enabled validator (custom registered overrides or built-in
     /// `code-compile` / `code-test`) over each candidate and stores `ValidationStatus`.
+    ///
+    /// Candidates are validated concurrently, at most [`MAX_PARALLEL_VALIDATIONS`] at a time
+    /// (each one may be a compiler run). Within a candidate the checks keep the configured
+    /// order. When both built-ins are active, [`validators::compile_and_test`] serves them
+    /// from one build where it can.
     pub(super) async fn validate(&self, task: &Task, candidates: &mut [Candidate]) {
+        if candidates.is_empty() {
+            return;
+        }
         let configured = !self.config.validators.enabled.is_empty();
         let (sandbox, timeout) = (
             self.config.validators.sandbox,
             Duration::from_secs(self.config.validators.timeout_seconds),
         );
         let registered = self.validators_snapshot();
-        let active_validators: Vec<Arc<dyn validators::Validator>> = self
-            .config
-            .validators
-            .enabled
-            .iter()
-            .filter_map(|name| {
-                if let Some(custom) = registered.get(name) {
-                    return Some(Arc::clone(custom));
-                }
-                match name.as_str() {
-                    validators::CodeCompile::NAME => {
-                        Some(Arc::new(validators::CodeCompile { sandbox, timeout }))
-                    }
-                    validators::CodeTest::NAME => {
-                        Some(Arc::new(validators::CodeTest { sandbox, timeout }))
-                    }
-                    _ => {
-                        tracing::warn!(validator = %name, "enabled validator is not registered; skipping");
-                        None
-                    }
-                }
-            })
-            .collect();
+        let compile = validators::CodeCompile { sandbox, timeout };
+        let test = validators::CodeTest { sandbox, timeout };
+        let builtin = |name: &str| {
+            !registered.contains_key(name)
+                && self.config.validators.enabled.iter().any(|on| on == name)
+        };
+        // §7.8: both built-ins (not overridden by a registration) share one build.
+        let paired = builtin(validators::CodeCompile::NAME) && builtin(validators::CodeTest::NAME);
 
-        for candidate in candidates.iter_mut() {
-            let mut checks = Vec::with_capacity(active_validators.len());
-            for validator in &active_validators {
-                checks.push(validator.validate(candidate, task).await);
+        let mut plan: Vec<Slot> = Vec::new();
+        for name in &self.config.validators.enabled {
+            if let Some(custom) = registered.get(name) {
+                plan.push(Slot::Single(Arc::clone(custom)));
+                continue;
             }
+            match name.as_str() {
+                validators::CodeCompile::NAME if paired => plan.push(Slot::PairedCompile),
+                validators::CodeTest::NAME if paired => plan.push(Slot::PairedTest),
+                validators::CodeCompile::NAME => plan.push(Slot::Single(Arc::new(compile))),
+                validators::CodeTest::NAME => plan.push(Slot::Single(Arc::new(test))),
+                _ => {
+                    tracing::warn!(validator = %name, "enabled validator is not registered; skipping");
+                }
+            }
+        }
+        let plan = Arc::new(plan);
+        let task = Arc::new(task.clone());
+        let limit = Arc::new(tokio::sync::Semaphore::new(validation_parallelism()));
+
+        let mut jobs = JoinSet::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            let (plan, task, limit) = (Arc::clone(&plan), Arc::clone(&task), Arc::clone(&limit));
+            let candidate = candidate.clone();
+            jobs.spawn(async move {
+                let _permit = limit.acquire_owned().await.ok();
+                let mut pair: Option<(ValidationCheck, ValidationCheck)> = None;
+                let mut checks = Vec::with_capacity(plan.len());
+                for slot in plan.iter() {
+                    let check = match slot {
+                        Slot::Single(validator) => validator.validate(&candidate, &task).await,
+                        Slot::PairedCompile | Slot::PairedTest => {
+                            let (compiled, tested) = match &pair {
+                                Some(existing) => existing,
+                                None => {
+                                    let computed = validators::compile_and_test(
+                                        compile, test, &candidate, &task,
+                                    )
+                                    .await;
+                                    pair.insert(computed)
+                                }
+                            };
+                            if matches!(slot, Slot::PairedCompile) {
+                                compiled.clone()
+                            } else {
+                                tested.clone()
+                            }
+                        }
+                    };
+                    checks.push(check);
+                }
+                (index, checks)
+            });
+        }
+
+        while let Some(joined) = jobs.join_next().await {
+            let (index, checks) = match joined {
+                Ok(done) => done,
+                Err(err) => {
+                    // A panicking custom validator does not end the run; its candidate is
+                    // given an `Error` per validator below.
+                    tracing::warn!(%err, "validation task failed");
+                    continue;
+                }
+            };
+            let assessment = validators::assess(&checks, configured);
+            candidates[index].validation = Some(ValidationStatus {
+                status: assessment.state,
+                checks,
+            });
+        }
+        // A candidate whose task panicked still gets a recorded (errored) verdict.
+        for candidate in candidates.iter_mut().filter(|c| c.validation.is_none()) {
+            let checks: Vec<ValidationCheck> = plan
+                .iter()
+                .map(|slot| ValidationCheck {
+                    name: slot.name().to_string(),
+                    status: CheckStatus::Error,
+                    details: "validator task failed".to_string(),
+                })
+                .collect();
             let assessment = validators::assess(&checks, configured);
             candidate.validation = Some(ValidationStatus {
                 status: assessment.state,
@@ -546,7 +645,12 @@ impl Engine {
             let request = GenerationRequest {
                 model: model.model_name.clone(),
                 system_prompt: review::revision_system_prompt().to_string(),
-                user_prompt: review::revision_user_prompt(task, &candidate.content, &feedback),
+                user_prompt: review::revision_user_prompt(
+                    task,
+                    &candidate.content,
+                    &feedback,
+                    review::validation_feedback(candidate).as_deref(),
+                ),
                 temperature,
                 max_output_tokens: budget.max_output_tokens,
                 seed: Some(seed),

@@ -43,6 +43,7 @@ pub struct RunStream {
 
 impl RunStream {
     /// Returns the preallocated `run_id` for the streamed execution.
+    #[must_use]
     pub fn run_id(&self) -> Uuid {
         self.run_id
     }

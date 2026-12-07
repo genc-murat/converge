@@ -45,6 +45,7 @@ pub struct Limits {
 /// `BudgetExhausted` — or `None` when it continues. `budget_exhausted` is
 /// `ExecutionBudget::exhausted` over the run's spend. The other §5 outcomes
 /// (`CriticalDisagreement`, `Timeout`, `QualityGateFailed`) come from their own rules.
+#[must_use]
 pub fn stop(
     after: &AfterRound<'_>,
     limits: &Limits,

@@ -36,6 +36,7 @@ pub struct Entry<'a> {
 /// §4.2.7: the mode for the run — `ValidationFirst` needs a configured validator *and* at
 /// least one candidate the validator actually decided; `Skipped`/`None`/`NotConfigured` are
 /// no evidence, so such a run keeps `RankFirst` and behaves exactly as before.
+#[must_use]
 pub fn mode(validators_enabled: bool, entries: &[Entry]) -> Mode {
     let evidence = entries.iter().any(|entry| {
         entry
@@ -58,6 +59,7 @@ pub fn mode(validators_enabled: bool, entries: &[Entry]) -> Mode {
 
 /// §4.2.7: the top candidate under `mode`, or `None` for an empty run (the caller raises
 /// `InsufficientCandidates`, §4.7.2 step 5).
+#[must_use]
 pub fn best<'a, 'b>(
     entries: &'a [Entry<'b>],
     mode: Mode,

@@ -57,12 +57,14 @@ pub struct Portfolio {
 
 impl Portfolio {
     /// A portfolio in file order; `--portfolio` builds one, `mock` builds another.
+    #[must_use]
     pub fn new(models: Vec<PortfolioModel>) -> Self {
         Self { models }
     }
 
     /// Deterministic stand-in portfolio for `--provider mock`: three small models
     /// from three families, quality 0.9 / 0.85 / 0.80.
+    #[must_use]
     pub fn mock(count: usize) -> Self {
         let models = (1..=count)
             .map(|index| PortfolioModel {
@@ -87,11 +89,13 @@ impl Portfolio {
         Self::new(models)
     }
 
+    #[must_use]
     pub fn models(&self) -> &[PortfolioModel] {
         &self.models
     }
 
     /// Arm A's single model: highest `generation_quality`, ties broken by `id`.
+    #[must_use]
     pub fn best_generation(&self) -> &PortfolioModel {
         self.models
             .iter()
@@ -105,6 +109,7 @@ impl Portfolio {
     }
 
     /// `ModelConfig`s for building the provider fixtures (`id → model_name`, §8.1).
+    #[must_use]
     pub fn configs(&self) -> Vec<ModelConfig> {
         self.models.iter().map(|m| m.config.clone()).collect()
     }
@@ -413,6 +418,7 @@ pub struct PairRun {
 
 impl PairRun {
     /// Everything the budget counts under `equal-requests`.
+    #[must_use]
     pub fn requests(&self) -> u32 {
         self.generations + self.review_requests
     }

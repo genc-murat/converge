@@ -26,6 +26,7 @@ pub(crate) fn request_floor(models: usize, max_rounds: u8) -> u64 {
 /// deliberately on the high side for Turkish and code. This is the only copy of the formula:
 /// `storage::spent` calls it per unreported reply, so the accounting and the specification
 /// cannot drift apart.
+#[must_use]
 pub fn est_tokens(bytes: u64) -> u64 {
     bytes.div_ceil(3) + 8
 }
@@ -100,6 +101,7 @@ fn flush_run(class: TokenClass, count: usize) -> u64 {
 }
 
 /// Lexical subword token estimate plus `+ 8` message framing overhead.
+#[must_use]
 pub fn estimate_text_tokens(text: &str) -> u64 {
     let mut total: u64 = 0;
     let mut current: Option<(TokenClass, usize)> = None;
@@ -145,6 +147,7 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    #[must_use]
     pub fn new(budget: ExecutionBudget) -> Self {
         Self {
             budget,
@@ -156,6 +159,7 @@ impl Ledger {
 
     /// §7.2: a ledger rebuilt from the requests the run recorded; the counters are the
     /// run's own, so the ceiling is judged on what was sent.
+    #[must_use]
     pub fn with_spent(mut self, spent: Spending) -> Self {
         self.requests = spent.requests;
         self.tokens = spent.tokens;
@@ -164,6 +168,7 @@ impl Ledger {
     }
 
     /// §7.2: `max_requests` is a hard ceiling, checked before a request is sent.
+    #[must_use]
     pub fn can_request(&self) -> bool {
         self.requests < self.budget.max_requests
     }
@@ -171,20 +176,24 @@ impl Ledger {
     /// §3.6: either arm is spent, so the run ends with `BudgetExhausted` instead of
     /// converging — the token arm can only be known after a reply, hence a query rather
     /// than a pre-check.
+    #[must_use]
     pub fn exhausted(&self) -> bool {
         self.budget.exhausted(self.requests, self.tokens)
     }
 
+    #[must_use]
     pub fn requests(&self) -> u32 {
         self.requests
     }
 
+    #[must_use]
     pub fn tokens(&self) -> u64 {
         self.tokens
     }
 
     /// §3.6: the requests left on top of the run's own floor (`4·m_eff·max_rounds + 1 +
     /// min(3, m_eff−1)`). Adaptive growth spends from here and stops when it is empty.
+    #[must_use]
     pub fn reserve(&self, m_eff: usize) -> u32 {
         let floor = request_floor(m_eff, self.budget.max_rounds);
         self.budget
@@ -195,6 +204,7 @@ impl Ledger {
 
     /// §3.6/§7.2: the flags the ledger contributes. `budget_exhausted` reports the empty
     /// expansion reserve, not the termination.
+    #[must_use]
     pub fn flags(&self, m_eff: usize) -> Vec<Flag> {
         let mut flags = Vec::new();
         if self.unreported {

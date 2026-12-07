@@ -59,6 +59,7 @@ pub enum Decision {
 }
 
 impl Decision {
+    #[must_use]
     pub fn exit_code(self) -> u8 {
         match self {
             Self::Keep | Self::KeepProvisional => EXIT_KEEP,
@@ -312,6 +313,7 @@ impl Gate {
     }
 
     /// Human-readable companion of step 4 (§15.1.9 step 5).
+    #[must_use]
     pub fn report(&self) -> String {
         let mut lines = vec![
             "# Phase 0 gate report".to_string(),

@@ -45,6 +45,7 @@ fn default_concurrency() -> usize {
 
 impl ModelConfig {
     /// Falls back to `id` when `name` is empty (§7.3).
+    #[must_use]
     pub fn display_name(&self) -> &str {
         if self.name.is_empty() {
             &self.id

@@ -27,6 +27,7 @@ pub enum ProviderError {
 
 impl ProviderError {
     /// Only network/timeout/5xx/429 is retried; 4xx is not (§8.3).
+    #[must_use]
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -56,6 +57,7 @@ pub enum ExitCode {
 }
 
 impl ExitCode {
+    #[must_use]
     pub fn as_i32(self) -> i32 {
         self as i32
     }
@@ -86,6 +88,7 @@ pub enum ConvergeError {
 
 impl ConvergeError {
     /// Process exit code per the §9 table.
+    #[must_use]
     pub fn exit_code(&self) -> ExitCode {
         match self {
             Self::Config(_) => ExitCode::ConfigInvalid,

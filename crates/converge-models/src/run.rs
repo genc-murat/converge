@@ -39,6 +39,7 @@ pub enum TerminationReason {
 
 impl TerminationReason {
     /// Deterministic mapping from §7.7.
+    #[must_use]
     pub fn run_status(self) -> RunStatus {
         use TerminationReason::*;
         match self {
@@ -51,6 +52,7 @@ impl TerminationReason {
     }
 
     /// Exit-code table from §9.
+    #[must_use]
     pub fn exit_code(self) -> ExitCode {
         use TerminationReason::*;
         match self {

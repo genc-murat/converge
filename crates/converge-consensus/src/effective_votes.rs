@@ -28,6 +28,7 @@ pub const DISCOUNT_RATIO_THRESHOLD: f64 = 0.60;
 
 /// Discounts `band` by one step when effective-to-nominal panel size `ratio = n_eff / n`
 /// falls below [`DISCOUNT_RATIO_THRESHOLD`] (`0.60`).
+#[must_use]
 pub fn discount_band(band: ConfidenceBand, ratio: f64) -> ConfidenceBand {
     if ratio < DISCOUNT_RATIO_THRESHOLD {
         match band {
@@ -54,6 +55,7 @@ pub struct ProxyLabel<'a> {
 /// A panel whose labels never vary (every candidate passes, or none does) is perfectly
 /// correlated: `ρ̄ = 1` and `n_eff = 1`. The result is clamped to `[1, n]`: a negative `ρ̄`
 /// would otherwise push the formula above `n`, or even below zero for three models.
+#[must_use]
 pub fn n_eff(labels: &[ProxyLabel], min_shared_tasks: usize) -> Option<f64> {
     let mut by_model: BTreeMap<&str, BTreeMap<Uuid, bool>> = BTreeMap::new();
     for label in labels {

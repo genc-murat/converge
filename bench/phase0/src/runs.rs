@@ -109,6 +109,7 @@ impl RunRecord {
     /// answer, and `x_i(t) = j_i ≥ j_ref` is the proxy label (§15.1.13). `score`
     /// stays the stepped score of the answer, so `accuracy` keeps its §15.1.4
     /// meaning; the label lives on `candidates[]`, where `matrix.json` reads it.
+    #[must_use]
     pub fn judged(
         task: &Phase0Task,
         arm: Arm,

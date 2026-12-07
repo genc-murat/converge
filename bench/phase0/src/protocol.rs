@@ -144,16 +144,19 @@ impl Protocol {
         })
     }
 
+    #[must_use]
     pub fn arm(&self, arm: Arm) -> &ArmProtocol {
         &self.arms[&arm.to_string()]
     }
 
     /// Samples per task for `arm`; C/D read this as samples *per model*.
+    #[must_use]
     pub fn samples(&self, arm: Arm) -> usize {
         self.arm(arm).samples_per_task
     }
 
     /// `budget` must be identical in all four arms (class 2).
+    #[must_use]
     pub fn budget(&self) -> u32 {
         self.arm(Arm::SingleBestOfN).budget
     }

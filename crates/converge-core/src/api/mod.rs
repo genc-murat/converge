@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use converge_models::{
@@ -36,7 +36,7 @@ use converge_models::{
     FinalSource, Flag, ModelConfig, ModelProfile, ReviewSession, RunState, RunStatus, Strategy,
     Task, TaskType, TerminationReason,
 };
-use converge_providers::{ModelProvider, OpenAiCompatibleProvider};
+use converge_providers::{HttpTimeouts, ModelProvider, OpenAiCompatibleProvider};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use sqlx::SqlitePool;
@@ -44,6 +44,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use self::decide::{active_set, digest, round_state};
+use self::drive::DriveInput;
 use self::replay::reparse;
 use self::stream::{EventSinks, SinkGuard, emit_event};
 use crate::budget::{ConservativeByteEstimator, Ledger, TokenEstimator};
@@ -132,6 +133,7 @@ impl Converge {
 
     /// §13 (v0.2): execute `task` in the background and stream live [`ProgressEvent`]s
     /// alongside the final [`ConsensusResult`] handle.
+    #[must_use]
     pub fn execute_stream(&self, task: Task, options: ExecuteOptions) -> RunStream {
         let run_id = Uuid::new_v4();
         let (tx, events) = mpsc::unbounded_channel();
@@ -155,18 +157,22 @@ impl Converge {
         self.engine.list_runs(limit).await
     }
 
+    #[must_use]
     pub fn default_strategy(&self) -> Strategy {
         self.engine.config.general.default_strategy
     }
 
+    #[must_use]
     pub fn default_consensus(&self) -> ConsensusMode {
         self.engine.config.general.default_consensus
     }
 
+    #[must_use]
     pub fn default_seed(&self) -> u64 {
         self.engine.config.general.seed
     }
 
+    #[must_use]
     pub fn profiles(&self) -> BTreeMap<String, ModelProfile> {
         self.engine.profiles_snapshot()
     }
@@ -298,8 +304,16 @@ impl Engine {
     /// storage from `general.database` (§11.3); without a database (§10 rule 20) the run's
     /// records live in memory and nothing is left on disk.
     pub async fn new(config: Config) -> Result<Self, ConvergeError> {
-        let provider: Arc<dyn ModelProvider> =
-            Arc::new(OpenAiCompatibleProvider::from_models(&config.models)?);
+        // §8.3: the configured connect timeout reaches the client; the request timeout is
+        // left to `request::generate`, which bounds each attempt with the run's resolved
+        // budget (so a task or CLI override above the config value is honoured).
+        let timeouts = HttpTimeouts {
+            connect: Duration::from_secs(config.budget.connect_timeout_seconds),
+            request: None,
+        };
+        let provider: Arc<dyn ModelProvider> = Arc::new(
+            OpenAiCompatibleProvider::from_models_with_timeouts(&config.models, timeouts)?,
+        );
         Self::with_provider(config, provider).await
     }
 
@@ -484,17 +498,17 @@ impl Engine {
         )
         .await?;
         let outcome = self
-            .drive(
+            .drive(DriveInput {
                 run_id,
-                &task,
+                task: &task,
                 models,
-                Vec::new(),
-                Vec::new(),
-                None,
-                FIRST_ROUND,
+                candidates: Vec::new(),
+                sessions: Vec::new(),
+                previous: None,
+                round: FIRST_ROUND,
                 seed,
                 temperature,
-            )
+            })
             .await;
         self.record_failure(run_id, outcome).await
     }
@@ -567,9 +581,9 @@ impl Engine {
             )
         });
         let outcome = self
-            .drive(
+            .drive(DriveInput {
                 run_id,
-                &task,
+                task: &task,
                 models,
                 candidates,
                 sessions,
@@ -577,7 +591,7 @@ impl Engine {
                 round,
                 seed,
                 temperature,
-            )
+            })
             .await;
         self.record_failure(run_id, outcome).await
     }

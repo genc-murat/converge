@@ -25,6 +25,27 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// §8.3 defaults: `connect_timeout_seconds = 10`, `request_timeout_seconds = 120`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// §8.3: the HTTP client's own time limits.
+///
+/// `request = None` leaves the whole-exchange bound to the caller: the engine wraps every
+/// attempt in its run's resolved `request_timeout_seconds` (`converge-core::request`), and a
+/// task or CLI override may raise it above any value fixed at construction. A client-level
+/// cap would then silently win. `health_check` always keeps a bound of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpTimeouts {
+    pub connect: Duration,
+    pub request: Option<Duration>,
+}
+
+impl Default for HttpTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: CONNECT_TIMEOUT,
+            request: Some(REQUEST_TIMEOUT),
+        }
+    }
+}
 /// Used when a `429` arrives without `Retry-After` (§8.5); the engine's backoff obeys
 /// the value either way.
 const DEFAULT_RETRY_AFTER_MS: u64 = 1_000;
@@ -51,6 +72,8 @@ pub struct OpenAiCompatibleProvider {
     endpoints: BTreeMap<String, Endpoint>,
     /// Upstream `model_name` -> `Some(id)` when unique, `None` when shared across entries.
     by_model_name: BTreeMap<String, Option<String>>,
+    /// Bound on one `health_check` probe, which no engine timeout wraps.
+    health_timeout: Duration,
 }
 
 impl OpenAiCompatibleProvider {
@@ -58,9 +81,19 @@ impl OpenAiCompatibleProvider {
     ///
     /// `models` holds the portfolio entries plus, for the bench, the judge model.
     pub fn from_models(models: &[ModelConfig]) -> Result<Self, ProviderError> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
+        Self::from_models_with_timeouts(models, HttpTimeouts::default())
+    }
+
+    /// [`Self::from_models`] with explicit §8.3 client time limits.
+    pub fn from_models_with_timeouts(
+        models: &[ModelConfig],
+        timeouts: HttpTimeouts,
+    ) -> Result<Self, ProviderError> {
+        let mut builder = reqwest::Client::builder().connect_timeout(timeouts.connect);
+        if let Some(request) = timeouts.request {
+            builder = builder.timeout(request);
+        }
+        let client = builder
             .build()
             .map_err(|err| ProviderError::Internal(format!("cannot build HTTP client: {err}")))?;
 
@@ -117,6 +150,7 @@ impl OpenAiCompatibleProvider {
             client,
             endpoints,
             by_model_name,
+            health_timeout: timeouts.request.unwrap_or(REQUEST_TIMEOUT),
         })
     }
 
@@ -126,12 +160,16 @@ impl OpenAiCompatibleProvider {
         method: Method,
         path: &str,
         body: Option<&str>,
+        timeout: Option<Duration>,
     ) -> Result<HttpReply, ProviderError> {
         let url = format!("{}{path}", endpoint.base_url);
         let mut request = self
             .client
             .request(method, &url)
             .header(ACCEPT, "application/json");
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         if let Some(key) = &endpoint.api_key {
             request = request.header(AUTHORIZATION, format!("Bearer {key}"));
         }
@@ -232,7 +270,13 @@ impl ModelProvider for OpenAiCompatibleProvider {
         let started = Instant::now();
         let payload = body.to_string();
         let text = self
-            .send_request(endpoint, Method::POST, "/chat/completions", Some(&payload))
+            .send_request(
+                endpoint,
+                Method::POST,
+                "/chat/completions",
+                Some(&payload),
+                None,
+            )
             .await
             .and_then(|reply| accept_status(&reply))?;
         let latency_ms = started.elapsed().as_millis() as u64;
@@ -257,7 +301,13 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 continue;
             }
             match self
-                .send_request(endpoint, Method::GET, "/models", None)
+                .send_request(
+                    endpoint,
+                    Method::GET,
+                    "/models",
+                    None,
+                    Some(self.health_timeout),
+                )
                 .await
             {
                 Ok(reply) if (200..300).contains(&reply.status) => {}
@@ -670,6 +720,32 @@ mod tests {
         .unwrap();
         let err = provider.generate(request("qwen")).await.unwrap_err();
         assert!(matches!(err, ProviderError::InvalidResponse(_)), "{err}");
+    }
+
+    /// §8.3: explicit time limits reach the client; with no request cap the health probe
+    /// still keeps the default bound.
+    #[test]
+    fn explicit_timeouts_are_applied_at_construction() {
+        let qwen = model("qwen", "Qwen2.5-3B", "https://example.org/v1", false);
+        let uncapped = OpenAiCompatibleProvider::from_models_with_timeouts(
+            std::slice::from_ref(&qwen),
+            HttpTimeouts {
+                connect: Duration::from_secs(3),
+                request: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(uncapped.health_timeout, REQUEST_TIMEOUT);
+
+        let capped = OpenAiCompatibleProvider::from_models_with_timeouts(
+            &[qwen],
+            HttpTimeouts {
+                connect: Duration::from_secs(3),
+                request: Some(Duration::from_secs(600)),
+            },
+        )
+        .unwrap();
+        assert_eq!(capped.health_timeout, Duration::from_secs(600));
     }
 
     /// `https://` is accepted (TLS via rustls); unsupported schemes and non-compatible

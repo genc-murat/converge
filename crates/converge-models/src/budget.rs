@@ -34,11 +34,13 @@ pub struct BudgetOverrides {
 
 impl ExecutionBudget {
     /// §5: the request or token arm is spent, so the run stops with `BudgetExhausted`.
+    #[must_use]
     pub fn exhausted(&self, requests: u32, tokens: u64) -> bool {
         requests >= self.max_requests || tokens >= self.max_total_tokens
     }
 
     /// Field-wise merge; fields without an override come from `self`.
+    #[must_use]
     pub fn merge(&self, overrides: &BudgetOverrides) -> ExecutionBudget {
         ExecutionBudget {
             max_rounds: overrides.max_rounds.unwrap_or(self.max_rounds),

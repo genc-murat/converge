@@ -9,5 +9,5 @@ mod openai;
 mod provider;
 
 pub use mock::MockProvider;
-pub use openai::OpenAiCompatibleProvider;
+pub use openai::{HttpTimeouts, OpenAiCompatibleProvider};
 pub use provider::{GenerationRequest, GenerationResponse, ModelProvider};

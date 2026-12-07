@@ -111,6 +111,7 @@ impl std::fmt::Display for UndefinedReason {
 
 impl Matrix {
     /// `families` keeps the caller's order; each block is built from its arm-D rows.
+    #[must_use]
     pub fn from_runs(records: &[RunRecord], families: &[Family]) -> Self {
         let blocks = families
             .iter()

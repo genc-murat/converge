@@ -104,6 +104,7 @@ impl RealPortfolio {
     }
 
     /// Every config the provider must know: the portfolio plus the judge.
+    #[must_use]
     pub fn provider_models(&self) -> Vec<ModelConfig> {
         let mut models = self.portfolio.configs();
         models.push(self.judge.clone());
