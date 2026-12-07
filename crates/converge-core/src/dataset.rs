@@ -9,8 +9,9 @@
 //! (§14.2). Golden-task seeding reads the Phase 0 arm-A artifacts instead
 //! ([`crate::seeding`]) — the two paths stay separate.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
@@ -111,16 +112,32 @@ pub struct DatasetRecord {
     pub expected_output: Option<String>,
     /// `Some` only when the dataset carries a golden answer: the answer matched it.
     pub expected_match: Option<bool>,
+    /// Confidence signal in `[0, 1]` used for Expected Calibration Error (C5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_signal: Option<f64>,
+    /// Error message when execution failed mid-batch under resilient mode (C4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Execution options for [`Converge::run_dataset_resilient`] (C4).
+#[derive(Debug, Clone, Default)]
+pub struct DatasetRunOptions {
+    pub limit: Option<usize>,
+    pub strategy: Option<Strategy>,
+    pub consensus: Option<ConsensusMode>,
+    pub resume: bool,
 }
 
 impl DatasetRecord {
     /// §14.2 `Task Success Rate`: the run settled or reached the round cap. A run
-    /// that timed out, ran out of budget or was cancelled is not a success.
+    /// that timed out, ran out of budget, failed or was cancelled is not a success.
     pub fn success(&self) -> bool {
-        matches!(
-            self.termination,
-            TerminationReason::Converged | TerminationReason::MaxRoundsReached
-        )
+        self.error.is_none()
+            && matches!(
+                self.termination,
+                TerminationReason::Converged | TerminationReason::MaxRoundsReached
+            )
     }
 
     fn from_result(
@@ -149,6 +166,34 @@ impl DatasetRecord {
             latency_ms,
             expected_output: task.expected_output.clone(),
             expected_match,
+            confidence_signal: Some(result.confidence_signal),
+            error: None,
+        }
+    }
+
+    fn from_error(task: &DatasetTask, err: &ConvergeError, latency_ms: u64) -> Self {
+        let termination = if matches!(err, ConvergeError::Timeout) {
+            TerminationReason::Timeout
+        } else {
+            TerminationReason::InsufficientCandidates
+        };
+        Self {
+            task_id: task.task_id.clone(),
+            run_id: Uuid::nil(),
+            answer: String::new(),
+            termination,
+            quality_score: 0.0,
+            consensus_score: 0.0,
+            rater_agreement: 0.0,
+            rounds: 0,
+            flags: Vec::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms,
+            expected_output: task.expected_output.clone(),
+            expected_match: None,
+            confidence_signal: None,
+            error: Some(err.to_string()),
         }
     }
 }
@@ -195,6 +240,127 @@ impl Converge {
         }
         Ok(records)
     }
+
+    /// Resilient dataset execution with incremental `runs.jsonl` flush, per-task error
+    /// isolation, and `--resume` skipping of previously completed tasks (C4).
+    pub async fn run_dataset_resilient(
+        &self,
+        tasks: &[DatasetTask],
+        dir: impl AsRef<Path>,
+        options: DatasetRunOptions,
+    ) -> Result<Vec<DatasetRecord>, ConvergeError> {
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir)
+            .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
+        let runs_path = dir.join("runs.jsonl");
+        let strategy = options.strategy.unwrap_or_else(|| self.default_strategy());
+        let consensus = options
+            .consensus
+            .unwrap_or_else(|| self.default_consensus());
+
+        let mut existing: HashMap<String, DatasetRecord> = HashMap::new();
+        let mut completed: BTreeSet<String> = BTreeSet::new();
+        if options.resume && runs_path.exists() {
+            for record in load_records(&runs_path)? {
+                if record.error.is_none() {
+                    completed.insert(record.task_id.clone());
+                } else {
+                    completed.remove(&record.task_id);
+                }
+                existing.insert(record.task_id.clone(), record);
+            }
+        } else {
+            fs::write(&runs_path, "").map_err(|err| {
+                ConvergeError::Config(format!("output `{}`: {err}", dir.display()))
+            })?;
+        }
+
+        let selected: Vec<&DatasetTask> = tasks
+            .iter()
+            .take(options.limit.unwrap_or(tasks.len()))
+            .collect();
+        for dataset_task in &selected {
+            if completed.contains(&dataset_task.task_id) {
+                continue;
+            }
+            let mut task = dataset_task.to_task()?;
+            task.strategy = strategy;
+            task.consensus_mode = consensus;
+            let started = Instant::now();
+            let record = match self.execute(task).await {
+                Ok(result) => {
+                    let latency_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let (input_tokens, output_tokens) = self.run_tokens(result.run_id).await?;
+                    DatasetRecord::from_result(
+                        dataset_task,
+                        &result,
+                        input_tokens,
+                        output_tokens,
+                        latency_ms,
+                    )
+                }
+                Err(ConvergeError::Cancelled) => {
+                    let partial: Vec<DatasetRecord> = selected
+                        .iter()
+                        .filter_map(|t| existing.get(&t.task_id).cloned())
+                        .collect();
+                    fs::write(dir.join("report.md"), report(&partial)).map_err(|err| {
+                        ConvergeError::Config(format!("output `{}`: {err}", dir.display()))
+                    })?;
+                    return Err(ConvergeError::Cancelled);
+                }
+                Err(err) => {
+                    let latency_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    DatasetRecord::from_error(dataset_task, &err, latency_ms)
+                }
+            };
+            append_record(&runs_path, &record)?;
+            existing.insert(dataset_task.task_id.clone(), record);
+        }
+
+        let final_records: Vec<DatasetRecord> = selected
+            .iter()
+            .filter_map(|t| existing.get(&t.task_id).cloned())
+            .collect();
+        write(dir, &final_records)?;
+        Ok(final_records)
+    }
+}
+
+fn load_records(path: &Path) -> Result<Vec<DatasetRecord>, ConvergeError> {
+    let text = fs::read_to_string(path).map_err(|err| {
+        ConvergeError::Config(format!("dataset runs `{}`: {err}", path.display()))
+    })?;
+    let mut records = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: DatasetRecord = serde_json::from_str(line).map_err(|err| {
+            ConvergeError::Config(format!(
+                "dataset runs `{}` line {}: {err}",
+                path.display(),
+                index + 1
+            ))
+        })?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn append_record(path: &Path, record: &DatasetRecord) -> Result<(), ConvergeError> {
+    let line = serde_json::to_string(record)
+        .map_err(|err| ConvergeError::Config(format!("record `{}`: {err}", record.task_id)))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", path.display())))?;
+    writeln!(file, "{line}")
+        .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", path.display())))?;
+    Ok(())
 }
 
 /// Writes `runs.jsonl` and the report rendered from those same records as
@@ -280,6 +446,26 @@ pub fn report(records: &[DatasetRecord]) -> String {
         "- skor dağılımı: quality σ = {quality_sd:.3}, consensus σ = {consensus_sd:.3}\n"
     ));
 
+    let error_count = records
+        .iter()
+        .filter(|record| record.error.is_some())
+        .count();
+    if error_count > 0 {
+        text.push_str(&format!("- hatalı run sayısı: {error_count}\n"));
+    }
+    let ece_samples: Vec<(f64, bool)> = records
+        .iter()
+        .filter_map(
+            |record| match (record.confidence_signal, record.expected_match) {
+                (Some(signal), Some(matched)) => Some((signal, matched)),
+                _ => None,
+            },
+        )
+        .collect();
+    if let Some(ece_value) = ece(&ece_samples, 10) {
+        text.push_str(&format!("- kalibrasyon hatası (ECE): {ece_value:.4}\n"));
+    }
+
     let mut terminations: BTreeMap<&str, usize> = BTreeMap::new();
     for record in records {
         *terminations.entry(name(record.termination)).or_default() += 1;
@@ -289,6 +475,33 @@ pub fn report(records: &[DatasetRecord]) -> String {
         text.push_str(&format!("| {termination} | {count} |\n"));
     }
     text
+}
+
+/// Equal-width binned Expected Calibration Error (`ECE`) over `bins` buckets in `[0, 1]` (C5).
+pub fn ece(samples: &[(f64, bool)], bins: usize) -> Option<f64> {
+    if samples.is_empty() || bins == 0 {
+        return None;
+    }
+    let mut counts = vec![0usize; bins];
+    let mut sum_conf = vec![0.0_f64; bins];
+    let mut sum_acc = vec![0.0_f64; bins];
+    for &(confidence, correct) in samples {
+        let p = confidence.clamp(0.0, 1.0);
+        let idx = ((p * bins as f64).floor() as usize).min(bins - 1);
+        counts[idx] += 1;
+        sum_conf[idx] += p;
+        if correct {
+            sum_acc[idx] += 1.0;
+        }
+    }
+    let total = samples.len() as f64;
+    let total_error: f64 = counts
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count > 0)
+        .map(|(idx, _)| (sum_acc[idx] - sum_conf[idx]).abs() / total)
+        .sum();
+    Some(total_error)
 }
 
 fn ratio(part: usize, total: usize) -> f64 {
@@ -360,6 +573,8 @@ mod tests {
             latency_ms: 100,
             expected_output: Some("42".to_string()),
             expected_match: Some(true),
+            confidence_signal: None,
+            error: None,
         }
     }
 
@@ -434,5 +649,21 @@ mod tests {
             report(&records)
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn c5_ece_metric_appears_in_dataset_report() {
+        let mut r1 = record("a", TerminationReason::Converged);
+        r1.confidence_signal = Some(0.85);
+        r1.expected_match = Some(true);
+        let mut r2 = record("b", TerminationReason::Converged);
+        r2.confidence_signal = Some(0.85);
+        r2.expected_match = Some(false);
+        // Both fall in bin 8 ([0.8, 0.9)): avg_conf = 0.85, avg_acc = 0.50 -> |0.50 - 0.85| = 0.35.
+        let value = ece(&[(0.85, true), (0.85, false)], 10).unwrap();
+        assert!((value - 0.35).abs() < 1e-12, "got {value}");
+
+        let text = report(&[r1, r2]);
+        assert!(text.contains("kalibrasyon hatası (ECE): 0.3500"), "{text}");
     }
 }

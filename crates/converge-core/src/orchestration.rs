@@ -110,6 +110,7 @@ impl GenerationRound<'_> {
                 temperature: self.temperature,
                 max_output_tokens: self.max_output_tokens,
                 seed: Some(self.seed),
+                response_format: None,
             };
             let model_name = model.model_name.clone();
             let model_id = model.id.clone();
@@ -484,6 +485,7 @@ mod tests {
             temperature: 0.2,
             max_output_tokens: 64,
             seed: Some(42),
+            response_format: None,
         };
         let started = Instant::now();
         for model in &models {

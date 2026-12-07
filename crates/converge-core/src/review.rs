@@ -54,6 +54,62 @@ pub fn system_prompt() -> &'static str {
     REVIEW_SYSTEM
 }
 
+/// JSON Schema (`response_format`) matching [`ReviewerResponse`] (§4.9) for endpoints
+/// declaring `capabilities.structured_output = true` (C3 guided decoding).
+pub fn response_format_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "converge_review",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ranking", "scores", "confidence"],
+                "properties": {
+                    "ranking": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["rank", "candidate_ids"],
+                            "properties": {
+                                "rank": { "type": "integer", "minimum": 0 },
+                                "candidate_ids": {
+                                    "type": "array",
+                                    "items": { "type": "string" }
+                                }
+                            }
+                        }
+                    },
+                    "scores": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                                "candidate_id",
+                                "correctness",
+                                "completeness",
+                                "reasoning",
+                                "practicality"
+                            ],
+                            "properties": {
+                                "candidate_id": { "type": "string" },
+                                "correctness": { "type": "integer", "minimum": 0, "maximum": 10 },
+                                "completeness": { "type": "integer", "minimum": 0, "maximum": 10 },
+                                "reasoning": { "type": "integer", "minimum": 0, "maximum": 10 },
+                                "practicality": { "type": "integer", "minimum": 0, "maximum": 10 }
+                            }
+                        }
+                    },
+                    "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                }
+            }
+        }
+    })
+}
+
 /// The `review` user message for `task` and its visible candidates (§4.9), plus the
 /// candidates that did not fit a data block and are eliminated with `context_overflow`.
 pub fn user_prompt(

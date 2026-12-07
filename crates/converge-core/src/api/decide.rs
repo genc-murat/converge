@@ -231,6 +231,9 @@ pub(super) fn decide(
                 confidence_band,
             )
         };
+    if let Some(ratio) = config.consensus.effective_votes_ratio {
+        confidence_band = crate::effective_votes::discount_band(confidence_band, ratio);
+    }
     let validation = final_ruled
         .candidate
         .validation

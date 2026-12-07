@@ -20,7 +20,24 @@
 
 use std::collections::BTreeMap;
 
+use converge_models::ConfidenceBand;
 use uuid::Uuid;
+
+/// Minimum `n_eff / n` ratio below which the confidence band is discounted one step (C5).
+pub const DISCOUNT_RATIO_THRESHOLD: f64 = 0.60;
+
+/// Discounts `band` by one step when effective-to-nominal panel size `ratio = n_eff / n`
+/// falls below [`DISCOUNT_RATIO_THRESHOLD`] (`0.60`).
+pub fn discount_band(band: ConfidenceBand, ratio: f64) -> ConfidenceBand {
+    if ratio < DISCOUNT_RATIO_THRESHOLD {
+        match band {
+            ConfidenceBand::High => ConfidenceBand::Medium,
+            ConfidenceBand::Medium | ConfidenceBand::Low => ConfidenceBand::Low,
+        }
+    } else {
+        band
+    }
+}
 
 /// §4.3.3: one proxy label. A model without a validator-decided candidate on a task simply
 /// has no label for it; `Skipped`/`None` are never turned into `false`.
@@ -137,6 +154,30 @@ mod tests {
             n_eff(&unvalidated, 1),
             Some(1.0),
             "a panel that never varies is one vote"
+        );
+    }
+
+    #[test]
+    fn c5_discount_band_steps_down_below_threshold() {
+        assert_eq!(
+            discount_band(ConfidenceBand::High, 0.49),
+            ConfidenceBand::Medium
+        );
+        assert_eq!(
+            discount_band(ConfidenceBand::Medium, 0.49),
+            ConfidenceBand::Low
+        );
+        assert_eq!(
+            discount_band(ConfidenceBand::Low, 0.49),
+            ConfidenceBand::Low
+        );
+        assert_eq!(
+            discount_band(ConfidenceBand::High, 0.68),
+            ConfidenceBand::High
+        );
+        assert_eq!(
+            discount_band(ConfidenceBand::Medium, 0.60),
+            ConfidenceBand::Medium
         );
     }
 }

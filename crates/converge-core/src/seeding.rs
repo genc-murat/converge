@@ -97,6 +97,53 @@ pub fn load_profiles(
     Ok(seeding.profiles)
 }
 
+/// Persists online-updated `profiles` to `path` in [`Seeding`] JSON format (`profiles.json`, C2).
+/// If `path` already exists and parses as [`Seeding`], its `arm` and `skipped_duplicates`
+/// provenance are preserved while `profiles` and `observations` are updated.
+pub fn save_profiles(
+    path: impl AsRef<Path>,
+    profiles: &BTreeMap<String, ModelProfile>,
+) -> Result<(), ConvergeError> {
+    let path = path.as_ref();
+    let observations: u64 = profiles
+        .values()
+        .map(|profile| u64::from(profile.observations.generation + profile.observations.review))
+        .sum();
+    let seeding = match fs::read_to_string(path) {
+        Ok(existing) => match serde_json::from_str::<Seeding>(&existing) {
+            Ok(mut prev) => {
+                prev.profiles = profiles.clone();
+                prev.observations = observations;
+                prev
+            }
+            Err(_) => Seeding {
+                arm: "online".to_string(),
+                observations,
+                skipped_duplicates: 0,
+                profiles: profiles.clone(),
+            },
+        },
+        Err(_) => Seeding {
+            arm: "online".to_string(),
+            observations,
+            skipped_duplicates: 0,
+            profiles: profiles.clone(),
+        },
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            ConvergeError::Config(format!("profiles `{}`: {err}", path.display()))
+        })?;
+    }
+    let json = serde_json::to_string_pretty(&seeding)
+        .map_err(|err| ConvergeError::Config(format!("profiles `{}`: {err}", path.display())))?;
+    fs::write(path, json)
+        .map_err(|err| ConvergeError::Config(format!("profiles `{}`: {err}", path.display())))?;
+    Ok(())
+}
+
 /// Seeds one profile per model from the artifact's `arm` rows. A malformed row, an
 /// unknown family or an out-of-range score is a config error: a partially applied
 /// seeding would leave counters that no artifact can reproduce.
@@ -281,5 +328,25 @@ mod tests {
         let unknown = artifact(&row("t1", "analysis", BASELINE_ARM, 7, 1.0));
         assert!(seed_from_runs(&unknown, BASELINE_ARM).is_err());
         fs::remove_file(&unknown).unwrap();
+    }
+
+    #[test]
+    fn save_and_load_profiles_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "converge-save-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join("nested").join("profiles.json");
+        let mut qwen = ModelProfile::cold_start("qwen");
+        qwen.observe(QualityField::Generation, 1.0).unwrap();
+        let profiles = BTreeMap::from([("qwen".to_string(), qwen.clone())]);
+
+        save_profiles(&path, &profiles).unwrap();
+        let loaded = load_profiles(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(loaded["qwen"].observations.generation, 1);
+        assert!((loaded["qwen"].generation_quality - qwen.generation_quality).abs() < 1e-12);
     }
 }

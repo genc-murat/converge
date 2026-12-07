@@ -27,6 +27,8 @@ pub struct GenerationRequest {
     pub temperature: f32,
     pub max_output_tokens: u32,
     pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

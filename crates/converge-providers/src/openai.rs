@@ -37,6 +37,8 @@ struct Endpoint {
     api_key: Option<String>,
     /// `ProviderCapabilities.seed`: `seed` is only sent when the model has it (§8.2).
     seed: bool,
+    /// `ProviderCapabilities.structured_output`: `response_format` is only sent when declared (C3).
+    structured_output: bool,
 }
 
 /// Provider for the OpenAI-compatible wire format (§8.2).
@@ -95,6 +97,7 @@ impl OpenAiCompatibleProvider {
                     base_url,
                     api_key,
                     seed: model.capabilities.seed,
+                    structured_output: model.capabilities.structured_output,
                 },
             );
         }
@@ -185,6 +188,11 @@ impl ModelProvider for OpenAiCompatibleProvider {
         if endpoint.seed {
             if let Some(seed) = request.seed {
                 body["seed"] = json!(seed);
+            }
+        }
+        if endpoint.structured_output {
+            if let Some(format) = request.response_format {
+                body["response_format"] = format;
             }
         }
 
@@ -370,6 +378,7 @@ mod tests {
             temperature: 0.2,
             max_output_tokens: 4096,
             seed: Some(42),
+            response_format: None,
         }
     }
 
@@ -699,5 +708,42 @@ mod tests {
 
         let err = provider.generate(request("Qwen2.5-3B")).await.unwrap_err();
         assert!(matches!(err, ProviderError::InvalidResponse(_)), "{err}");
+    }
+
+    /// C3: `response_format` is sent if and only if the model declares `structured_output`.
+    #[tokio::test]
+    async fn response_format_is_sent_only_when_structured_output_is_declared() {
+        let (endpoint, seen) = serve_all(vec![reply(CHAT, false), reply(CHAT, false)]).await;
+        let mut with_structured = model("qwen", "Qwen2.5-3B", &endpoint, false);
+        with_structured.capabilities.structured_output = true;
+        let without_structured = model("gemma", "Gemma-3-4B", &endpoint, false);
+
+        let provider =
+            OpenAiCompatibleProvider::from_models(&[with_structured, without_structured]).unwrap();
+
+        let schema = json!({
+            "type": "json_schema",
+            "json_schema": { "name": "review", "strict": true, "schema": { "type": "object" } }
+        });
+        let mut req_yes = request("Qwen2.5-3B");
+        req_yes.response_format = Some(schema.clone());
+        let mut req_no = request("Gemma-3-4B");
+        req_no.response_format = Some(schema);
+
+        provider.generate(req_yes).await.unwrap();
+        provider.generate(req_no).await.unwrap();
+
+        let captured = seen.await.unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured[0].contains("\"response_format\""),
+            "structured_output=true must include response_format: {}",
+            captured[0]
+        );
+        assert!(
+            !captured[1].contains("\"response_format\""),
+            "structured_output=false must omit response_format: {}",
+            captured[1]
+        );
     }
 }

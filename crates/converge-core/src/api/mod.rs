@@ -25,17 +25,19 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use chrono::Utc;
 use converge_models::{
     Candidate, ConsensusMode, ConsensusResult, ConvergeError, ExecutionBudget, FinalSource, Flag,
-    ModelConfig, ModelProfile, ReviewSession, RunState, RunStatus, Strategy, Task,
+    ModelConfig, ModelProfile, ReviewSession, RunState, RunStatus, Strategy, Task, TaskType,
     TerminationReason,
 };
 use converge_providers::{ModelProvider, OpenAiCompatibleProvider};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -97,6 +99,10 @@ impl Converge {
         self.engine.config.general.default_consensus
     }
 
+    pub fn profiles(&self) -> BTreeMap<String, ModelProfile> {
+        self.engine.profiles_snapshot()
+    }
+
     pub async fn get_run(&self, run_id: Uuid) -> Result<RunState, ConvergeError> {
         self.engine.get_run(run_id).await
     }
@@ -145,8 +151,8 @@ pub struct Engine {
     config: Config,
     pool: SqlitePool,
     provider: Arc<dyn ModelProvider>,
-    /// §3.1: the seeded profiles, keyed by portfolio `id`; empty means every run is cold.
-    profiles: BTreeMap<String, ModelProfile>,
+    /// §3.1: seeded and online-updated profiles, keyed by portfolio `id`; empty means cold start.
+    profiles: RwLock<BTreeMap<String, ModelProfile>>,
     /// §12.4: the graceful-shutdown flag `Converge::shutdown` raises.
     interrupted: Arc<AtomicBool>,
 }
@@ -170,20 +176,33 @@ impl Engine {
             config,
             pool,
             provider,
-            profiles,
+            profiles: RwLock::new(profiles),
             interrupted: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub(super) fn profiles_snapshot(&self) -> BTreeMap<String, ModelProfile> {
+        self.profiles
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn profiles(&self) -> BTreeMap<String, ModelProfile> {
+        self.profiles_snapshot()
     }
 
     /// §3.1: the run's `profile_snapshot` — every selected model's seeded profile,
     /// cold start for one the file does not cover. `latency`/`cost` are the run-start
     /// values, never an earlier run's means.
-    fn profile_snapshot(&self, models: &[ModelConfig]) -> Result<String, ConvergeError> {
+    fn profile_snapshot(
+        profiles: &BTreeMap<String, ModelProfile>,
+        models: &[ModelConfig],
+    ) -> Result<String, ConvergeError> {
         let snapshot: BTreeMap<&str, ModelProfile> = models
             .iter()
             .map(|model| {
-                let profile = self
-                    .profiles
+                let profile = profiles
                     .get(&model.id)
                     .cloned()
                     .unwrap_or_else(|| ModelProfile::cold_start(model.id.clone()));
@@ -203,7 +222,8 @@ impl Engine {
     pub async fn execute(&self, task: Task) -> Result<ConsensusResult, ConvergeError> {
         let rubric = Rubric::resolve(task.task_type, &self.config.consensus)?;
         let (seed, temperature) = (self.config.general.seed, self.config.general.temperature);
-        let models = self.models_for(&task);
+        let profiles = self.profiles_snapshot();
+        let models = self.models_for(&task, seed, &profiles);
 
         let run_id = Uuid::new_v4();
         let config_snapshot = toml::to_string(&self.config)
@@ -211,7 +231,7 @@ impl Engine {
         let rubric_snapshot = serde_json::to_string(&rubric)
             .map_err(|err| ConvergeError::Storage(format!("cannot snapshot the rubric: {err}")))?;
         let all_enabled: Vec<ModelConfig> = self.config.enabled_models().cloned().collect();
-        let profile_snapshot = self.profile_snapshot(&all_enabled)?;
+        let profile_snapshot = Self::profile_snapshot(&profiles, &all_enabled)?;
         let prompt_snapshot = templates::snapshot()?;
 
         storage::insert_task(&self.pool, &task).await?;
@@ -291,7 +311,8 @@ impl Engine {
             .await?
             .ok_or_else(|| ConvergeError::Storage(format!("task {} not found", summary.task_id)))?;
         let round = summary.current_round;
-        let models = self.grown_models(&task, run_id).await?;
+        let profiles = self.profiles_snapshot();
+        let models = self.grown_models(&task, run_id, &profiles).await?;
         let rubric = Rubric::resolve(task.task_type, &self.config.consensus)?;
         // §7.7/§11.4: the resumed loop re-runs the round the checkpoint names, so anything a
         // timeout or a crash left half-written for it is dropped — otherwise the new answers
@@ -314,7 +335,7 @@ impl Engine {
                 &before,
                 &sessions,
                 round - 1,
-                &self.profiles,
+                &profiles,
             )
         });
         let outcome = self
@@ -343,8 +364,9 @@ impl Engine {
         &self,
         task: &Task,
         run_id: Uuid,
+        profiles: &BTreeMap<String, ModelProfile>,
     ) -> Result<Vec<ModelConfig>, ConvergeError> {
-        let mut models = self.models_for(task);
+        let mut models = self.models_for(task, self.config.general.seed, profiles);
         for event in storage::load_events(&self.pool, run_id).await? {
             if event.kind != "model_added" {
                 continue;
@@ -592,9 +614,22 @@ impl Engine {
         Ok(())
     }
 
+    /// §3.2: full 6-term utility for `id` on `task_type` (neutral `L = C = 0.5`).
+    pub(super) fn selection_utility(
+        profiles: &BTreeMap<String, ModelProfile>,
+        id: &str,
+        task_type: TaskType,
+    ) -> f64 {
+        let profile = profiles
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| ModelProfile::cold_start(id));
+        utility::utility(&profile, task_type, utility::NEUTRAL, utility::NEUTRAL)
+    }
+
     /// §3.1: seeded generation utility when calibrated, cold prior `1.0` otherwise.
     pub(super) fn model_utility(&self, id: &str) -> f64 {
-        self.profiles
+        self.profiles_snapshot()
             .get(id)
             .filter(|profile| profile.observations.generation > 0)
             .map_or(1.0, |profile| profile.generation_quality)
@@ -602,40 +637,77 @@ impl Engine {
 
     /// §3.1: seeded review utility when calibrated, cold prior `1.0` otherwise.
     pub(super) fn reviewer_utility(&self, id: &str) -> f64 {
-        self.profiles
+        self.profiles_snapshot()
             .get(id)
             .filter(|profile| profile.observations.review > 0)
             .map_or(1.0, |profile| profile.review_quality)
     }
 
-    /// §3.7: `all_models` generates with the whole enabled portfolio, `adaptive` starts from
-    /// `initial_models` (ordered by seeded `generation_quality` descending when calibrated,
-    /// preserving config order on cold start or ties), and `single_best` runs only the top
-    /// seeded (or first enabled) model.
-    fn models_for(&self, task: &Task) -> Vec<ModelConfig> {
+    /// §3.7/C1: `all_models` uses every enabled model; `single_best` picks the top model by
+    /// `selection_utility` (ties by config order); `adaptive` sorts by `selection_utility` when
+    /// `enabled.len() <= initial_models`, or selects `initial_models` distinct models without
+    /// replacement via ε-greedy `utility::choose` (`StdRng::seed_from_u64(seed)`) when larger.
+    fn models_for(
+        &self,
+        task: &Task,
+        seed: u64,
+        profiles: &BTreeMap<String, ModelProfile>,
+    ) -> Vec<ModelConfig> {
         let enabled: Vec<ModelConfig> = self.config.enabled_models().cloned().collect();
-        let rank_by_quality = |models: Vec<ModelConfig>| -> Vec<ModelConfig> {
+        let sort_by_utility = |models: Vec<ModelConfig>| -> Vec<ModelConfig> {
             let mut indexed: Vec<(usize, ModelConfig)> = models.into_iter().enumerate().collect();
-            if indexed.iter().any(|(_, model)| {
-                self.profiles
-                    .get(&model.id)
-                    .is_some_and(|profile| profile.observations.generation > 0)
-            }) {
-                indexed.sort_by(|(idx_a, a), (idx_b, b)| {
-                    self.model_utility(&b.id)
-                        .total_cmp(&self.model_utility(&a.id))
-                        .then_with(|| idx_a.cmp(idx_b))
-                });
-            }
+            indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+                Self::selection_utility(profiles, &b.id, task.task_type)
+                    .total_cmp(&Self::selection_utility(profiles, &a.id, task.task_type))
+                    .then_with(|| idx_a.cmp(idx_b))
+            });
             indexed.into_iter().map(|(_, model)| model).collect()
         };
         match task.strategy {
             Strategy::AllModels => enabled,
-            Strategy::Adaptive => rank_by_quality(enabled)
-                .into_iter()
-                .take(self.config.orchestration.initial_models)
-                .collect(),
-            Strategy::SingleBest => rank_by_quality(enabled).into_iter().take(1).collect(),
+            Strategy::SingleBest => sort_by_utility(enabled).into_iter().take(1).collect(),
+            Strategy::Adaptive => {
+                let target = self.config.orchestration.initial_models;
+                let has_calibrated = enabled.iter().any(|model| {
+                    profiles.get(&model.id).is_some_and(|profile| {
+                        profile.observations.generation > 0
+                            || !profile.task_specialties.is_empty()
+                            || profile.weak_signal_bonus > 0.0
+                    })
+                });
+                if !has_calibrated {
+                    return enabled.into_iter().take(target).collect();
+                }
+                if enabled.len() <= target {
+                    return sort_by_utility(enabled);
+                }
+                let mut pool = enabled;
+                let mut picked = Vec::with_capacity(target);
+                let mut rng = StdRng::seed_from_u64(seed);
+                let epsilon = self.config.orchestration.exploration_epsilon;
+                while picked.len() < target && !pool.is_empty() {
+                    let scored: Vec<(&str, f64)> = pool
+                        .iter()
+                        .map(|model| {
+                            (
+                                model.id.as_str(),
+                                Self::selection_utility(profiles, &model.id, task.task_type),
+                            )
+                        })
+                        .collect();
+                    let Some(chosen_id) =
+                        utility::choose(&scored, epsilon, &mut rng).map(str::to_string)
+                    else {
+                        break;
+                    };
+                    if let Some(pos) = pool.iter().position(|model| model.id == chosen_id) {
+                        picked.push(pool.remove(pos));
+                    } else {
+                        break;
+                    }
+                }
+                picked
+            }
         }
     }
 
@@ -648,12 +720,19 @@ impl Engine {
         round: u8,
         producers: usize,
         used_requests: u32,
+        task_type: TaskType,
     ) -> Option<ModelConfig> {
+        let profiles = self.profiles_snapshot();
         let unused: Vec<(&str, f64)> = self
             .config
             .enabled_models()
             .filter(|model| !models.iter().any(|used| used.id == model.id))
-            .map(|model| (model.id.as_str(), self.model_utility(&model.id)))
+            .map(|model| {
+                (
+                    model.id.as_str(),
+                    Self::selection_utility(&profiles, &model.id, task_type),
+                )
+            })
             .collect();
         let id = utility::growth(budget, round, producers, used_requests, &unused)?;
         self.config

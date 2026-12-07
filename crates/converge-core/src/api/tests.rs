@@ -256,7 +256,7 @@ async fn a_seeded_profile_reaches_the_run_snapshot_without_latency_or_cost() {
         provider: Arc::new(Scripted {
             calls: Mutex::new(0),
         }),
-        profiles: crate::seeding::load_profiles(&profile_path).unwrap(),
+        profiles: std::sync::RwLock::new(crate::seeding::load_profiles(&profile_path).unwrap()),
         config,
         interrupted: Arc::new(AtomicBool::new(false)),
     };
@@ -1567,7 +1567,7 @@ async fn seeded_review_weights_affect_scoring_and_replay_reproduces_them() {
         }),
         config,
         interrupted: Arc::new(AtomicBool::new(false)),
-        profiles,
+        profiles: std::sync::RwLock::new(profiles),
     };
 
     let result = engine
@@ -1761,7 +1761,7 @@ async fn single_best_strategy_runs_one_strongest_model_without_review_and_replay
         provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
         config: cfg,
         interrupted: Arc::new(AtomicBool::new(false)),
-        profiles,
+        profiles: std::sync::RwLock::new(profiles),
     };
 
     let mut task = Task::new("Summarize the release changelog");
@@ -1828,5 +1828,342 @@ async fn hybrid_verify_first_short_circuits_sole_passing_candidate_and_replays()
 
     let replayed = engine.replay(result.run_id).await.unwrap();
     assert_eq!(replayed, result);
+    close_databases(&[&pool], &path).await;
+}
+
+#[tokio::test]
+async fn c1_seeded_utility_and_epsilon_greedy_differentiate_selection_and_replay() {
+    use converge_models::ModelProfile;
+
+    let path = temp_path();
+    let mut cfg = config(&path);
+    let mut llama = cfg.models[2].clone();
+    llama.id = "llama".to_string();
+    llama.model_name = "Llama-3-8B".to_string();
+    llama.family = "llama".to_string();
+    cfg.models.push(llama);
+    cfg.orchestration.initial_models = 3;
+    cfg.orchestration.exploration_epsilon = 0.0;
+
+    let pool = storage::open(&path).await.unwrap();
+    let provider = Arc::new(Scripted {
+        calls: Mutex::new(0),
+    });
+
+    // Cold run picks the first 3 models in config order (`qwen`, `gemma`, `phi`).
+    let cold_engine = Engine {
+        pool: pool.clone(),
+        provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        config: cfg.clone(),
+        interrupted: Arc::new(AtomicBool::new(false)),
+        profiles: Default::default(),
+    };
+    let cold_res = cold_engine
+        .execute(Task::new("Summarize release notes"))
+        .await
+        .unwrap();
+    let cold_models: HashSet<String> = storage::load_candidates(&pool, cold_res.run_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.model_id)
+        .collect();
+    assert_eq!(
+        cold_models,
+        HashSet::from(["qwen".to_string(), "gemma".to_string(), "phi".to_string()])
+    );
+
+    // Seeded profiles demote `qwen` (0.10) and boost `llama` (0.95) so utility selects `llama` instead.
+    let mut profiles = std::collections::BTreeMap::new();
+    for (id, q) in [
+        ("qwen", 0.10),
+        ("gemma", 0.80),
+        ("phi", 0.85),
+        ("llama", 0.95),
+    ] {
+        let mut p = ModelProfile::cold_start(id);
+        p.generation_quality = q;
+        p.observations.generation = 10;
+        profiles.insert(id.to_string(), p);
+    }
+    let seeded_engine = Engine {
+        pool: pool.clone(),
+        provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        config: cfg,
+        interrupted: Arc::new(AtomicBool::new(false)),
+        profiles: std::sync::RwLock::new(profiles),
+    };
+    let seeded_res = seeded_engine
+        .execute(Task::new("Summarize release notes"))
+        .await
+        .unwrap();
+    let seeded_models: HashSet<String> = storage::load_candidates(&pool, seeded_res.run_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.model_id)
+        .collect();
+    assert_eq!(
+        seeded_models,
+        HashSet::from(["llama".to_string(), "phi".to_string(), "gemma".to_string()])
+    );
+    assert_eq!(
+        seeded_engine.replay(seeded_res.run_id).await.unwrap(),
+        seeded_res
+    );
+    assert_eq!(cold_engine.replay(cold_res.run_id).await.unwrap(), cold_res);
+    close_databases(&[&pool], &path).await;
+}
+
+#[tokio::test]
+async fn c2_online_profile_update_converges_and_persists_profiles_json() {
+    use converge_models::ConsensusMode;
+
+    let path = temp_path();
+    let profile_path = std::env::temp_dir().join(format!(
+        "converge-c2-profiles-{}-{}.json",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec!["code-compile".to_string()];
+    cfg.general.profile_file = Some(profile_path.clone());
+
+    let pool = storage::open(&path).await.unwrap();
+    let provider = Arc::new(CodePanelProvider {
+        calls: Mutex::new(0),
+        valid_model: "Gemma-3-4B".to_string(),
+        valid_code: "pub fn ok() -> i32 { 1 }".to_string(),
+    });
+    let engine = Engine {
+        pool: pool.clone(),
+        provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        config: cfg,
+        interrupted: Arc::new(AtomicBool::new(false)),
+        profiles: Default::default(),
+    };
+
+    let mut run_ids = Vec::new();
+    for i in 0..3 {
+        let mut task = Task::new(format!("Return 1 ({i})"));
+        task.task_type = TaskType::Code;
+        task.consensus_mode = ConsensusMode::VerifyOnly;
+        let res = engine.execute(task).await.unwrap();
+        run_ids.push((res.run_id, res));
+    }
+
+    let persisted = crate::seeding::load_profiles(&profile_path).unwrap();
+    let gemma = &persisted["gemma"];
+    let qwen = &persisted["qwen"];
+    assert_eq!(gemma.observations.generation, 3);
+    assert_eq!(qwen.observations.generation, 3);
+    // prior=0.5 (weight 3) + three 1.0 observations => (1.5 + 3) / 6 = 0.75.
+    assert!((gemma.generation_quality - 0.75).abs() < 1e-12);
+    // prior=0.5 (weight 3) + three 0.0 observations => (1.5 + 0) / 6 = 0.25.
+    assert!((qwen.generation_quality - 0.25).abs() < 1e-12);
+
+    // Run 1 replay still uses run 1's pre-run snapshot and matches verbatim.
+    assert_eq!(engine.replay(run_ids[0].0).await.unwrap(), run_ids[0].1);
+
+    let _ = std::fs::remove_file(&profile_path);
+    close_databases(&[&pool], &path).await;
+}
+
+#[tokio::test]
+async fn c4_resilient_dataset_survives_mid_batch_error_and_resume_skips_completed() {
+    struct MidBatchProvider {
+        fail_mid: std::sync::atomic::AtomicBool,
+        per_prompt: Mutex<std::collections::BTreeMap<String, usize>>,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for MidBatchProvider {
+        async fn generate(
+            &self,
+            request: GenerationRequest,
+        ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+            let key = request
+                .user_prompt
+                .lines()
+                .find(|l| {
+                    l.starts_with("Task two")
+                        || l.starts_with("Task one")
+                        || l.starts_with("Task three")
+                })
+                .unwrap_or("review")
+                .to_string();
+            *self
+                .per_prompt
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_insert(0) += 1;
+            if self.fail_mid.load(Ordering::Relaxed) && key.starts_with("Task two") {
+                return Err(ProviderError::InvalidResponse(
+                    "simulated mid-batch failure".into(),
+                ));
+            }
+            let content = if request
+                .system_prompt
+                .starts_with("You are an anonymous reviewer")
+            {
+                let ids = candidate_ids(&request.user_prompt);
+                let groups: Vec<String> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| format!(r#"{{"rank":{i},"candidate_ids":["{id}"]}}"#))
+                    .collect();
+                let scores: Vec<String> = ids
+                    .iter()
+                    .map(|id| {
+                        format!(
+                            r#"{{"candidate_id":"{id}","correctness":8,"completeness":8,"reasoning":8,"practicality":8}}"#
+                        )
+                    })
+                    .collect();
+                format!(
+                    r#"{{"ranking":[{}],"scores":[{}],"confidence":0.9}}"#,
+                    groups.join(","),
+                    scores.join(",")
+                )
+            } else {
+                "answer".to_string()
+            };
+            Ok(converge_providers::GenerationResponse {
+                content,
+                finish_reason: FinishReason::Stop,
+                input_tokens: Some(8),
+                output_tokens: Some(4),
+                latency_ms: 1,
+            })
+        }
+        async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+            Ok(ProviderHealth {
+                healthy: true,
+                latency_ms: Some(0),
+                message: None,
+            })
+        }
+    }
+
+    let path = temp_path();
+    let dir = std::env::temp_dir().join(format!(
+        "converge-c4-resilient-{}-{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let pool = storage::open(&path).await.unwrap();
+    let provider = Arc::new(MidBatchProvider {
+        fail_mid: std::sync::atomic::AtomicBool::new(true),
+        per_prompt: Mutex::new(Default::default()),
+    });
+    let converge = Converge {
+        engine: Arc::new(Engine {
+            pool: pool.clone(),
+            provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            config: config(&path),
+            interrupted: Arc::new(AtomicBool::new(false)),
+            profiles: Default::default(),
+        }),
+    };
+    let tasks = vec![
+        crate::dataset::DatasetTask {
+            task_id: "t1".to_string(),
+            prompt: "Task one".to_string(),
+            task_type: None,
+            expected_output: None,
+        },
+        crate::dataset::DatasetTask {
+            task_id: "t2".to_string(),
+            prompt: "Task two".to_string(),
+            task_type: None,
+            expected_output: None,
+        },
+        crate::dataset::DatasetTask {
+            task_id: "t3".to_string(),
+            prompt: "Task three".to_string(),
+            task_type: None,
+            expected_output: None,
+        },
+    ];
+
+    let first = converge
+        .run_dataset_resilient(
+            &tasks,
+            &dir,
+            crate::dataset::DatasetRunOptions {
+                strategy: Some(Strategy::SingleBest),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 3);
+    assert!(first[0].success());
+    assert!(!first[1].success());
+    assert!(first[1].error.is_some());
+    assert!(first[2].success());
+    assert!(dir.join("report.md").exists());
+
+    // Clear counts and flip provider back to healthy; resume must only re-run t2.
+    provider.fail_mid.store(false, Ordering::Relaxed);
+    provider.per_prompt.lock().unwrap().clear();
+
+    let second = converge
+        .run_dataset_resilient(
+            &tasks,
+            &dir,
+            crate::dataset::DatasetRunOptions {
+                strategy: Some(Strategy::SingleBest),
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 3);
+    assert!(second.iter().all(|r| r.success() && r.error.is_none()));
+    {
+        let counts = provider.per_prompt.lock().unwrap();
+        assert!(!counts.contains_key("Task one"), "t1 must be skipped");
+        assert_eq!(counts.get("Task two"), Some(&1));
+        assert!(!counts.contains_key("Task three"), "t3 must be skipped");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    close_databases(&[&pool], &path).await;
+}
+
+#[tokio::test]
+async fn c5_low_effective_votes_ratio_discounts_confidence_band_and_replays() {
+    use converge_models::{ConfidenceBand, ConsensusMode};
+
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec!["code-compile".to_string()];
+    cfg.consensus.effective_votes_ratio = Some(0.49);
+
+    let pool = storage::open(&path).await.unwrap();
+    let provider = Arc::new(CodePanelProvider {
+        calls: Mutex::new(0),
+        valid_model: "Gemma-3-4B".to_string(),
+        valid_code: "pub fn discounted() -> i32 { 9 }".to_string(),
+    });
+    let engine = Engine {
+        pool: pool.clone(),
+        provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        config: cfg,
+        interrupted: Arc::new(AtomicBool::new(false)),
+        profiles: Default::default(),
+    };
+
+    let mut task = Task::new("Return 9");
+    task.task_type = TaskType::Code;
+    task.consensus_mode = ConsensusMode::VerifyOnly;
+
+    let result = engine.execute(task).await.unwrap();
+    // Without ratio discounting, verify-only with Passed candidate yields High (> 0.70);
+    // with effective_votes_ratio = 0.49 (< 0.60), it is stepped down to Medium.
+    assert_eq!(result.confidence_band, ConfidenceBand::Medium);
+    assert_eq!(engine.replay(result.run_id).await.unwrap(), result);
     close_databases(&[&pool], &path).await;
 }

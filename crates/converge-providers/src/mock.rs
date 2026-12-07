@@ -136,6 +136,7 @@ mod tests {
             temperature: 0.2,
             max_output_tokens: 4096,
             seed: Some(42),
+            response_format: None,
         }
     }
 

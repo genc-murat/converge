@@ -114,6 +114,9 @@ struct DatasetRunArgs {
     strategy: Option<String>,
     #[arg(long, value_name = "MODE")]
     consensus: Option<String>,
+    /// Resume an interrupted batch from existing `runs.jsonl` in `--output` (C4).
+    #[arg(long)]
+    resume: bool,
 }
 
 #[derive(Debug, Args)]
@@ -254,10 +257,15 @@ async fn dataset_run(args: DatasetRunArgs) -> Result<ExitCode, ConvergeError> {
     let tasks = converge_core::dataset::load(&args.dataset)?;
     let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
     install_shutdown(&converge);
+    let options = converge_core::dataset::DatasetRunOptions {
+        limit: args.limit,
+        strategy,
+        consensus,
+        resume: args.resume,
+    };
     let records = converge
-        .run_dataset_with(&tasks, args.limit, strategy, consensus)
+        .run_dataset_resilient(&tasks, &args.output, options)
         .await?;
-    converge_core::dataset::write(&args.output, &records)?;
     let successful = records.iter().filter(|record| record.success()).count();
     println!(
         "ok: {} run, {} başarılı, çıktı {}",

@@ -566,6 +566,7 @@ impl<'a> ArmRunner<'a> {
             temperature: conditions.temperature,
             max_output_tokens: conditions.max_tokens,
             seed: Some(seed),
+            response_format: None,
         };
         let response = self.provider.generate(request).await?;
         draft.generations += 1;

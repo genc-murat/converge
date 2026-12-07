@@ -6,18 +6,18 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use converge_models::{
-    Candidate, ConsensusResult, ConvergeError, ExecutionBudget, ModelConfig, ReviewSession,
-    RunState, RunStatus, Strategy, Task, ValidationState,
+    Candidate, ConsensusResult, ConvergeError, ExecutionBudget, ModelConfig, ModelProfile,
+    QualityField, ReviewSession, RunState, RunStatus, Strategy, Task, ValidationState,
 };
 use uuid::Uuid;
 
 use super::Engine;
 use super::decide::{
-    RoundState, decide, limits, quality_gap, round_state, tokens, zero_review_active,
+    RoundState, active_set, decide, limits, quality_gap, round_state, tokens, zero_review_active,
 };
 use super::phases::{ReviewRound, RevisionRound, SynthesisRound};
 use crate::rubric::Rubric;
-use crate::{convergence, orchestration, revision, storage};
+use crate::{convergence, orchestration, revision, seeding, storage};
 
 impl Engine {
     /// §5's round loop and the closing decision: what `execute` runs once the run and its task
@@ -38,6 +38,7 @@ impl Engine {
         // §3.6: one wall clock for the whole run, read between the phases.
         let deadline = Instant::now() + Duration::from_secs(budget.run_timeout_seconds);
         let rubric = Rubric::resolve(task.task_type, &self.config.consensus)?;
+        let profiles = self.profiles_snapshot();
         let mut stopped = false;
         while !stopped {
             self.stop_if_done(run_id, round, deadline).await?;
@@ -63,7 +64,7 @@ impl Engine {
                     &active,
                     &sessions,
                     round,
-                    &self.profiles,
+                    &profiles,
                 );
                 self.event(
                     run_id,
@@ -115,7 +116,7 @@ impl Engine {
                 &active,
                 &sessions,
                 round,
-                &self.profiles,
+                &profiles,
             );
             self.event(
                 run_id,
@@ -167,7 +168,9 @@ impl Engine {
             );
             let growth = termination
                 .is_none()
-                .then(|| self.growth_target(&models, &budget, round, active.len(), used))
+                .then(|| {
+                    self.growth_target(&models, &budget, round, active.len(), used, task.task_type)
+                })
                 .flatten();
             let critical = revision::stop(
                 state.rater,
@@ -228,7 +231,7 @@ impl Engine {
             &sessions,
             run_id,
             spent,
-            &self.profiles,
+            &profiles,
         )?;
         self.decision_events(run_id, round, &result).await?;
         storage::save_result(&self.pool, &result).await?;
@@ -244,7 +247,65 @@ impl Engine {
             &[],
         )
         .await?;
+        // C2: post-run online profile update using external ground truth only; runs after
+        // the run's result is persisted so `replay` still uses the pre-run `profile_snapshot`.
+        self.update_profiles_after_run(task, &candidates);
         Ok(result)
+    }
+
+    fn update_profiles_after_run(&self, task: &Task, candidates: &[Candidate]) {
+        let Some(deciding_round) = candidates.iter().map(|c| c.round).max() else {
+            return;
+        };
+        let active = active_set(candidates, deciding_round);
+        let observations: Vec<(&str, f64)> = active
+            .iter()
+            .filter_map(|candidate| {
+                let obs = match candidate.validation.as_ref().map(|v| v.status) {
+                    Some(ValidationState::Passed) => Some(1.0),
+                    Some(ValidationState::Failed) => Some(0.0),
+                    _ => task.expected_output.as_deref().map(|expected| {
+                        if candidate.content.trim() == expected.trim() {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }),
+                }?;
+                Some((candidate.model_id.as_str(), obs))
+            })
+            .collect();
+        if observations.is_empty() {
+            return;
+        }
+        let snapshot = {
+            let mut guard = self
+                .profiles
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut changed = false;
+            for (model_id, obs) in observations {
+                let profile = guard
+                    .entry(model_id.to_string())
+                    .or_insert_with(|| ModelProfile::cold_start(model_id));
+                if profile.observe(QualityField::Generation, obs).is_ok() {
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+            guard.clone()
+        };
+        if let Some(path) = self.config.general.profile_file.as_deref()
+            && let Err(err) = seeding::save_profiles(path, &snapshot)
+        {
+            tracing::warn!(
+                error = %err,
+                path = %path.display(),
+                "could not persist updated profiles after run"
+            );
+        }
     }
 
     async fn run_generation_phase(
@@ -466,7 +527,7 @@ impl Engine {
             active,
             sessions,
             round,
-            &self.profiles,
+            &self.profiles_snapshot(),
         );
         Ok(placed)
     }

@@ -97,6 +97,9 @@ pub struct ConsensusConfig {
     pub min_score_gap: f64,
     pub low_confidence_below: f64,
     pub high_confidence_above: f64,
+    /// Optional `n_eff / n` ratio used to discount optimistic confidence bands (C5).
+    #[serde(default)]
+    pub effective_votes_ratio: Option<f64>,
 }
 
 /// `[budget]` section; `ExecutionBudget::try_from` applies the budget-local §10
@@ -186,6 +189,7 @@ impl Default for ConsensusConfig {
             min_score_gap: 0.5,
             low_confidence_below: 0.45,
             high_confidence_above: 0.70,
+            effective_votes_ratio: None,
         }
     }
 }
@@ -474,6 +478,15 @@ impl Config {
                 format!(
                     "need 0 <= low_confidence_below ({low}) < high_confidence_above ({high}) <= 1"
                 ),
+            );
+        }
+        if let Some(ratio) = consensus.effective_votes_ratio
+            && (!ratio.is_finite() || ratio <= 0.0 || ratio > 1.0)
+        {
+            push_rule(
+                violations,
+                12,
+                format!("effective_votes_ratio must be within (0, 1], got {ratio}"),
             );
         }
         if !consensus.min_score_gap.is_finite() || consensus.min_score_gap < 0.0 {

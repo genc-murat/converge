@@ -126,6 +126,11 @@ async fn reviewer_session(
         temperature,
         max_output_tokens: job.max_output_tokens,
         seed: Some(seed),
+        response_format: job
+            .model
+            .capabilities
+            .structured_output
+            .then(review::response_format_schema),
     };
     let Some(reply) = review_reply(pool, provider, &record, request.clone(), job.policy).await?
     else {
@@ -522,6 +527,7 @@ impl Engine {
                 temperature: self.config.general.temperature,
                 max_output_tokens: budget.max_output_tokens,
                 seed: Some(self.config.general.seed),
+                response_format: None,
             };
             let record = Record {
                 run_id,
@@ -597,6 +603,7 @@ impl Engine {
         if active.len() < 2 || zero_review_active(&self.config, task, &active) {
             return Ok(());
         }
+        let profiles = self.profiles_snapshot();
         let state = round_state(
             &self.config,
             task,
@@ -604,7 +611,7 @@ impl Engine {
             &active,
             sessions,
             round,
-            &self.profiles,
+            &profiles,
         );
         let Some((first, second)) = synthesis_pair(&state) else {
             return Ok(());
@@ -654,6 +661,7 @@ impl Engine {
             temperature: self.config.general.temperature,
             max_output_tokens: budget.max_output_tokens,
             seed: Some(self.config.general.seed),
+            response_format: None,
         };
         self.event(
             run_id,

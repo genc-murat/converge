@@ -246,6 +246,7 @@ pub(crate) async fn review_with_repair(
                 temperature,
                 max_output_tokens: 4096,
                 seed: Some(attempt_seed),
+                response_format: None,
             })
             .await
             .map_err(|err| {
