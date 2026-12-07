@@ -2167,3 +2167,35 @@ async fn c5_low_effective_votes_ratio_discounts_confidence_band_and_replays() {
     assert_eq!(engine.replay(result.run_id).await.unwrap(), result);
     close_databases(&[&pool], &path).await;
 }
+
+#[tokio::test]
+async fn d5_shared_upstream_model_across_distinct_ids_runs_and_replays_cleanly() {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    // Point `gemma` to the same upstream model name as `qwen` on a distinct endpoint.
+    cfg.models[1].model_name = "Qwen2.5-3B".to_string();
+    cfg.models[1].family = "qwen-mirror".to_string();
+
+    let pool = storage::open(&path).await.unwrap();
+    let engine = Engine {
+        pool: pool.clone(),
+        provider: Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+        config: cfg,
+        interrupted: Arc::new(AtomicBool::new(false)),
+        profiles: Default::default(),
+    };
+
+    let result = engine
+        .execute(Task::new("Compare shared-model endpoints"))
+        .await
+        .unwrap();
+    let requests = storage::load_llm_requests(&pool, result.run_id)
+        .await
+        .unwrap();
+    assert!(requests.iter().any(|r| r.model_id == "qwen"));
+    assert!(requests.iter().any(|r| r.model_id == "gemma"));
+    assert_eq!(engine.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&pool], &path).await;
+}

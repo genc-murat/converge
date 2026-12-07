@@ -131,17 +131,12 @@ pub(super) fn reparse(
                 .any(|candidate| candidate.id == *id && candidate.kind == CandidateKind::Synthesis)
         });
         let job = if synthesis { Job::Judge } else { Job::Round };
-        let reply = recorded_reply(replies, &model.model_name, session.round, job, job.phase())?;
+        let reply = recorded_reply(replies, model, session.round, job, job.phase())?;
         let answer = match review::read(&reply, visible, &model.capabilities, false) {
             review::Reply::Parsed(parsed) => parsed,
             review::Reply::Repair => {
-                let repair = recorded_reply(
-                    replies,
-                    &model.model_name,
-                    session.round,
-                    job,
-                    LlmPhase::FormatRepair,
-                )?;
+                let repair =
+                    recorded_reply(replies, model, session.round, job, LlmPhase::FormatRepair)?;
                 match review::read(&repair, visible, &model.capabilities, true) {
                     review::Reply::Parsed(parsed) => parsed,
                     _ => continue,
@@ -166,25 +161,30 @@ pub(super) fn reparse(
 /// one.
 fn recorded_reply(
     replies: &[storage::RecordedReply],
-    model_name: &str,
+    model: &converge_models::ModelConfig,
     round: u8,
     job: Job,
     phase: LlmPhase,
 ) -> Result<String, ConvergeError> {
-    replies
-        .iter()
-        .find(|reply| {
-            reply.phase == phase
-                && reply.job == job
-                && reply.round == round
-                && reply.model_id == model_name
-        })
-        .and_then(|reply| reply.response_json.as_deref())
-        .and_then(|json| serde_json::from_str::<GenerationResponse>(json).ok())
-        .map(|response| response.content)
+    let find_for = |key: &str| {
+        replies
+            .iter()
+            .find(|reply| {
+                reply.phase == phase
+                    && reply.job == job
+                    && reply.round == round
+                    && reply.model_id == key
+            })
+            .and_then(|reply| reply.response_json.as_deref())
+            .and_then(|json| serde_json::from_str::<GenerationResponse>(json).ok())
+            .map(|response| response.content)
+    };
+    find_for(&model.id)
+        .or_else(|| find_for(&model.model_name))
         .ok_or_else(|| {
             ConvergeError::ReplayUnavailable(format!(
-                "no recorded {job:?} {phase:?} reply for `{model_name}` in round {round}"
+                "no recorded {job:?} {phase:?} reply for `{}` in round {round}",
+                model.id
             ))
         })
 }

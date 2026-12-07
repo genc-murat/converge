@@ -19,16 +19,26 @@ const CHARS_PER_TOKEN: u64 = 4;
 /// `id` is never written into one (§8.1). The `id` only shows up in error messages.
 #[derive(Debug, Clone, Default)]
 pub struct MockProvider {
+    /// Portfolio `id` -> upstream `model_name` (D5).
     models: BTreeMap<String, String>,
+    /// Upstream `model_name` -> `Some(id)` when unique, `None` when shared across ids.
+    by_model_name: BTreeMap<String, Option<String>>,
 }
 
 impl MockProvider {
     pub fn from_models(models: &[ModelConfig]) -> Self {
+        let mut by_id = BTreeMap::new();
+        let mut by_name: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for model in models {
+            by_id.insert(model.id.clone(), model.model_name.clone());
+            by_name
+                .entry(model.model_name.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert_with(|| Some(model.id.clone()));
+        }
         Self {
-            models: models
-                .iter()
-                .map(|model| (model.model_name.clone(), model.id.clone()))
-                .collect(),
+            models: by_id,
+            by_model_name: by_name,
         }
     }
 
@@ -38,7 +48,7 @@ impl MockProvider {
 
     /// Upstream names this provider serves (used by tests).
     pub fn model_names(&self) -> impl Iterator<Item = &str> {
-        self.models.keys().map(String::as_str)
+        self.by_model_name.keys().map(String::as_str)
     }
 }
 
@@ -48,11 +58,31 @@ impl ModelProvider for MockProvider {
         &self,
         request: GenerationRequest,
     ) -> Result<GenerationResponse, ProviderError> {
-        let Some(model_id) = self.models.get(&request.model) else {
-            return Err(ProviderError::InvalidResponse(format!(
-                "request.model '{}' is not a configured model_name; a portfolio id must never be sent (§8.1)",
-                request.model
-            )));
+        let model_id = match request.endpoint_id.as_deref() {
+            Some(id) => match self.models.get(id) {
+                Some(model_name) if model_name == &request.model => id,
+                _ => {
+                    return Err(ProviderError::InvalidResponse(format!(
+                        "endpoint_id '{id}' does not serve upstream model '{}' (§8.1)",
+                        request.model
+                    )));
+                }
+            },
+            None => match self.by_model_name.get(&request.model) {
+                Some(Some(id)) => id.as_str(),
+                Some(None) => {
+                    return Err(ProviderError::InvalidResponse(format!(
+                        "multiple endpoints serve model '{}'; endpoint_id is required (D5)",
+                        request.model
+                    )));
+                }
+                None => {
+                    return Err(ProviderError::InvalidResponse(format!(
+                        "request.model '{}' is not a configured model_name; a portfolio id must never be sent (§8.1)",
+                        request.model
+                    )));
+                }
+            },
         };
 
         let full = fixture_content(model_id, &request);
@@ -137,6 +167,7 @@ mod tests {
             max_output_tokens: 4096,
             seed: Some(42),
             response_format: None,
+            endpoint_id: None,
         }
     }
 

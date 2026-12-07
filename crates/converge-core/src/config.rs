@@ -308,7 +308,6 @@ impl Config {
     /// Rules 2, 16, 18, 19, 23 and 24 for every entry of `[[models]]`.
     fn check_models(&self, violations: &mut Vec<String>) {
         let mut seen: HashSet<&str> = HashSet::new();
-        let mut seen_names: HashSet<&str> = HashSet::new();
         for model in &self.models {
             if model.id.trim().is_empty() || model.model_name.trim().is_empty() {
                 push_rule(
@@ -319,19 +318,6 @@ impl Config {
             }
             if !seen.insert(model.id.as_str()) {
                 push_rule(violations, 2, format!("duplicate model id `{}`", model.id));
-            }
-            // §8.1/§8.3: the request idempotency key is `(run, phase, round, model_name)`,
-            // so two entries under one upstream name would rewrite each other's row.
-            if !seen_names.insert(model.model_name.as_str()) {
-                push_rule(
-                    violations,
-                    2,
-                    format!(
-                        "duplicate upstream model name `{}`; the idempotency key is the model \
-                         name, not the portfolio id",
-                        model.model_name
-                    ),
-                );
             }
             for (name, cost) in [
                 ("cost_per_1k_input_tokens", model.cost_per_1k_input_tokens),
@@ -908,12 +894,16 @@ enabled = true
         Config::parse(&tls).expect("https endpoint is accepted");
     }
 
-    /// Rule 2 / §8.3: the idempotency key is the upstream model name, so two entries under
-    /// one name would rewrite each other's request row.
+    /// D5: the endpoint & idempotency key is the portfolio `id`, so two distinct `id`s may
+    /// serve the same upstream `model` name across different endpoints, while duplicate `id`s
+    /// remain invalid under rule 2.
     #[test]
-    fn a_duplicate_upstream_model_name_is_rejected() {
-        let text = example_config().replace("model = \"Gemma-3-4B\"", "model = \"Qwen2.5-3B\"");
-        let err = Config::parse(&text).unwrap_err();
+    fn same_upstream_model_name_on_distinct_ids_is_allowed() {
+        let shared = example_config().replace("model = \"Gemma-3-4B\"", "model = \"Qwen2.5-3B\"");
+        Config::parse(&shared).expect("distinct portfolio ids may share an upstream model name");
+
+        let dup_id = example_config().replace("id = \"gemma\"", "id = \"qwen\"");
+        let err = Config::parse(&dup_id).unwrap_err();
         assert!(err.to_string().contains("rule 2"), "{err}");
     }
 

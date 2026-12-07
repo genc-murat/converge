@@ -15,10 +15,10 @@ Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 
 | Alan | Durum |
 |---|---|
-| `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır |
-| Tur döngüsü: generation, review, kalite kapısı, revision/re-eval, convergence, sentez, fallback | çalışır |
-| Kayıt: 8 tablo, WAL, checkpoint, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
-| Sağlayıcı | çalışma zamanında `openai-compatible` (`http://` ve `https://`, `reqwest` + `rustls`); config doğrulaması `"ollama"` adını da tanır (yerel Ollama modelleri `openai-compatible` `/v1` üzerinden bağlanır) |
+| `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır (`--strategy`, `--consensus` ile) |
+| Tur döngüsü: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, kalite kapısı, revision/re-eval, sentez, fallback | çalışır |
+| Kayıt: 8 modüler SQLite tablosu, WAL, checkpoint, `model_id` yönlendirmeli idempotency, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
+| Sağlayıcı | çalışma zamanında `openai-compatible` (`http://` ve `https://`, `reqwest` + `rustls`); `model_id` anahtarlamasıyla aynı upstream `model_name` birden fazla endpoint'te tanımlanabilir; config doğrulaması `"ollama"` adını da tanır (yerel Ollama modelleri `openai-compatible` `/v1` üzerinden bağlanır) |
 | Doğrulama | `code-compile`, `sandbox = "none"` (host) veya `"container"` (Docker) |
 | Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | repoda; gerçek endpoint/Docker olmadan ölçüm üretmez |
 
@@ -94,7 +94,7 @@ edilir ve run `runs resume` ile sürdürülebilir.
 
 | Komut | Ne yapar |
 |---|---|
-| `converge run --task T` / `--file F` | Bir görevi portföyden geçirir; `--output`, `--task-type`, `--max-rounds` |
+| `converge run --task T` / `--file F` | Bir görevi portföyden geçirir; `--output`, `--task-type`, `--strategy`, `--consensus`, `--max-rounds` |
 | `converge replay <run-id>` | `--output` sonucu dosyaya yazar, `--diff` kayıttan farklı alanları basar |
 | `converge runs list` | En yeni run'lar (id, status, başlangıç, termination, kırpılmış görev) |
 | `converge runs show <run-id>` | `run_id`, `status`, `current_round`, `termination`, görev ve `result` tek JSON nesnesinde (`result` yoksa `null`) |
@@ -102,7 +102,7 @@ edilir ve run `runs resume` ile sürdürülebilir.
 | `converge runs cancel <run-id>` | Run'ı `cancelled` işaretler |
 | `converge validate [path]` | Config'i §10 kurallarıyla denetler (varsayılan `converge.toml`) |
 | `converge benchmark …` | Phase 0 karar kapısı ([`RUNBOOK.md`](RUNBOOK.md)) |
-| `converge dataset --dataset D --output DIR` | Genel JSONL veri kümesini koşar: satır başına bir görev, `runs.jsonl` + `report.md`; `--limit` |
+| `converge dataset --dataset D --output DIR` | Genel JSONL veri kümesini koşar: satır başına bir görev, artımlı `runs.jsonl` + `report.md`; `--limit`, `--strategy`, `--consensus`, `--resume` |
 | `converge profile --runs R --output DIR` | Kapı artefaktından `profiles.json` tohumlar; `--arm` (varsayılan baseline kolu) |
 
 ## Çıkış kodları (§9)

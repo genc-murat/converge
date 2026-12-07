@@ -111,8 +111,8 @@ impl GenerationRound<'_> {
                 max_output_tokens: self.max_output_tokens,
                 seed: Some(self.seed),
                 response_format: None,
+                endpoint_id: Some(model.id.clone()),
             };
-            let model_name = model.model_name.clone();
             let model_id = model.id.clone();
             outstanding.insert(model_id.clone());
             // §8.3: the permits are held until this request ends, so a round never has
@@ -127,7 +127,7 @@ impl GenerationRound<'_> {
                     phase: LlmPhase::Generation,
                     job: storage::Job::Round,
                     round: self.round,
-                    model_id: &model_name,
+                    model_id: &model_id,
                 },
                 &request,
             )
@@ -142,7 +142,7 @@ impl GenerationRound<'_> {
                     phase: LlmPhase::Generation,
                     job: storage::Job::Round,
                     round,
-                    model_id: &model_name,
+                    model_id: &model_id,
                 };
                 let response = request::generate(&pool, &*provider, &record, request, policy).await;
                 (model_id, response)
@@ -263,7 +263,7 @@ impl GenerationRound<'_> {
                     phase: LlmPhase::Generation,
                     job: storage::Job::Round,
                     round: self.round,
-                    model_id: &model.model_name,
+                    model_id: &model.id,
                 },
             )
             .await?;
@@ -486,6 +486,7 @@ mod tests {
             max_output_tokens: 64,
             seed: Some(42),
             response_format: None,
+            endpoint_id: Some(model.id.clone()),
         };
         let started = Instant::now();
         for model in &models {
@@ -673,7 +674,7 @@ mod tests {
         );
         let llama = requests
             .iter()
-            .find(|request| request.model_id == "Llama-3.1-8B")
+            .find(|request| request.model_id == "llama")
             .expect("the cancelled request keeps its row");
         assert_eq!(llama.status, storage::RequestStatus::Cancelled);
         let events = storage::load_events(&pool, run_id).await.unwrap();
@@ -979,7 +980,7 @@ mod tests {
         assert_eq!(requests.len(), 1, "`UNIQUE(run_id, idempotency_key)` holds");
         let request = &requests[0];
         assert_eq!(request.status, storage::RequestStatus::Success);
-        assert_eq!(request.model_id, "phi4-mini", "the wire name is recorded");
+        assert_eq!(request.model_id, "phi", "the portfolio id is recorded");
         assert_eq!(
             (request.input_tokens, request.output_tokens),
             (Some(10), Some(4)),

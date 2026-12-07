@@ -29,6 +29,10 @@ pub struct GenerationRequest {
     pub seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<serde_json::Value>,
+    /// Local portfolio `id` used to disambiguate identical upstream `model_name`s across
+    /// endpoints (D5); never sent on the upstream wire payload (§8.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

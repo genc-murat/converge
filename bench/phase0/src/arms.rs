@@ -567,6 +567,7 @@ impl<'a> ArmRunner<'a> {
             max_output_tokens: conditions.max_tokens,
             seed: Some(seed),
             response_format: None,
+            endpoint_id: Some(model.config.id.clone()),
         };
         let response = self.provider.generate(request).await?;
         draft.generations += 1;

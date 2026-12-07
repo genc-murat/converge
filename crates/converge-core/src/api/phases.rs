@@ -117,7 +117,7 @@ async fn reviewer_session(
         phase: job.job.phase(),
         job: job.job,
         round: job.round,
-        model_id: &job.model.model_name,
+        model_id: &job.model.id,
     };
     let request = GenerationRequest {
         model: job.model.model_name.clone(),
@@ -131,6 +131,7 @@ async fn reviewer_session(
             .capabilities
             .structured_output
             .then(review::response_format_schema),
+        endpoint_id: Some(job.model.id.clone()),
     };
     let Some(reply) = review_reply(pool, provider, &record, request.clone(), job.policy).await?
     else {
@@ -528,13 +529,14 @@ impl Engine {
                 max_output_tokens: budget.max_output_tokens,
                 seed: Some(self.config.general.seed),
                 response_format: None,
+                endpoint_id: Some(model.id.clone()),
             };
             let record = Record {
                 run_id,
                 phase: LlmPhase::Revision,
                 job: Job::Round,
                 round,
-                model_id: &model.model_name,
+                model_id: &model.id,
             };
             match crate::request::generate(&self.pool, &*self.provider, &record, request, policy)
                 .await
@@ -662,6 +664,7 @@ impl Engine {
             max_output_tokens: budget.max_output_tokens,
             seed: Some(self.config.general.seed),
             response_format: None,
+            endpoint_id: Some(synthesizer.id.clone()),
         };
         self.event(
             run_id,
@@ -678,7 +681,7 @@ impl Engine {
             phase: LlmPhase::Synthesis,
             job: Job::Round,
             round,
-            model_id: &synthesizer.model_name,
+            model_id: &synthesizer.id,
         };
         let response =
             match crate::request::generate(&self.pool, &*self.provider, &record, request, policy)

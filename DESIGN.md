@@ -1602,6 +1602,8 @@ Trait endpoint bazıdır; aynı endpoint birden fazla model sunabilir. **`Genera
 
 Zincir `id → model_name → request.model` yönündedir: isteğe `model_name` yazılmaz, `ModelConfig`'te `model` adlı alan yoktur, ters eşleme (`request.model → id`) yapılmaz. `candidates.model_id` / `llm_requests.model_id` her zaman `ModelConfig.id` taşır.
 
+**Faz D notu (D5):** `GenerationRequest.endpoint_id` (`Option<String>`, `#[serde(skip_serializing_if = "Option::is_none")]`, yalnızca `endpoint_id` tel dışı yönlendirme alanı olarak kullanılır) sayesinde `OpenAiCompatibleProvider` ve `MockProvider` endpoint'leri `ModelConfig.id` anahtarıyla tutar (`model_name` yalnızca `endpoint_id` yokken ve upstream adı tekilken yedek olarak kullanılır). Böylece aynı upstream `model_name` farklı `id` ve `endpoint` URL'leri ile tanımlanabilir; tel gövdesinde yine yalnızca upstream `model` alanı taşınır.
+
 ### 8.2 Provider listesi
 
 | Provider | MVP | Not |

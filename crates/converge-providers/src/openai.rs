@@ -33,6 +33,7 @@ const DEFAULT_RETRY_AFTER_MS: u64 = 1_000;
 /// the endpoint is `{scheme}://{authority}{prefix}`.
 #[derive(Debug)]
 struct Endpoint {
+    model_name: String,
     base_url: String,
     api_key: Option<String>,
     /// `ProviderCapabilities.seed`: `seed` is only sent when the model has it (§8.2).
@@ -45,12 +46,15 @@ struct Endpoint {
 #[derive(Debug)]
 pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
-    /// Keyed by upstream `model_name`, the only name a request carries (§8.1).
+    /// Keyed by portfolio `id` so identical upstream `model_name`s on distinct endpoints stay
+    /// isolated (D5).
     endpoints: BTreeMap<String, Endpoint>,
+    /// Upstream `model_name` -> `Some(id)` when unique, `None` when shared across entries.
+    by_model_name: BTreeMap<String, Option<String>>,
 }
 
 impl OpenAiCompatibleProvider {
-    /// Builds one endpoint per upstream `model_name`; disabled models are skipped.
+    /// Builds one endpoint per enabled portfolio `id`; disabled models are skipped.
     ///
     /// `models` holds the portfolio entries plus, for the bench, the judge model.
     pub fn from_models(models: &[ModelConfig]) -> Result<Self, ProviderError> {
@@ -61,10 +65,17 @@ impl OpenAiCompatibleProvider {
             .map_err(|err| ProviderError::Internal(format!("cannot build HTTP client: {err}")))?;
 
         let mut endpoints: BTreeMap<String, Endpoint> = BTreeMap::new();
+        let mut by_model_name: BTreeMap<String, Option<String>> = BTreeMap::new();
         for model in models.iter().filter(|model| model.enabled) {
             if model.provider != ProviderType::OpenAiCompatible {
                 return Err(ProviderError::Unsupported(format!(
                     "model '{}': only the openai-compatible wire format is implemented (§8.2)",
+                    model.id
+                )));
+            }
+            if endpoints.contains_key(&model.id) {
+                return Err(ProviderError::Unsupported(format!(
+                    "duplicate portfolio model id '{}'",
                     model.id
                 )));
             }
@@ -82,31 +93,31 @@ impl OpenAiCompatibleProvider {
                 // §7.3: no `api_key_env` means keyless.
                 None => None,
             };
-            if let Some(previous) = endpoints.get(&model.model_name) {
-                if previous.base_url != base_url {
-                    return Err(ProviderError::Unsupported(format!(
-                        "model_name '{}' is served by two endpoints ({} and {}); a request \
-                         carries only the model name (§8.1)",
-                        model.model_name, previous.base_url, base_url
-                    )));
-                }
-            }
             endpoints.insert(
-                model.model_name.clone(),
+                model.id.clone(),
                 Endpoint {
+                    model_name: model.model_name.clone(),
                     base_url,
                     api_key,
                     seed: model.capabilities.seed,
                     structured_output: model.capabilities.structured_output,
                 },
             );
+            by_model_name
+                .entry(model.model_name.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert_with(|| Some(model.id.clone()));
         }
         if endpoints.is_empty() {
             return Err(ProviderError::Unsupported(
                 "no enabled openai-compatible model in the portfolio".to_string(),
             ));
         }
-        Ok(Self { client, endpoints })
+        Ok(Self {
+            client,
+            endpoints,
+            by_model_name,
+        })
     }
 
     async fn send_request(
@@ -167,13 +178,33 @@ impl ModelProvider for OpenAiCompatibleProvider {
         &self,
         request: GenerationRequest,
     ) -> Result<GenerationResponse, ProviderError> {
-        let endpoint = self.endpoints.get(&request.model).ok_or_else(|| {
-            ProviderError::InvalidResponse(format!(
-                "request.model '{}' is not a configured model_name; a portfolio id must \
-                 never be sent (§8.1)",
-                request.model
-            ))
-        })?;
+        let endpoint = match request.endpoint_id.as_deref() {
+            Some(id) => match self.endpoints.get(id) {
+                Some(ep) if ep.model_name == request.model => ep,
+                _ => {
+                    return Err(ProviderError::InvalidResponse(format!(
+                        "endpoint_id '{id}' does not match configured upstream model '{}' (§8.1)",
+                        request.model
+                    )));
+                }
+            },
+            None => match self.by_model_name.get(&request.model) {
+                Some(Some(id)) => &self.endpoints[id],
+                Some(None) => {
+                    return Err(ProviderError::InvalidResponse(format!(
+                        "multiple endpoints serve model '{}'; endpoint_id is required (D5)",
+                        request.model
+                    )));
+                }
+                None => {
+                    return Err(ProviderError::InvalidResponse(format!(
+                        "request.model '{}' is not a configured model_name; a portfolio id must \
+                         never be sent (§8.1)",
+                        request.model
+                    )));
+                }
+            },
+        };
 
         let mut body = json!({
             "model": request.model,
@@ -379,6 +410,7 @@ mod tests {
             max_output_tokens: 4096,
             seed: Some(42),
             response_format: None,
+            endpoint_id: None,
         }
     }
 
@@ -745,5 +777,35 @@ mod tests {
             "structured_output=false must omit response_format: {}",
             captured[1]
         );
+    }
+
+    /// D5: the same upstream `model_name` can be served on two distinct endpoints via `model_id`.
+    #[tokio::test]
+    async fn same_upstream_model_can_be_served_on_two_endpoints_via_model_id() {
+        let (endpoint_a, seen_a) = serve_all(vec![reply(CHAT, false)]).await;
+        let (endpoint_b, seen_b) = serve_all(vec![reply(CHAT, false)]).await;
+
+        let provider = OpenAiCompatibleProvider::from_models(&[
+            model("node-a", "Qwen2.5-3B", &endpoint_a, false),
+            model("node-b", "Qwen2.5-3B", &endpoint_b, false),
+        ])
+        .unwrap();
+
+        let mut req_a = request("Qwen2.5-3B");
+        req_a.endpoint_id = Some("node-a".to_string());
+        let mut req_b = request("Qwen2.5-3B");
+        req_b.endpoint_id = Some("node-b".to_string());
+
+        provider.generate(req_a).await.unwrap();
+        provider.generate(req_b).await.unwrap();
+
+        let captured_a = seen_a.await.unwrap();
+        let captured_b = seen_b.await.unwrap();
+        assert_eq!(captured_a.len(), 1);
+        assert_eq!(captured_b.len(), 1);
+        assert!(captured_a[0].contains("\"model\":\"Qwen2.5-3B\""));
+        assert!(!captured_a[0].contains("endpoint_id"));
+        assert!(captured_b[0].contains("\"model\":\"Qwen2.5-3B\""));
+        assert!(!captured_b[0].contains("endpoint_id"));
     }
 }
