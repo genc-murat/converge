@@ -245,7 +245,8 @@ fn detect_format(value: &Value) -> Result<ImportFormat, String> {
 fn convert_multipl_e(row: MultiplERow, id_prefix: Option<&str>) -> Result<Phase0Task, String> {
     let task_id = sanitize_task_id(&row.name, id_prefix)?;
     let stub = normalize_stub(&row.prompt);
-    let tests = normalize_tests(&row.tests)?;
+    let imports = extract_top_level_uses(&stub);
+    let tests = normalize_tests_with_imports(&row.tests, &imports)?;
     let prompt = format_multipl_e_prompt(&row.prompt, &stub);
     Ok(Phase0Task {
         task_id,
@@ -358,16 +359,15 @@ pub fn sanitize_task_id(raw: &str, prefix: Option<&str>) -> Result<String, Strin
     Ok(out)
 }
 
-/// Ensures top-level functions in `raw` are `pub` and unclosed opening braces end with `todo!()`.
+/// Ensures top-level items in `raw` are `pub` and unclosed opening braces end with `todo!()`.
 #[must_use]
 pub fn normalize_stub(raw: &str) -> String {
+    const PROMOTE: [&str; 6] = ["fn ", "async fn ", "struct ", "enum ", "type ", "const "];
     let mut out_lines: Vec<String> = Vec::new();
     let mut brace_depth: i32 = 0;
     for line in raw.lines() {
         let trimmed = line.trim_start();
-        let updated = if brace_depth == 0
-            && (trimmed.starts_with("fn ") || trimmed.starts_with("async fn "))
-        {
+        let updated = if brace_depth == 0 && PROMOTE.iter().any(|kw| trimmed.starts_with(kw)) {
             let indent_len = line.len() - trimmed.len();
             format!("{}pub {trimmed}", &line[..indent_len])
         } else {
@@ -398,11 +398,43 @@ pub fn normalize_stub(raw: &str) -> String {
     result
 }
 
+fn extract_top_level_uses(stub: &str) -> Vec<String> {
+    let mut uses = Vec::new();
+    let mut brace_depth: i32 = 0;
+    for line in stub.lines() {
+        let trimmed = line.trim();
+        if brace_depth == 0
+            && (trimmed.starts_with("use ") || trimmed.starts_with("pub use "))
+            && trimmed.ends_with(';')
+        {
+            let normalized = trimmed.strip_prefix("pub ").unwrap_or(trimmed);
+            if !uses.iter().any(|u| u == normalized) {
+                uses.push(normalized.to_string());
+            }
+        }
+        for ch in trimmed.chars() {
+            match ch {
+                '{' => brace_depth += 1,
+                '}' => brace_depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    uses
+}
+
 /// Normalizes external Rust tests for `tests/spec.rs`:
+/// - strips leading standalone `}` lines from MultiPL-E's split `prompt`/`tests` format
 /// - rewrites `fn main()` harnesses (used by MultiPL-E) into `#[test]\nfn spec()`
-/// - prepends `#[allow(unused_imports)]\nuse task::*;\n` when `task::` is not referenced
+/// - prepends `#![allow(non_snake_case, unused_imports, dead_code)]` and `use task::*;`
+///   when `task::` is not referenced
 pub fn normalize_tests(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
+    normalize_tests_with_imports(raw, &[])
+}
+
+fn normalize_tests_with_imports(raw: &str, extra_uses: &[String]) -> Result<String, String> {
+    let stripped = strip_leading_closing_braces(raw);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return Err("tests field is empty".to_string());
     }
@@ -414,13 +446,34 @@ pub fn normalize_tests(raw: &str) -> Result<String, String> {
             return Err("tests must contain `#[test]` or `fn main()`".to_string());
         }
     }
+    let mut header = String::from("#![allow(non_snake_case, unused_imports, dead_code)]\n");
     if !body.contains("task::") && !body.contains("use task::") {
-        body = format!("#[allow(unused_imports)]\nuse task::*;\n\n{body}");
+        header.push_str("use task::*;\n");
     }
+    for u in extra_uses {
+        if !body.contains(u.as_str()) {
+            header.push_str(u);
+            header.push('\n');
+        }
+    }
+    body = format!("{header}\n{body}");
     if !body.ends_with('\n') {
         body.push('\n');
     }
     Ok(body)
+}
+
+fn strip_leading_closing_braces(raw: &str) -> String {
+    let mut lines = raw.lines().peekable();
+    while let Some(line) = lines.peek() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "}" {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 fn rewrite_fn_main_to_test(src: &str) -> Option<String> {
@@ -725,6 +778,51 @@ mod tests {
         let selection = dataset::load(&output, &[Family::Code], None).unwrap();
         let ids: Vec<&str> = selection.tasks.iter().map(|t| t.task_id.as_str()).collect();
         assert_eq!(ids, vec!["ext-alpha", "ext-beta"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multipl_e_leading_brace_uses_and_mixed_case_compile_and_pass() {
+        let dir = temp_dir("real-multipl-e");
+        let input = dir.join("real.jsonl");
+        let output = dir.join("out.jsonl");
+
+        let rows = [serde_json::json!({
+            "name": "mbpp_6_differ_At_One_Bit_Pos",
+            "prompt": "use std::collections::HashMap;\n/// Check if two numbers differ at one bit position.\nfn differ_At_One_Bit_Pos(a: isize, b: isize) -> bool {\n",
+            "tests": "}\n\nfn main() {\n    let candidate = differ_At_One_Bit_Pos;\n    assert_eq!(candidate(13, 9), true);\n    assert_eq!(candidate(15, 8), false);\n}\n"
+        })];
+        fs::write(&input, rows[0].to_string() + "\n").unwrap();
+
+        run(&ImportArgs {
+            input,
+            output: output.clone(),
+            format: ImportFormat::MultiplE,
+            id_prefix: None,
+            limit: None,
+            append: false,
+            emit_mutants: None,
+        })
+        .unwrap();
+
+        let selection = dataset::load(&output, &[Family::Code], None).unwrap();
+        let code = selection.tasks[0].code.as_ref().unwrap();
+        let test_src = &code.tests[0].content;
+        assert!(!test_src.trim_start().starts_with('}'), "{test_src}");
+        assert!(
+            test_src.contains("use std::collections::HashMap;"),
+            "{test_src}"
+        );
+        assert!(test_src.contains("non_snake_case"), "{test_src}");
+
+        assert_eq!(score_local(code, &code.files[1].content, "real-stub"), 0.0);
+        let solution = "use std::collections::HashMap;\n\
+            pub fn differ_At_One_Bit_Pos(a: isize, b: isize) -> bool {\n\
+                let x = a ^ b;\n\
+                x != 0 && (x & (x - 1)) == 0\n\
+            }\n";
+        assert_eq!(score_local(code, solution, "real-pass"), 1.0);
 
         let _ = fs::remove_dir_all(&dir);
     }
