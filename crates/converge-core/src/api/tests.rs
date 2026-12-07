@@ -182,6 +182,8 @@ async fn a_dataset_run_writes_one_record_and_the_report() {
         }),
         config,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
     let converge = Converge {
@@ -259,6 +261,8 @@ async fn a_seeded_profile_reaches_the_run_snapshot_without_latency_or_cost() {
         profiles: std::sync::RwLock::new(crate::seeding::load_profiles(&profile_path).unwrap()),
         config,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
     };
     let converge = Converge {
         engine: Arc::new(engine),
@@ -319,6 +323,8 @@ async fn execute_returns_a_recorded_result() {
         }),
         config,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
     let converge = Converge {
@@ -458,6 +464,8 @@ async fn recorded_run(path: &Path) -> (Converge, ConsensusResult) {
             }),
             config: config(path),
             interrupted: Arc::new(AtomicBool::new(false)),
+            validators: Default::default(),
+            event_sinks: Default::default(),
             profiles: Default::default(),
         }),
     };
@@ -484,6 +492,8 @@ async fn the_run_logs_its_metrics_and_decision_events() {
         }),
         config,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
 
@@ -656,6 +666,8 @@ async fn profiled(path: &Path, latency: Duration, config: Config) -> (Arc<Profil
             provider: typed,
             config,
             interrupted: Arc::new(AtomicBool::new(false)),
+            validators: Default::default(),
+            event_sinks: Default::default(),
             profiles: Default::default(),
         }),
     };
@@ -805,6 +817,8 @@ async fn test15_a_changed_config_replays_the_same_result() {
             }),
             config: changed,
             interrupted: Arc::new(AtomicBool::new(false)),
+            validators: Default::default(),
+            event_sinks: Default::default(),
             profiles: Default::default(),
         }),
     };
@@ -904,6 +918,8 @@ async fn test42_a_cancelled_run_stops_with_cancelled() {
             }),
             config: config(&path),
             interrupted: Arc::new(AtomicBool::new(false)),
+            validators: Default::default(),
+            event_sinks: Default::default(),
             profiles: Default::default(),
         }),
     };
@@ -1000,6 +1016,8 @@ async fn test43_a_critical_disagreement_revises_and_re_evaluates() {
             }),
             config,
             interrupted: Arc::new(AtomicBool::new(false)),
+            validators: Default::default(),
+            event_sinks: Default::default(),
             profiles: Default::default(),
         }),
     };
@@ -1113,6 +1131,8 @@ async fn a_synthesis_judge_repairs_under_its_own_job() {
             }),
             config,
             interrupted: Arc::new(AtomicBool::new(false)),
+            validators: Default::default(),
+            event_sinks: Default::default(),
             profiles: Default::default(),
         }),
     };
@@ -1283,6 +1303,8 @@ async fn events_of(
         provider,
         config,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
     let result = engine
@@ -1463,6 +1485,8 @@ async fn a_run_that_ends_on_an_error_is_failed() {
         provider: Arc::new(Down),
         config,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
 
@@ -1502,6 +1526,8 @@ async fn the_ledger_reads_the_run_request_rows() {
         }),
         config,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
     let result = engine
@@ -1567,6 +1593,8 @@ async fn seeded_review_weights_affect_scoring_and_replay_reproduces_them() {
         }),
         config,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: std::sync::RwLock::new(profiles),
     };
 
@@ -1705,6 +1733,8 @@ async fn verify_only_panel_skips_review_and_synthesis_and_replays_cleanly() {
         provider: Arc::clone(&calls) as Arc<dyn ModelProvider>,
         config: cfg,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
 
@@ -1761,6 +1791,8 @@ async fn single_best_strategy_runs_one_strongest_model_without_review_and_replay
         provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
         config: cfg,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: std::sync::RwLock::new(profiles),
     };
 
@@ -1804,6 +1836,8 @@ async fn hybrid_verify_first_short_circuits_sole_passing_candidate_and_replays()
         provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
         config: cfg,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
 
@@ -1856,6 +1890,8 @@ async fn c1_seeded_utility_and_epsilon_greedy_differentiate_selection_and_replay
         provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
         config: cfg.clone(),
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
     let cold_res = cold_engine
@@ -1891,6 +1927,8 @@ async fn c1_seeded_utility_and_epsilon_greedy_differentiate_selection_and_replay
         provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
         config: cfg,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: std::sync::RwLock::new(profiles),
     };
     let seeded_res = seeded_engine
@@ -1940,6 +1978,8 @@ async fn c2_online_profile_update_converges_and_persists_profiles_json() {
         provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
         config: cfg,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
 
@@ -2062,6 +2102,8 @@ async fn c4_resilient_dataset_survives_mid_batch_error_and_resume_skips_complete
             provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
             config: config(&path),
             interrupted: Arc::new(AtomicBool::new(false)),
+            validators: Default::default(),
+            event_sinks: Default::default(),
             profiles: Default::default(),
         }),
     };
@@ -2153,6 +2195,8 @@ async fn c5_low_effective_votes_ratio_discounts_confidence_band_and_replays() {
         provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
         config: cfg,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
 
@@ -2184,6 +2228,8 @@ async fn d5_shared_upstream_model_across_distinct_ids_runs_and_replays_cleanly()
         }),
         config: cfg,
         interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
         profiles: Default::default(),
     };
 
@@ -2198,4 +2244,189 @@ async fn d5_shared_upstream_model_across_distinct_ids_runs_and_replays_cleanly()
     assert!(requests.iter().any(|r| r.model_id == "gemma"));
     assert_eq!(engine.replay(result.run_id).await.unwrap(), result);
     close_databases(&[&pool], &path).await;
+}
+
+#[tokio::test]
+async fn e1_execute_with_options_overrides_strategy_budget_seed_and_replays() {
+    use converge_models::ConsensusMode;
+
+    let path = temp_path();
+    let cfg = config(&path);
+    let provider = Arc::new(Scripted {
+        calls: Mutex::new(0),
+    });
+    let converge = Converge::with_provider(cfg, Arc::clone(&provider) as Arc<dyn ModelProvider>)
+        .await
+        .unwrap();
+
+    let options = ExecuteOptions {
+        strategy: Some(Strategy::SingleBest),
+        consensus_mode: Some(ConsensusMode::VerifyOnly),
+        budget: Some(BudgetOverrides {
+            max_rounds: Some(1),
+            ..Default::default()
+        }),
+        seed: Some(99),
+        temperature: Some(0.5),
+    };
+    let result = converge
+        .execute_with_options(Task::new("Option override task"), options)
+        .await
+        .unwrap();
+
+    assert_eq!(result.rounds, 1);
+    assert_eq!(*provider.calls.lock().unwrap(), 1);
+    let recorded = storage::load_replay_inputs(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let snap = Config::parse(&recorded.config_snapshot).unwrap();
+    assert_eq!(snap.general.seed, 99);
+    assert!((snap.general.temperature - 0.5).abs() < 1e-6);
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn e1_list_runs_returns_recorded_runs_newest_first() {
+    let path = temp_path();
+    let cfg = config(&path);
+    let converge = Converge::with_provider(
+        cfg,
+        Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let first = converge.execute(Task::new("First task")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let second = converge.execute(Task::new("Second task")).await.unwrap();
+
+    let listed = converge.list_runs(10).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, second.run_id);
+    assert_eq!(listed[1].id, first.run_id);
+    assert_eq!(converge.list_runs(1).await.unwrap().len(), 1);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn e1_register_validator_runs_custom_validator_and_drives_selection_and_replay() {
+    use converge_models::{CheckStatus, ConsensusMode, ValidationCheck};
+
+    struct KeywordValidator;
+
+    #[async_trait::async_trait]
+    impl Validator for KeywordValidator {
+        fn name(&self) -> &str {
+            "must-contain-magic"
+        }
+
+        async fn validate(
+            &self,
+            candidate: &converge_models::Candidate,
+            _task: &Task,
+        ) -> ValidationCheck {
+            let status = if candidate.content.contains("magic payload") {
+                CheckStatus::Passed
+            } else {
+                CheckStatus::Failed
+            };
+            ValidationCheck {
+                name: self.name().to_string(),
+                status,
+                details: "keyword check".to_string(),
+            }
+        }
+    }
+
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec!["must-contain-magic".to_string()];
+
+    let provider = Arc::new(CodePanelProvider {
+        calls: Mutex::new(0),
+        valid_model: "Gemma-3-4B".to_string(),
+        valid_code: "magic payload from gemma".to_string(),
+    });
+    let converge = Converge::with_provider(cfg, provider).await.unwrap();
+    converge.register_validator(Arc::new(KeywordValidator));
+
+    let mut task = Task::new("Produce magic payload");
+    task.consensus_mode = ConsensusMode::VerifyOnly;
+    let result = converge.execute(task).await.unwrap();
+
+    assert_eq!(result.answer, "magic payload from gemma");
+    assert_eq!(result.validation.status, ValidationState::Passed);
+    assert_eq!(
+        result.validation.checks[0].name,
+        "must-contain-magic".to_string()
+    );
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn e2_code_test_validator_runs_external_tests_and_selects_passing_candidate() {
+    use converge_models::ConsensusMode;
+
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec!["code-test".to_string()];
+
+    let provider = Arc::new(CodePanelProvider {
+        calls: Mutex::new(0),
+        valid_model: "Gemma-3-4B".to_string(),
+        valid_code: "pub fn mul2(x: i32) -> i32 { x * 2 }".to_string(),
+    });
+    let converge = Converge::with_provider(cfg, provider).await.unwrap();
+
+    let mut task = Task::new("Write mul2");
+    task.task_type = TaskType::Code;
+    task.consensus_mode = ConsensusMode::VerifyOnly;
+    task.expected_output =
+        Some("#[test]\nfn checks_mul2() { assert_eq!(mul2(21), 42); }".to_string());
+
+    let result = converge.execute(task).await.unwrap();
+    assert_eq!(result.validation.status, ValidationState::Passed);
+    assert!(result.answer.contains("x * 2"));
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn e5_execute_stream_emits_ordered_progress_events_and_returns_result() {
+    let path = temp_path();
+    let cfg = config(&path);
+    let converge = Converge::with_provider(
+        cfg,
+        Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut stream =
+        converge.execute_stream(Task::new("Stream progress"), ExecuteOptions::default());
+    let expected_run_id = stream.run_id();
+    let mut kinds = Vec::new();
+    while let Some(event) = stream.next_event().await {
+        assert_eq!(event.run_id, expected_run_id);
+        kinds.push(event.kind);
+    }
+    let result = stream.finish().await.unwrap();
+    assert_eq!(result.run_id, expected_run_id);
+    assert_eq!(kinds.first().map(String::as_str), Some("run_started"));
+    assert!(kinds.iter().any(|k| k == "generation_completed"));
+    assert!(kinds.iter().any(|k| k == "evaluation_completed"));
+    assert!(kinds.iter().any(|k| k == "review_completed"));
+    assert!(
+        kinds
+            .iter()
+            .any(|k| k == "synthesis_accepted" || k == "fallback_selected" || k == "converged")
+    );
+    close_databases(&[&converge.engine.pool], &path).await;
 }

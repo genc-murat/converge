@@ -15,24 +15,24 @@ Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 
 | Alan | Durum |
 |---|---|
-| `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır (`--strategy`, `--consensus` ile) |
+| `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır (`--strategy`, `--consensus`, `--progress` ile) |
 | Tur döngüsü: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, kalite kapısı, revision/re-eval, sentez, fallback | çalışır |
+| Public API | `execute`, `execute_with_options`, `execute_stream` (`RunStream` / `ProgressEvent`), `list_runs`, `register_validator`, `with_provider`, `replay`, `resume`, `cancel` |
 | Kayıt: 8 modüler SQLite tablosu, WAL, checkpoint, `model_id` yönlendirmeli idempotency, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
 | Sağlayıcı | çalışma zamanında `openai-compatible` (`http://` ve `https://`, `reqwest` + `rustls`); `model_id` anahtarlamasıyla aynı upstream `model_name` birden fazla endpoint'te tanımlanabilir; config doğrulaması `"ollama"` adını da tanır (yerel Ollama modelleri `openai-compatible` `/v1` üzerinden bağlanır) |
-| Doğrulama | `code-compile`, `sandbox = "none"` (host) veya `"container"` (Docker) |
+| Doğrulama | `Validator` trait'i (`register_validator`), built-in `code-compile` ve `code-test`, `sandbox = "none"` (host) veya `"container"` (Docker) |
 | Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | repoda; gerçek endpoint/Docker olmadan ölçüm üretmez |
 
-MVP'de 4 crate vardır (DESIGN §6.2); orkestrasyon, değerlendirme, consensus, storage ve
-validator katmanları `converge-core` içinde modül olarak durur, v0.2'de ayrı crate'lere
-bölünür.
+Workspace 5 kütüphane/uygulama crate'inden oluşur: konsensüs algoritmaları `converge-consensus` crate'ine ayrılmıştır; orkestrasyon, değerlendirme, storage, bütçe (`TokenEstimator`) ve validator'lar `converge-core` altındadır.
 
 ## Depo düzeni
 
 ```
 crates/converge-models/     Ortak veri modelleri, hata tipleri ve exit kodları
 crates/converge-providers/  openai-compatible istemci, mock provider, endpoint kuralları
-crates/converge-core/       Public API, tur döngüsü, karar katmanı, storage, validator'lar
-crates/converge-cli/        `converge` binary'si ve JSON raporları
+crates/converge-consensus/  Saf konsensüs algoritmaları (ranking, ağırlık, gate, synthesis, agreement)
+crates/converge-core/       Public API, tur döngüsü, karar/replay, storage, TokenEstimator, Validator'lar
+crates/converge-cli/        `converge` binary'si (`--progress` akışı) ve JSON raporları
 bench/phase0/               Phase 0 karar kapısı (benchmark, scorer, gate)
 migrations/                 SQLx migration'ları (şema §11.1)
 config/                     doğrulanmış örnek config: `config/converge.example.toml`
@@ -94,7 +94,7 @@ edilir ve run `runs resume` ile sürdürülebilir.
 
 | Komut | Ne yapar |
 |---|---|
-| `converge run --task T` / `--file F` | Bir görevi portföyden geçirir; `--output`, `--task-type`, `--strategy`, `--consensus`, `--max-rounds` |
+| `converge run --task T` / `--file F` | Bir görevi portföyden geçirir; `--output`, `--task-type`, `--strategy`, `--consensus`, `--max-rounds`, `--progress` |
 | `converge replay <run-id>` | `--output` sonucu dosyaya yazar, `--diff` kayıttan farklı alanları basar |
 | `converge runs list` | En yeni run'lar (id, status, başlangıç, termination, kırpılmış görev) |
 | `converge runs show <run-id>` | `run_id`, `status`, `current_round`, `termination`, görev ve `result` tek JSON nesnesinde (`result` yoksa `null`) |

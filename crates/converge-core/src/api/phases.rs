@@ -6,9 +6,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use converge_models::{
-    Candidate, CandidateKind, CheckStatus, ConsensusMode, ConvergeError, ExecutionBudget,
-    FinishReason, ModelConfig, ProviderError, ReviewSession, Strategy, Task, TaskType, TokenUsage,
-    ValidationCheck, ValidationStatus,
+    Candidate, CandidateKind, ConsensusMode, ConvergeError, ExecutionBudget, FinishReason,
+    ModelConfig, ProviderError, ReviewSession, Strategy, Task, TokenUsage, ValidationStatus,
 };
 use converge_providers::{GenerationRequest, ModelProvider};
 use sqlx::SqlitePool;
@@ -42,6 +41,8 @@ pub(super) struct ReviewRound<'a> {
     pub(super) keep: Option<&'a BTreeSet<Uuid>>,
     /// §7.2: the run's resolved budget, so a task or CLI override reaches the reviewers.
     pub(super) budget: &'a ExecutionBudget,
+    pub(super) seed: u64,
+    pub(super) temperature: f32,
 }
 
 /// §8.4: how much warmer the single format repair is than the run itself. At the run's own
@@ -203,6 +204,8 @@ pub(super) struct RevisionRound<'a> {
     pub(super) models: &'a [ModelConfig],
     pub(super) state: &'a RoundState,
     pub(super) budget: &'a ExecutionBudget,
+    pub(super) seed: u64,
+    pub(super) temperature: f32,
 }
 
 /// §4.7.1: the one synthesis attempt — the round it closes and the portfolio it reads.
@@ -212,42 +215,49 @@ pub(super) struct SynthesisRound<'a> {
     pub(super) task: &'a Task,
     pub(super) models: &'a [ModelConfig],
     pub(super) budget: &'a ExecutionBudget,
+    pub(super) seed: u64,
+    pub(super) temperature: f32,
 }
 
 impl Engine {
-    /// §4.6/§7.8: every candidate's checks and `ValidationStatus`. A check runs only for
-    /// `Code` tasks (the validator skips the rest).
+    /// §4.6/§7.8: runs every enabled validator (custom registered overrides or built-in
+    /// `code-compile` / `code-test`) over each candidate and stores `ValidationStatus`.
     pub(super) async fn validate(&self, task: &Task, candidates: &mut [Candidate]) {
-        let configured = self
-            .config
-            .validators
-            .enabled
-            .iter()
-            .any(|name| name == validators::CodeCompile::NAME);
+        let configured = !self.config.validators.enabled.is_empty();
         let (sandbox, timeout) = (
             self.config.validators.sandbox,
             Duration::from_secs(self.config.validators.timeout_seconds),
         );
-        for candidate in candidates.iter_mut() {
-            let checks = if configured && task.task_type == TaskType::Code {
-                // §12.1: the check spawns a container or a compiler, so it runs off the
-                // runtime's threads instead of blocking a phase's other requests.
-                let (checked, judged) = (candidate.clone(), task.clone());
-                match tokio::task::spawn_blocking(move || {
-                    validators::CodeCompile { sandbox, timeout }.check(&checked, &judged)
-                })
-                .await
-                {
-                    Ok(check) => vec![check],
-                    Err(err) => vec![ValidationCheck {
-                        name: validators::CodeCompile::NAME.to_string(),
-                        status: CheckStatus::Error,
-                        details: format!("validator task failed: {err}"),
-                    }],
+        let registered = self.validators_snapshot();
+        let active_validators: Vec<Arc<dyn validators::Validator>> = self
+            .config
+            .validators
+            .enabled
+            .iter()
+            .filter_map(|name| {
+                if let Some(custom) = registered.get(name) {
+                    return Some(Arc::clone(custom));
                 }
-            } else {
-                Vec::new()
-            };
+                match name.as_str() {
+                    validators::CodeCompile::NAME => {
+                        Some(Arc::new(validators::CodeCompile { sandbox, timeout }))
+                    }
+                    validators::CodeTest::NAME => {
+                        Some(Arc::new(validators::CodeTest { sandbox, timeout }))
+                    }
+                    _ => {
+                        tracing::warn!(validator = %name, "enabled validator is not registered; skipping");
+                        None
+                    }
+                }
+            })
+            .collect();
+
+        for candidate in candidates.iter_mut() {
+            let mut checks = Vec::with_capacity(active_validators.len());
+            for validator in &active_validators {
+                checks.push(validator.validate(candidate, task).await);
+            }
             let assessment = validators::assess(&checks, configured);
             candidate.validation = Some(ValidationStatus {
                 status: assessment.state,
@@ -276,7 +286,9 @@ impl Engine {
             .iter()
             .map(|job| (job.model.id.clone(), job.visible.clone()))
             .collect();
-        let mut sessions = self.phase_sessions(jobs, round.budget).await?;
+        let mut sessions = self
+            .phase_sessions(jobs, round.budget, round.seed, round.temperature)
+            .await?;
         // §4.5: a re-eval runs only the revised candidates, so the round's own pass already
         // looked for injections and filled its panels — neither is repeated here.
         if round.keep.is_none() {
@@ -434,7 +446,8 @@ impl Engine {
                 jobs.push(job);
             }
         }
-        self.phase_sessions(jobs, round.budget).await
+        self.phase_sessions(jobs, round.budget, round.seed, round.temperature)
+            .await
     }
 
     /// §3.6: one phase's sessions — the jobs in flight together, under the endpoint's
@@ -444,8 +457,9 @@ impl Engine {
         &self,
         jobs: Vec<ReviewJob>,
         budget: &ExecutionBudget,
+        seed: u64,
+        temperature: f32,
     ) -> Result<Vec<ReviewSession>, ConvergeError> {
-        let (seed, temperature) = (self.config.general.seed, self.config.general.temperature);
         let limiter = Arc::new(concurrency::Limiter::new(
             &self.config.models,
             budget.max_parallel_requests,
@@ -499,6 +513,8 @@ impl Engine {
             models,
             state,
             budget,
+            seed,
+            temperature,
         } = *round;
         let policy = Policy {
             request_timeout: Duration::from_secs(budget.request_timeout_seconds),
@@ -525,9 +541,9 @@ impl Engine {
                 model: model.model_name.clone(),
                 system_prompt: review::revision_system_prompt().to_string(),
                 user_prompt: review::revision_user_prompt(task, &candidate.content, &feedback),
-                temperature: self.config.general.temperature,
+                temperature,
                 max_output_tokens: budget.max_output_tokens,
-                seed: Some(self.config.general.seed),
+                seed: Some(seed),
                 response_format: None,
                 endpoint_id: Some(model.id.clone()),
             };
@@ -561,15 +577,11 @@ impl Engine {
                 }),
                 Err(ConvergeError::Provider(err)) => {
                     tracing::debug!(model = %model.id, %err, "revision request failed");
-                    storage::append_event(
-                        &self.pool,
-                        &storage::RunEvent {
-                            run_id,
-                            round: Some(round),
-                            kind: "revision_failed",
-                            payload: &format!(r#"{{"model_id":"{}"}}"#, model.id),
-                            created_at: Utc::now(),
-                        },
+                    self.event(
+                        run_id,
+                        Some(round),
+                        "revision_failed",
+                        serde_json::json!({ "model_id": model.id }),
                     )
                     .await?;
                 }
@@ -597,6 +609,8 @@ impl Engine {
             task,
             models,
             budget,
+            seed,
+            temperature,
         } = *round;
         if task.strategy == Strategy::SingleBest || task.consensus_mode != ConsensusMode::Hybrid {
             return Ok(());
@@ -660,9 +674,9 @@ impl Engine {
                 &first.candidate.content,
                 &second.candidate.content,
             ),
-            temperature: self.config.general.temperature,
+            temperature,
             max_output_tokens: budget.max_output_tokens,
-            seed: Some(self.config.general.seed),
+            seed: Some(seed),
             response_format: None,
             endpoint_id: Some(synthesizer.id.clone()),
         };
@@ -751,7 +765,7 @@ impl Engine {
                 job: Job::Judge,
             });
         }
-        let judged = self.phase_sessions(jobs, budget).await?;
+        let judged = self.phase_sessions(jobs, budget, seed, temperature).await?;
         storage::save_review_sessions(&self.pool, &judged).await?;
         sessions.extend(judged);
         candidates.push(synthesis);

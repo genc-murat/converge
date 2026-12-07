@@ -18,8 +18,8 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 use converge_bench_phase0::cli::BenchmarkArgs;
 use converge_core::models::{BudgetOverrides, ConvergeError, ExitCode as ConvergeExit, Task};
 use converge_core::{
-    Config, Converge, parse_consensus_mode, parse_strategy, parse_task_type, storage,
-    task_from_file,
+    Config, Converge, ExecuteOptions, parse_consensus_mode, parse_strategy, parse_task_type,
+    storage, task_from_file,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -81,6 +81,9 @@ struct RunArgs {
     consensus: Option<String>,
     #[arg(long)]
     max_rounds: Option<u8>,
+    /// Stream round/phase progress events to stderr while executing.
+    #[arg(long)]
+    progress: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -232,7 +235,18 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
     }
 
     install_shutdown(&converge);
-    let result = converge.execute(task).await?;
+    let result = if args.progress {
+        let mut stream = converge.execute_stream(task, ExecuteOptions::default());
+        while let Some(event) = stream.next_event().await {
+            match event.round {
+                Some(round) => eprintln!("[tur {round}] {}: {}", event.kind, event.payload),
+                None => eprintln!("[run {}] {}: {}", event.run_id, event.kind, event.payload),
+            }
+        }
+        stream.finish().await?
+    } else {
+        converge.execute(task).await?
+    };
     let json = serde_json::to_string_pretty(&result)
         .map_err(|err| ConvergeError::Storage(format!("cannot write the result: {err}")))?;
     match &args.output {

@@ -442,7 +442,7 @@ pub(super) fn zero_review_active(config: &Config, task: &Task, active: &[Candida
     if task.strategy == Strategy::SingleBest || task.consensus_mode == ConsensusMode::VerifyOnly {
         return true;
     }
-    if !code_compile_enabled(config) {
+    if !validators_enabled(config) {
         return false;
     }
     let mut passed_code: Option<&str> = None;
@@ -476,7 +476,7 @@ pub(super) fn round_state(
     profiles: &BTreeMap<String, ModelProfile>,
 ) -> RoundState {
     let sessions = round_sessions(sessions, round, candidates);
-    let validators_enabled = code_compile_enabled(config);
+    let validators_enabled = validators_enabled(config);
     let mut flags = Vec::new();
     // §4.9 rule 3: a candidate too long for a data block is never shown to a reviewer.
     if candidates
@@ -753,7 +753,7 @@ fn synthesis_outcome(
         })
         .collect();
     let quality_score = quality::quality_score(&scores, synthesis.truncated).unwrap_or_default();
-    let v = validation_score(synthesis, code_compile_enabled(config));
+    let v = validation_score(synthesis, validators_enabled(config));
     let accepted = verdict.score.is_some()
         && quality::gate(quality_score, config.consensus.minimum_quality_score).is_none()
         && synthesis
@@ -773,14 +773,9 @@ fn synthesis_outcome(
     })
 }
 
-/// §4.6/§4.2.7: whether the `code-compile` validator is configured, the input both the
-/// validation and the selection mode read.
-fn code_compile_enabled(config: &Config) -> bool {
-    config
-        .validators
-        .enabled
-        .iter()
-        .any(|name| name == validators::CodeCompile::NAME)
+/// §4.6/§7.8: whether any validator is configured under `[validators].enabled`.
+fn validators_enabled(config: &Config) -> bool {
+    !config.validators.enabled.is_empty()
 }
 
 /// §4.6: the candidate's `V`, read back from the checks it recorded.

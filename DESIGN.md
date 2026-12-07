@@ -982,6 +982,8 @@ v0.1.0'da yalnızca 4 crate: `converge-models`, `converge-providers`, `converge-
 - Kök `examples/` ve `tests/` yoktur; her crate kendi dizinini taşır.
 - `Validator` trait'i MVP'de core içinde tanımlıdır; harici registration v0.2.
 
+**Faz E notu (E6):** Saf konsensüs modülleri (`agreement`, `convergence`, `effective_votes`, `quality`, `ranking`, `reviewers`, `revision`, `selection`, `synthesis`, `weights`) v0.2 crate ayrımı kapsamında `converge-consensus` crate'ine taşındı ve `converge-core` üzerinden geriye dönük uyumlu biçimde yeniden dışa aktarıldı.
+
 ### 6.3 Bağımlılık kuralları
 
 - Bağımlılık yönleri tek taraflıdır; provider katmanı consensus algoritmasını bilmez.
@@ -1470,6 +1472,8 @@ pub enum SandboxMode { Container, None }
 **Uygulama notu (v1.3.26, `P4-09`):** Validator `converge-core` içindeki `validators` modülündedir. `CodeCompile` yalnız `task_type = Code` için derler; diğer tiplerde kontrol `Skipped`'tır. Aday içeriği geçici bir dizinde tek dosyalık crate olarak (`edition 2024`) yazılır, `cargo check --offline` çalışır ve **yalnız çıkış kodu** okunur: 0 → `Passed`, ≠0 → `Failed`, süreç başlamazsa ya da `timeout_seconds` aşılırsa süreç öldürülür ve `Error` döner. `sandbox = none` host'ta `cargo`, `container` sabit `rust:1.85-slim` imajında `docker run --rm --network none` ile çalışır; geçici dizin tek mount'tur ve iş bitince silinir. `CodeCompile::check` senkrondur (çocuk süreç bekler); §7.8'deki async `Validator` yüzeyi motorda bunun üzerine sarılır, bu yüzden modül şimdilik ayrı bir trait ya da `async-trait` bağımlılığı taşımıyor. `assess` §4.6'yı uygular: validator yapılandırılmamışsa `NotConfigured`/0.5, karar veren kontrol yoksa (hepsi `Skipped`) `Skipped`/0.5, aksi halde `V = P/(P+F+E)` ve `F+E > 0` ise `Failed`, değilse `Passed`; `Skipped` paydaya girmez, `Error` başarısız sayılır. `Failed` aday fallback zincirinde atlanır (`synthesis::fallback`), hiçbiri geçmezse en iyi kalite skoru `BestCandidate` + `Low` olur.
 
 **Zamanlama (v1.3.4):** Validator'lar generation sonrası, ilk review isteğinden önce çalışır; her adayın sonucu `Candidate.validation` alanında (`candidates.validation` sütunu, JSON) saklanır ve validator'lar çalışana kadar `None`'dır. Aynı çıktı `answer_agreement` kümelemesi (4.3.2), sentez kabulü (4.7) ve `V` (4.6) için kullanılır; revision sonrası aday için yeniden çalıştırılır. Sentez adayı `S` için validator, sentez üretildikten sonra ve kabul kararından önce bir kez çalışır; `V` sentez finalinde bu sonuçtan hesaplanır.
+
+**Faz E notu (E2/E4):** `validators::Validator` async trait'i eklendi; `CodeCompile`'ın yanı sıra `CodeTest` (`code-test`: satır içi `#[test]` ve `task.expected_output` üzerinden haricî testleri `cargo test --offline` ile çalıştırır) ve `Converge::register_validator` üzerinden özel validator kaydı devreye alındı. Bütçe tarafında da `budget::TokenEstimator`, `ConservativeByteEstimator` ve sıfır bağımlılıklı sözcüksel `SubwordHeuristicEstimator` arayüzü eklendi.
 
 ### 7.9 Config bölüm tipleri (v1.3.5)
 
@@ -2262,6 +2266,8 @@ impl Converge {
 - `list_runs`
 
 MVP'de `register_validator` yoktur; built-in validator'lar kullanılır.
+
+**Faz E notu (E1/E5):** `Converge::execute_with_options` (`ExecuteOptions`), `Converge::execute_stream` (`RunStream`, `ProgressEvent`), `Converge::list_runs`, `Converge::register_validator` ve `Converge::with_provider` public API yüzeyiyle `converge run --progress` canlı olay akışı v0.2'de eklendi.
 
 ## 14. Benchmark, metrikler ve testler
 

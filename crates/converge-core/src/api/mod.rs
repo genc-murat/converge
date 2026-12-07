@@ -19,11 +19,12 @@ mod decide;
 mod drive;
 mod phases;
 mod replay;
+mod stream;
 mod task_file;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -31,23 +32,27 @@ use std::time::Instant;
 
 use chrono::Utc;
 use converge_models::{
-    Candidate, ConsensusMode, ConsensusResult, ConvergeError, ExecutionBudget, FinalSource, Flag,
-    ModelConfig, ModelProfile, ReviewSession, RunState, RunStatus, Strategy, Task, TaskType,
-    TerminationReason,
+    BudgetOverrides, Candidate, ConsensusMode, ConsensusResult, ConvergeError, ExecutionBudget,
+    FinalSource, Flag, ModelConfig, ModelProfile, ReviewSession, RunState, RunStatus, Strategy,
+    Task, TaskType, TerminationReason,
 };
 use converge_providers::{ModelProvider, OpenAiCompatibleProvider};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use sqlx::SqlitePool;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use self::decide::{active_set, digest, round_state};
 use self::replay::reparse;
+use self::stream::{EventSinks, SinkGuard};
 use crate::budget::Ledger;
 use crate::config::Config;
 use crate::rubric::Rubric;
+use crate::validators::Validator;
 use crate::{seeding, storage, templates, utility};
 
+pub use stream::{ExecuteOptions, ProgressEvent, RunStream};
 pub use task_file::{
     parse_consensus_mode, parse_strategy, parse_task_type, task_from_file, task_from_toml,
 };
@@ -87,8 +92,61 @@ impl Converge {
         })
     }
 
+    /// §13: construct `Converge` with an explicit [`ModelProvider`] implementation.
+    pub async fn with_provider(
+        config: Config,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Result<Self, ConvergeError> {
+        let engine = Engine::with_provider(config, provider).await?;
+        Ok(Self {
+            engine: Arc::new(engine),
+        })
+    }
+
+    /// §7.8 / §13 (v0.2): registers a custom validator so enabling its `name()` under
+    /// `[validators].enabled` runs it during candidate and synthesis validation.
+    pub fn register_validator(&self, validator: Arc<dyn Validator>) {
+        self.engine.register_validator(validator);
+    }
+
     pub async fn execute(&self, task: Task) -> Result<ConsensusResult, ConvergeError> {
-        self.engine.execute(task).await
+        self.execute_with_options(task, ExecuteOptions::default())
+            .await
+    }
+
+    /// §13 (v0.2): execute `task` with per-run strategy, consensus, budget, seed, or
+    /// temperature overrides without mutating the loaded config.
+    pub async fn execute_with_options(
+        &self,
+        task: Task,
+        options: ExecuteOptions,
+    ) -> Result<ConsensusResult, ConvergeError> {
+        self.engine.execute_with_options(task, options).await
+    }
+
+    /// §13 (v0.2): execute `task` in the background and stream live [`ProgressEvent`]s
+    /// alongside the final [`ConsensusResult`] handle.
+    pub fn execute_stream(&self, task: Task, options: ExecuteOptions) -> RunStream {
+        let run_id = Uuid::new_v4();
+        let (tx, events) = mpsc::unbounded_channel();
+        if let Ok(mut guard) = self.engine.event_sinks.write() {
+            guard.insert(run_id, tx);
+        }
+        let engine = Arc::clone(&self.engine);
+        let handle = tokio::spawn(async move {
+            let _guard = SinkGuard::new(Arc::clone(&engine.event_sinks), run_id);
+            engine.execute_internal(task, options, Some(run_id)).await
+        });
+        RunStream {
+            run_id,
+            events,
+            handle,
+        }
+    }
+
+    /// §13 (v0.2): returns recorded runs, newest first.
+    pub async fn list_runs(&self, limit: u32) -> Result<Vec<storage::RunSummary>, ConvergeError> {
+        self.engine.list_runs(limit).await
     }
 
     pub fn default_strategy(&self) -> Strategy {
@@ -153,17 +211,48 @@ pub struct Engine {
     provider: Arc<dyn ModelProvider>,
     /// §3.1: seeded and online-updated profiles, keyed by portfolio `id`; empty means cold start.
     profiles: RwLock<BTreeMap<String, ModelProfile>>,
+    /// §7.8 / §13 (v0.2): user-registered custom validators, keyed by `Validator::name`.
+    validators: RwLock<BTreeMap<String, Arc<dyn Validator>>>,
+    /// §13 (v0.2): active `execute_stream` subscribers keyed by `run_id`.
+    event_sinks: EventSinks,
     /// §12.4: the graceful-shutdown flag `Converge::shutdown` raises.
     interrupted: Arc<AtomicBool>,
 }
 
 impl Engine {
+    /// Constructs an engine from explicit components (used by `Engine::new`,
+    /// `Engine::with_provider`, and unit tests).
+    pub(crate) fn from_parts(
+        config: Config,
+        pool: SqlitePool,
+        provider: Arc<dyn ModelProvider>,
+        profiles: BTreeMap<String, ModelProfile>,
+    ) -> Self {
+        Self {
+            config,
+            pool,
+            provider,
+            profiles: RwLock::new(profiles),
+            validators: RwLock::new(BTreeMap::new()),
+            event_sinks: Arc::new(RwLock::new(HashMap::new())),
+            interrupted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// The production construction: the wire provider is built from the portfolio (§8.1) and
     /// storage from `general.database` (§11.3); without a database (§10 rule 20) the run's
     /// records live in memory and nothing is left on disk.
     pub async fn new(config: Config) -> Result<Self, ConvergeError> {
         let provider: Arc<dyn ModelProvider> =
             Arc::new(OpenAiCompatibleProvider::from_models(&config.models)?);
+        Self::with_provider(config, provider).await
+    }
+
+    /// Constructs the engine with a caller-supplied [`ModelProvider`].
+    pub async fn with_provider(
+        config: Config,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Result<Self, ConvergeError> {
         let pool = match &config.general.database {
             Some(path) => storage::open(path).await?,
             None => storage::open_memory().await?,
@@ -172,13 +261,28 @@ impl Engine {
             Some(path) => seeding::load_profiles(path)?,
             None => BTreeMap::new(),
         };
-        Ok(Self {
-            config,
-            pool,
-            provider,
-            profiles: RwLock::new(profiles),
-            interrupted: Arc::new(AtomicBool::new(false)),
-        })
+        Ok(Self::from_parts(config, pool, provider, profiles))
+    }
+
+    /// §7.8 / §13 (v0.2): registers a custom validator on this engine instance.
+    pub fn register_validator(&self, validator: Arc<dyn Validator>) {
+        let mut guard = self
+            .validators
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(validator.name().to_string(), validator);
+    }
+
+    /// §13 (v0.2): returns recorded runs, newest first.
+    pub async fn list_runs(&self, limit: u32) -> Result<Vec<storage::RunSummary>, ConvergeError> {
+        storage::recent_runs(&self.pool, i64::from(limit)).await
+    }
+
+    pub(super) fn validators_snapshot(&self) -> BTreeMap<String, Arc<dyn Validator>> {
+        self.validators
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub(super) fn profiles_snapshot(&self) -> BTreeMap<String, ModelProfile> {
@@ -220,14 +324,58 @@ impl Engine {
     /// below the quorum or no candidate left with a consensus. A quality-gate veto is an
     /// `Ok` result with `QualityGateFailed`.
     pub async fn execute(&self, task: Task) -> Result<ConsensusResult, ConvergeError> {
+        self.execute_with_options(task, ExecuteOptions::default())
+            .await
+    }
+
+    pub async fn execute_with_options(
+        &self,
+        task: Task,
+        options: ExecuteOptions,
+    ) -> Result<ConsensusResult, ConvergeError> {
+        self.execute_internal(task, options, None).await
+    }
+
+    pub(super) async fn execute_internal(
+        &self,
+        mut task: Task,
+        options: ExecuteOptions,
+        preallocated_run_id: Option<Uuid>,
+    ) -> Result<ConsensusResult, ConvergeError> {
+        if let Some(strategy) = options.strategy {
+            task.strategy = strategy;
+        }
+        if let Some(consensus_mode) = options.consensus_mode {
+            task.consensus_mode = consensus_mode;
+        }
+        task.budget = merge_budget_overrides(task.budget.take(), options.budget);
+
+        let seed = options.seed.unwrap_or(self.config.general.seed);
+        let temperature = options
+            .temperature
+            .unwrap_or(self.config.general.temperature);
+        if !(0.0..=2.0).contains(&temperature) {
+            return Err(ConvergeError::Config(format!(
+                "rule 15: temperature must be within 0..=2, got {temperature}"
+            )));
+        }
+
         let rubric = Rubric::resolve(task.task_type, &self.config.consensus)?;
-        let (seed, temperature) = (self.config.general.seed, self.config.general.temperature);
         let profiles = self.profiles_snapshot();
         let models = self.models_for(&task, seed, &profiles);
 
-        let run_id = Uuid::new_v4();
-        let config_snapshot = toml::to_string(&self.config)
-            .map_err(|err| ConvergeError::Config(format!("cannot snapshot the config: {err}")))?;
+        let run_id = preallocated_run_id.unwrap_or_else(Uuid::new_v4);
+        let config_snapshot = if seed == self.config.general.seed
+            && (temperature - self.config.general.temperature).abs() <= f32::EPSILON
+        {
+            toml::to_string(&self.config)
+        } else {
+            let mut patched = self.config.clone();
+            patched.general.seed = seed;
+            patched.general.temperature = temperature;
+            toml::to_string(&patched)
+        }
+        .map_err(|err| ConvergeError::Config(format!("cannot snapshot the config: {err}")))?;
         let rubric_snapshot = serde_json::to_string(&rubric)
             .map_err(|err| ConvergeError::Storage(format!("cannot snapshot the rubric: {err}")))?;
         let all_enabled: Vec<ModelConfig> = self.config.enabled_models().cloned().collect();
@@ -273,6 +421,8 @@ impl Engine {
                 Vec::new(),
                 None,
                 FIRST_ROUND,
+                seed,
+                temperature,
             )
             .await;
         self.record_failure(run_id, outcome).await
@@ -311,8 +461,15 @@ impl Engine {
             .await?
             .ok_or_else(|| ConvergeError::Storage(format!("task {} not found", summary.task_id)))?;
         let round = summary.current_round;
+        let (seed, temperature) = match storage::load_replay_inputs(&self.pool, run_id).await? {
+            Some(inputs) => match Config::parse(&inputs.config_snapshot) {
+                Ok(snapshot) => (snapshot.general.seed, snapshot.general.temperature),
+                Err(_) => (self.config.general.seed, self.config.general.temperature),
+            },
+            None => (self.config.general.seed, self.config.general.temperature),
+        };
         let profiles = self.profiles_snapshot();
-        let models = self.grown_models(&task, run_id, &profiles).await?;
+        let models = self.grown_models(&task, run_id, seed, &profiles).await?;
         let rubric = Rubric::resolve(task.task_type, &self.config.consensus)?;
         // §7.7/§11.4: the resumed loop re-runs the round the checkpoint names, so anything a
         // timeout or a crash left half-written for it is dropped — otherwise the new answers
@@ -339,7 +496,17 @@ impl Engine {
             )
         });
         let outcome = self
-            .drive(run_id, &task, models, candidates, sessions, previous, round)
+            .drive(
+                run_id,
+                &task,
+                models,
+                candidates,
+                sessions,
+                previous,
+                round,
+                seed,
+                temperature,
+            )
             .await;
         self.record_failure(run_id, outcome).await
     }
@@ -364,9 +531,10 @@ impl Engine {
         &self,
         task: &Task,
         run_id: Uuid,
+        seed: u64,
         profiles: &BTreeMap<String, ModelProfile>,
     ) -> Result<Vec<ModelConfig>, ConvergeError> {
-        let mut models = self.models_for(task, self.config.general.seed, profiles);
+        let mut models = self.models_for(task, seed, profiles);
         for event in storage::load_events(&self.pool, run_id).await? {
             if event.kind != "model_added" {
                 continue;
@@ -396,18 +564,31 @@ impl Engine {
         kind: &str,
         payload: serde_json::Value,
     ) -> Result<(), ConvergeError> {
-        let payload = payload.to_string();
+        let timestamp = Utc::now();
+        let payload_text = payload.to_string();
         storage::append_event(
             &self.pool,
             &storage::RunEvent {
                 run_id,
                 round,
                 kind,
-                payload: &payload,
-                created_at: Utc::now(),
+                payload: &payload_text,
+                created_at: timestamp,
             },
         )
-        .await
+        .await?;
+        if let Ok(guard) = self.event_sinks.read() {
+            if let Some(tx) = guard.get(&run_id) {
+                let _ = tx.send(ProgressEvent {
+                    run_id,
+                    round,
+                    kind: kind.to_string(),
+                    payload,
+                    timestamp,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// §11.2: a terminal event. A log row that cannot be written must not replace the outcome —
@@ -739,5 +920,27 @@ impl Engine {
             .enabled_models()
             .find(|model| model.id == id)
             .cloned()
+    }
+}
+
+fn merge_budget_overrides(
+    base: Option<BudgetOverrides>,
+    over: Option<BudgetOverrides>,
+) -> Option<BudgetOverrides> {
+    match (base, over) {
+        (None, None) => None,
+        (Some(b), None) => Some(b),
+        (None, Some(o)) => Some(o),
+        (Some(b), Some(o)) => Some(BudgetOverrides {
+            max_rounds: o.max_rounds.or(b.max_rounds),
+            max_models: o.max_models.or(b.max_models),
+            max_parallel_requests: o.max_parallel_requests.or(b.max_parallel_requests),
+            max_requests: o.max_requests.or(b.max_requests),
+            max_total_tokens: o.max_total_tokens.or(b.max_total_tokens),
+            max_output_tokens: o.max_output_tokens.or(b.max_output_tokens),
+            run_timeout_seconds: o.run_timeout_seconds.or(b.run_timeout_seconds),
+            request_timeout_seconds: o.request_timeout_seconds.or(b.request_timeout_seconds),
+            connect_timeout_seconds: o.connect_timeout_seconds.or(b.connect_timeout_seconds),
+        }),
     }
 }

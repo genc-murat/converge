@@ -149,7 +149,7 @@ fn average_rank(position: usize, count: usize, total: usize) -> f64 {
     (position as f64 + (count as f64 - 1.0) / 2.0) / (total as f64 - 1.0)
 }
 
-pub(crate) fn invalid(message: String) -> ConvergeError {
+pub fn invalid(message: String) -> ConvergeError {
     ConvergeError::Provider(ProviderError::InvalidResponse(message))
 }
 

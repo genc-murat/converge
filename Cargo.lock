@@ -308,11 +308,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "converge-consensus"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "converge-models",
+ "uuid",
+]
+
+[[package]]
 name = "converge-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "converge-consensus",
  "converge-models",
  "converge-providers",
  "proptest",

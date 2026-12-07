@@ -30,6 +30,100 @@ pub fn est_tokens(bytes: u64) -> u64 {
     bytes.div_ceil(3) + 8
 }
 
+/// Pluggable token estimator interface (E4).
+pub trait TokenEstimator: Send + Sync {
+    fn estimate(&self, text: &str) -> u64;
+}
+
+/// Conservative byte-based estimator backed by [`est_tokens`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConservativeByteEstimator;
+
+impl TokenEstimator for ConservativeByteEstimator {
+    fn estimate(&self, text: &str) -> u64 {
+        est_tokens(text.len() as u64)
+    }
+}
+
+/// Deterministic zero-dependency lexical subword estimator suited for English prose,
+/// Turkish text, and source code (no external tokenizer downloads required).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubwordHeuristicEstimator;
+
+impl TokenEstimator for SubwordHeuristicEstimator {
+    fn estimate(&self, text: &str) -> u64 {
+        estimate_text_tokens(text)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenClass {
+    AsciiAlpha,
+    AsciiDigit,
+    NonAscii,
+    Whitespace,
+    Punctuation,
+}
+
+fn classify_char(ch: char) -> TokenClass {
+    if ch.is_ascii_alphabetic() || ch == '_' {
+        TokenClass::AsciiAlpha
+    } else if ch.is_ascii_digit() {
+        TokenClass::AsciiDigit
+    } else if ch.is_whitespace() {
+        TokenClass::Whitespace
+    } else if !ch.is_ascii() {
+        TokenClass::NonAscii
+    } else {
+        TokenClass::Punctuation
+    }
+}
+
+fn flush_run(class: TokenClass, count: usize) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    let count = count as u64;
+    match class {
+        TokenClass::AsciiAlpha => count.div_ceil(4),
+        TokenClass::AsciiDigit => count.div_ceil(3),
+        TokenClass::NonAscii => count.div_ceil(2),
+        TokenClass::Whitespace => {
+            if count <= 1 {
+                0
+            } else {
+                count.div_ceil(4)
+            }
+        }
+        TokenClass::Punctuation => count,
+    }
+}
+
+/// Lexical subword token estimate plus `+ 8` message framing overhead.
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    let mut total: u64 = 0;
+    let mut current: Option<(TokenClass, usize)> = None;
+    for ch in text.chars() {
+        let class = classify_char(ch);
+        match current {
+            Some((prev, count)) if prev == class && class != TokenClass::Punctuation => {
+                current = Some((prev, count + 1));
+            }
+            Some((prev, count)) => {
+                total += flush_run(prev, count);
+                current = Some((class, 1));
+            }
+            None => {
+                current = Some((class, 1));
+            }
+        }
+    }
+    if let Some((class, count)) = current {
+        total += flush_run(class, count);
+    }
+    total + 8
+}
+
 /// §7.2: what the run's recorded requests add up to. `execute` reads it back from
 /// `llm_requests` between phases and `replay` from the same rows, so the ceiling is one
 /// rule for both (§11.5).
@@ -224,5 +318,26 @@ mod tests {
         assert_eq!(est_tokens(3), 9);
         assert_eq!(est_tokens(6), 10, "six bytes are two tokens, not three");
         assert_eq!(est_tokens(7), 11, "and a partial byte still rounds up");
+    }
+
+    #[test]
+    fn e4_subword_estimator_tracks_lexical_classes_and_is_monotone() {
+        let byte_est = ConservativeByteEstimator;
+        let subword = SubwordHeuristicEstimator;
+
+        assert_eq!(byte_est.estimate(""), 8);
+        assert_eq!(subword.estimate(""), 8);
+        assert_eq!(byte_est.estimate("hello!"), est_tokens(6));
+
+        let english_short = "Write a concise summary.";
+        let english_long = "Write a concise summary with detailed edge-case coverage and tests.";
+        assert!(subword.estimate(english_long) > subword.estimate(english_short));
+
+        let turkish = "Türkçe öğretmenleri öğrencilerine çözümler önerdi.";
+        assert!(subword.estimate(turkish) > 8);
+
+        let rust_code = "pub fn add_pair(left: u64, right: u64) -> u64 { left + right }";
+        assert!(subword.estimate(rust_code) > 8);
+        assert!(subword.estimate(rust_code) < byte_est.estimate(rust_code) * 2);
     }
 }

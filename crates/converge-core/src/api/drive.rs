@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use converge_models::{
     Candidate, ConsensusResult, ConvergeError, ExecutionBudget, ModelConfig, ModelProfile,
     QualityField, ReviewSession, RunState, RunStatus, Strategy, Task, ValidationState,
@@ -32,6 +31,8 @@ impl Engine {
         mut sessions: Vec<ReviewSession>,
         mut previous: Option<RoundState>,
         mut round: u8,
+        seed: u64,
+        temperature: f32,
     ) -> Result<ConsensusResult, ConvergeError> {
         self.config.validate_for(task.strategy)?;
         let budget = self.config.resolve_budget(task.budget.as_ref(), None)?;
@@ -48,7 +49,7 @@ impl Engine {
                 break;
             }
             let mut active = self
-                .run_generation_phase(run_id, round, task, &models, &budget)
+                .run_generation_phase(run_id, round, task, &models, &budget, seed, temperature)
                 .await?;
             self.stop_if_done(run_id, round, deadline).await?;
 
@@ -103,6 +104,8 @@ impl Engine {
                     previous.as_ref(),
                     &rubric,
                     &budget,
+                    seed,
+                    temperature,
                 )
                 .await?;
             sessions.extend(round_sessions.iter().cloned());
@@ -145,6 +148,8 @@ impl Engine {
                     previous.as_ref(),
                     &rubric,
                     &budget,
+                    seed,
+                    temperature,
                     &mut state,
                 )
                 .await?;
@@ -180,15 +185,11 @@ impl Engine {
             );
             stopped = termination.is_some() || critical.is_some();
             if let Some(model) = growth {
-                storage::append_event(
-                    &self.pool,
-                    &storage::RunEvent {
-                        run_id,
-                        round: Some(round),
-                        kind: "model_added",
-                        payload: &format!(r#"{{"model_id":"{}"}}"#, model.id),
-                        created_at: Utc::now(),
-                    },
+                self.event(
+                    run_id,
+                    Some(round),
+                    "model_added",
+                    serde_json::json!({ "model_id": model.id }),
                 )
                 .await?;
                 models.push(model);
@@ -218,6 +219,8 @@ impl Engine {
                 task,
                 models: &models,
                 budget: &budget,
+                seed,
+                temperature,
             },
             &mut candidates,
             &mut sessions,
@@ -308,6 +311,7 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_generation_phase(
         &self,
         run_id: Uuid,
@@ -315,6 +319,8 @@ impl Engine {
         task: &Task,
         models: &[ModelConfig],
         budget: &ExecutionBudget,
+        seed: u64,
+        temperature: f32,
     ) -> Result<Vec<Candidate>, ConvergeError> {
         let generation = Instant::now();
         let active = orchestration::GenerationRound {
@@ -322,9 +328,9 @@ impl Engine {
             round,
             task,
             models,
-            temperature: self.config.general.temperature,
+            temperature,
             max_output_tokens: budget.max_output_tokens,
-            seed: self.config.general.seed,
+            seed,
             min_successful_generations: if task.strategy == Strategy::SingleBest {
                 1
             } else {
@@ -402,6 +408,8 @@ impl Engine {
         previous: Option<&RoundState>,
         rubric: &Rubric,
         budget: &ExecutionBudget,
+        seed: u64,
+        temperature: f32,
     ) -> Result<Vec<ReviewSession>, ConvergeError> {
         let reviewing = Instant::now();
         let round_sessions = self
@@ -416,6 +424,8 @@ impl Engine {
                 max_output_tokens: budget.max_output_tokens,
                 keep: None,
                 budget,
+                seed,
+                temperature,
             })
             .await?;
         self.event(
@@ -445,6 +455,8 @@ impl Engine {
         previous: Option<&RoundState>,
         rubric: &Rubric,
         budget: &ExecutionBudget,
+        seed: u64,
+        temperature: f32,
         state: &mut RoundState,
     ) -> Result<bool, ConvergeError> {
         if !revision::required(
@@ -464,6 +476,8 @@ impl Engine {
                 models,
                 state,
                 budget,
+                seed,
+                temperature,
             })
             .await?;
         if replacements.is_empty() {
@@ -508,6 +522,8 @@ impl Engine {
                         max_output_tokens: budget.max_output_tokens,
                         keep: Some(&revised),
                         budget,
+                        seed,
+                        temperature,
                     })
                     .await?,
                 );

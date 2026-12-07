@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/converge-models",
     "crates/converge-providers",
+    "crates/converge-consensus",
     "crates/converge-core",
     "crates/converge-cli",
     "bench/phase0",
@@ -18,6 +19,7 @@ publish = false
 [workspace.dependencies]
 converge-models = { path = "crates/converge-models" }
 converge-providers = { path = "crates/converge-providers" }
+converge-consensus = { path = "crates/converge-consensus" }
 converge-core = { path = "crates/converge-core" }
 converge-bench-phase0 = { path = "bench/phase0" }
 

@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-libraries=(crates/converge-models crates/converge-providers crates/converge-core)
+libraries=(crates/converge-models crates/converge-providers crates/converge-consensus crates/converge-core)
 
 files=$(find "${libraries[@]}" -name '*.rs')
 if [[ -z $files ]]; then
