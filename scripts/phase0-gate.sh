@@ -24,8 +24,16 @@ fi
 
 converge=(cargo run -q -p converge-cli -- benchmark)
 
+families=${FAMILIES:-$(python3 -c '
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    data = tomllib.load(f)
+fams = data.get("phase0", {}).get("task_families", ["code"])
+print(",".join(fams))
+' "$gate_config" 2>/dev/null || echo "code")}
+
 # Step 3: n_eff and the φ matrix from the ballots of step 1.
-if ! "${converge[@]}" matrix --results "$results" --families code,generation \
+if ! "${converge[@]}" matrix --results "$results" --families "$families" \
     --output "$results/matrix.json"; then
     echo "error: step 3 (matrix) failed; the gate was not evaluated" >&2
     exit 2

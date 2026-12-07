@@ -8,7 +8,7 @@ Bağlayıcı karar kaydı `TASKS.md` §"Phase 0 — bağlayıcı karar kaydı"nd
 
 | Ne | Neden | Durum |
 |---|---|---|
-| `datasets/phase0.jsonl` | Adım 1–2 aynı dosyayı okur; aile başına ≥ `min_tasks_effective` görev | `PR-01` hazır: 50 `code` + 50 `generation`, pilot `--tasks 50` exit 0; ana koşu için aile başına `min_tasks` altında |
+| `datasets/phase0.jsonl` | Adım 1–2 aynı dosyayı okur; aile başına ≥ `min_tasks_effective` görev | `PR-01` hazır: 50 `code` + 50 `generation`; `converge benchmark import` ile MultiPL-E (`humaneval-rs`, `mbpp-rs`) veya genel Rust JSONL kaynaklarından `360+` görevlik `code` kümesine büyütülebilir |
 | Gerçek provider + scorer | `--provider mock` yalnız akışı doğrular; mock koşu kural [4] ile geçersizdir (§15.1.11/4) | `--provider openai-compatible` + `--portfolio` bağlı (aşağıdaki §"Gerçek koşu"); kör hakem (`PR-02`) ve container `code` skorlayıcısı (`PR-03`) hazır. Bu makinede Docker çalışıyor (29.10.1), sabitlenmiş imaj (`rust:1.85-slim@sha256:9f841bbe…`) çekili ve container `code` skorlayıcısı tek bir `code` göreviyle doğrulandı: referans cevap 1.0, derlenmeyen cevap 0.0 (imajın kökü read-only olduğu için rustc'nin ara dosyalarına writable `/tmp` tmpfs'i eklendi). Eksik olan gerçek endpoint ve gerçek kör hakem; bu yüzden gerçek ölçüm henüz hiç koşmadı. Akış (0 → 0b → 1–2 → 3–5) mock provider ve mock skorlayıcıyla uçtan uca doğrulandı; kapı beklendiği gibi `insufficient_evidence` (exit 11, gerekçeler [4] ve [7]) verdi |
 | `phase0.gate.toml` | Eşikler koşudan **önce** commit'li olmalı; hash `gate_config_hash` olur | commit'e hazır; `blind_judge_model` yer tutucu, **dondurmadan önce** gerçek modelle değiştirilir |
 
@@ -82,15 +82,40 @@ olmasını ister (§15.1.11/3); `--gate` verilmezse hash `null` kalır ve kapı 
 ## 3–5. Matris, karar ve rapor — tek komut
 
 ```bash
-PILOT=./results/phase0-pilot/pilot-generation.json bash scripts/phase0-gate.sh
+PILOT=./results/phase0-pilot-v2-eq/pilot-code.json bash scripts/phase0-gate.sh
 ```
 
 Script `matrix` (adım 3), `gate` (adım 4) ve `--report`'u (adım 5) sırayla koşar;
 göreli yollar repo köküne göredir (script kendi dizininden köke geçer), `RESULTS`/
-`EQ_RESULTS`/`GATE_CONFIG` ile değiştirilebilir. `PILOT` **zorunludur**: `--pilot`
-§15.1.9 tablosunda yazmıyor ama `gate.json.power` bloğunu (`σ̂_d`, `π̂_d`) ve [7]'nin
-yeniden hesabını besler — dondurulan N'i üreten dosya verilmezse kapı geçersiz sayılır.
-Adım 4 ve 5 aynı koşudur: `gate` `gate.json` **ve** `phase0-report.md`'yi birlikte yazar.
+`EQ_RESULTS`/`GATE_CONFIG`/`FAMILIES` ile değiştirilebilir (varsayılan aileler
+`$GATE_CONFIG` içindeki `task_families` alanından okunur; mevcut dondurulmuş kapıda
+`["code"]`, `target_delta_pp = 5.0`, `min_tasks = 360`). `PILOT` **zorunludur**:
+`--pilot` §15.1.9 tablosunda yazmıyor ama `gate.json.power` bloğunu (`σ̂_d`, `π̂_d`)
+ve [7]'nin yeniden hesabını besler — dondurulan N'i üreten dosya verilmezse kapı
+geçersiz sayılır. Adım 4 ve 5 aynı koşudur: `gate` `gate.json` **ve**
+`phase0-report.md`'yi birlikte yazar.
+
+## Dış benchmark içe aktarma (`converge benchmark import`)
+
+`phase0.gate.toml` güncel hâliyle `code` ailesine odaklanır (`target_delta_pp = 5.0`,
+`min_tasks = 360`). Mevcut 50 `code` görevini MultiPL-E (`humaneval-rs`, `mbpp-rs`) veya
+genel Rust JSONL kaynaklarından 360+ göreve tamamlamak için:
+
+```bash
+cargo run -q -p converge-cli -- benchmark import \
+  --input ./external-humaneval-rs.jsonl \
+  --output ./datasets/phase0.jsonl \
+  --id-prefix humaneval- \
+  --append \
+  --limit 310 \
+  --emit-mutants ./bench/phase0/tests/mutants.json
+```
+
+`import` çıktıyı diske yazmadan önce §15.1.12 (`dataset::validate`) kurallarından
+geçirir; `--append` yinelenen `task_id`'leri atlar. `--emit-mutants` yeni eklenen
+görevler için başlangıç `todo!()` mutant girdileri üretir (bunların gerçek `off`/`edge`
+mutantlarıyla doldurulup `python3 scripts/check-phase0-mutants.py` ile doğrulanması
+gerekir).
 
 ## Gerçek koşu — portföy dosyası
 

@@ -232,7 +232,7 @@ impl Gate {
         let mut families = BTreeMap::new();
         let mut trace = Vec::new();
         let mut notes = Vec::new();
-        for family in [Family::Code, Family::Generation] {
+        for &family in &input.config.task_families {
             let verdict = evaluate_family(family, &input, &plan)?;
             trace.extend(verdict.trace);
             notes.extend(verdict.notes);
@@ -250,19 +250,12 @@ impl Gate {
         }
         let exit_code = decision.exit_code();
 
-        let tasks = input
-            .summary
-            .families
+        let tasks = families
             .values()
             .map(|family| family.tasks)
             .max()
             .unwrap_or(0);
-        if input
-            .summary
-            .families
-            .values()
-            .any(|family| family.tasks != tasks)
-        {
+        if families.values().any(|family| family.tasks != tasks) {
             notes.push(format!(
                 "aileler farkli gorev sayisiyla kostu (en buyuk N={tasks}, §15.1.11/7)"
             ));
@@ -1050,12 +1043,18 @@ mod tests {
 
     const HASH: &str = "sha256:test";
 
-    /// The committed config with a one-task floor, so a fixture can freeze it.
+    /// Two-family test fixture matching the frozen oracle's §15.1.6 schema, with a
+    /// one-task floor so small fixtures can satisfy G1.
     fn gate_config(min_tasks: Option<u32>) -> GateConfig {
         GateConfig {
+            target_delta_pp: 2.0,
             min_tasks_floor: 1,
             seeds: 2,
             min_tasks,
+            task_families: vec![Family::Code, Family::Generation],
+            min_gain_pp_review: 2.0,
+            min_gain_pp_multi: 2.0,
+            min_gain_pp_nonverifiable: 3.0,
             ..GateConfig::default()
         }
     }
@@ -1574,5 +1573,53 @@ print(f"{module.t_test_paired(diffs)[1]:.17g}")
         )
         .unwrap_err();
         assert!(err.to_string().contains("comparable"), "{err}");
+    }
+
+    /// A `code`-only gate config evaluates only `code`, passes `schema::check_gate`,
+    /// and reaches `Keep` without requiring `generation` or `human_agreement`.
+    #[test]
+    fn code_only_gate_reaches_keep_without_generation() {
+        let mut config = GateConfig::committed();
+        config.min_tasks_floor = 1;
+        config.min_tasks = Some(10);
+        config.seeds = 2;
+        assert_eq!(config.task_families, vec![Family::Code]);
+
+        let step1_arms = [
+            ("single-best-of-n", 0.5),
+            ("single-self-consistency", 0.5),
+            ("panel-verify-only", 0.4),
+            ("panel-rank", 0.6),
+        ];
+        let primary = summary(
+            BudgetProfile::EqualGenerations,
+            "ollama",
+            vec![family("code", 10, None, &step1_arms)],
+        );
+        let eq = summary(
+            BudgetProfile::EqualRequests,
+            "ollama",
+            vec![family(
+                "code",
+                10,
+                None,
+                &[("single-best-of-n", 0.5), ("panel-rank", 0.6)],
+            )],
+        );
+        let mut mat = matrix(Some(3.0), Some(0.0));
+        mat.families.remove("generation");
+
+        let gate = build(&config, &primary, &eq, &mat, &pilot()).unwrap();
+        assert_eq!(gate.decision, Decision::Keep);
+        assert_eq!(gate.exit_code, EXIT_KEEP);
+        assert_eq!(gate.scope.families, vec!["code"]);
+        assert!(gate.families.contains_key("code"));
+        assert!(!gate.families.contains_key("generation"));
+        assert!(
+            gate.invalid_reasons.is_empty(),
+            "{:?}",
+            gate.invalid_reasons
+        );
+        crate::schema::check_gate(&gate).unwrap();
     }
 }

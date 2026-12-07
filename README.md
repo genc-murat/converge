@@ -21,7 +21,7 @@ Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 | Kayıt: 8 modüler SQLite tablosu, WAL, checkpoint, `model_id` yönlendirmeli idempotency, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
 | Sağlayıcı | çalışma zamanında `openai-compatible` (`http://` ve `https://`, `reqwest` + `rustls`); `model_id` anahtarlamasıyla aynı upstream `model_name` birden fazla endpoint'te tanımlanabilir; config doğrulaması `"ollama"` adını da tanır (yerel Ollama modelleri `openai-compatible` `/v1` üzerinden bağlanır) |
 | Doğrulama | `Validator` trait'i (`register_validator`), built-in `code-compile` ve `code-test`, `sandbox = "none"` (host) veya `"container"` (Docker) |
-| Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | repoda; 50 görev × 3 seed Ollama+Docker `equal-generations` ve `equal-requests` pilot v2 ölçümü tamamlandı (`insufficient_evidence`, exit 11: `tasks=50 < min_tasks=4650`) |
+| Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | repoda; kapı `code` ailesi + `5.0 pp` MDE (`min_tasks = 360`, `sha256:96b56a33…`) olarak donduruldu ve `converge benchmark import` eklendi; 50 görevlik pilot v2 ölçümü tamamlandı, 360 görevlik tam koşu bekleniyor |
 
 Workspace 5 kütüphane/uygulama crate'inden oluşur: konsensüs algoritmaları `converge-consensus` crate'ine ayrılmıştır; orkestrasyon, değerlendirme, storage, bütçe (`TokenEstimator`) ve validator'lar `converge-core` altındadır.
 

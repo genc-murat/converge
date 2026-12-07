@@ -18,6 +18,7 @@ pub mod cli;
 pub mod code;
 pub mod dataset;
 pub mod gate;
+pub mod import;
 pub mod judge;
 pub mod matrix;
 pub mod portfolio;
@@ -71,6 +72,33 @@ pub async fn execute(args: BenchmarkArgs) -> u8 {
         Some(BenchmarkCommand::Run(run)) => run_arms(run).await,
         Some(BenchmarkCommand::Matrix(args)) => matrix_report(args),
         Some(BenchmarkCommand::Gate(args)) => gate_command(args),
+        Some(BenchmarkCommand::Import(args)) => import_command(args),
+    }
+}
+
+fn import_command(args: import::ImportArgs) -> u8 {
+    match import::run(&args) {
+        Ok(report) => {
+            println!(
+                "imported {} task(s) ({} skipped duplicate(s), total {} row(s)) -> {}",
+                report.imported,
+                report.skipped_duplicates,
+                report.total_rows,
+                args.output.display()
+            );
+            if let Some(mutants_path) = &args.emit_mutants {
+                println!(
+                    "updated mutants manifest ({} new entry/entries) -> {}",
+                    report.mutants_added,
+                    mutants_path.display()
+                );
+            }
+            EXIT_OK
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            EXIT_INVALID
+        }
     }
 }
 
@@ -84,8 +112,24 @@ async fn run_arms(run: RunArgs) -> u8 {
         return EXIT_INVALID;
     }
 
+    // Load the gate config before `dataset::load` so `task_families` can act as the
+    // default `--families` filter when the caller omits `--families`.
+    let (gate_config, gate_config_hash) = match run.gate.as_deref() {
+        Some(path) => {
+            let hash = match sha256_file(path) {
+                Ok(hash) => hash,
+                Err(err) => return fail(EXIT_INVALID, err),
+            };
+            match GateConfig::load(path) {
+                Ok(config) => (config, Some(hash)),
+                Err(err) => return fail(EXIT_INVALID, err),
+            }
+        }
+        None => (GateConfig::default(), None),
+    };
+
     let families = if run.families.is_empty() {
-        vec![Family::Code, Family::Generation]
+        gate_config.task_families.clone()
     } else {
         run.families.clone()
     };
@@ -144,24 +188,6 @@ async fn run_arms(run: RunArgs) -> u8 {
             Ok(protocol) => protocol,
             Err(err) => return fail(EXIT_INVALID, err),
         };
-
-    // The hash pins the thresholds the run used (§15.1.11/3); without a gate
-    // config the run still measures, but summary.json records that it cannot be gated.
-    // The plan is sized from the same file, so thresholds and `min_tasks` cannot drift
-    // apart (§15.1.6); the fallback is the committed file itself, embedded in `power`.
-    let (gate_config, gate_config_hash) = match run.gate.as_deref() {
-        Some(path) => {
-            let hash = match sha256_file(path) {
-                Ok(hash) => hash,
-                Err(err) => return fail(EXIT_INVALID, err),
-            };
-            match GateConfig::load(path) {
-                Ok(config) => (config, Some(hash)),
-                Err(err) => return fail(EXIT_INVALID, err),
-            }
-        }
-        None => (GateConfig::default(), None),
-    };
 
     println!("dataset: {}", dataset_path.display());
     println!("tasks: {}", selection.tasks.len());
@@ -582,7 +608,18 @@ fn matrix_report(args: cli::MatrixArgs) -> u8 {
         Err(err) => return fail(EXIT_INVALID, err),
     };
     let families = if args.families.is_empty() {
-        vec![Family::Code, Family::Generation]
+        let present: Vec<Family> = [Family::Code, Family::Generation]
+            .into_iter()
+            .filter(|family| {
+                let key = family.to_string();
+                records.iter().any(|record| record.family == key)
+            })
+            .collect();
+        if present.is_empty() {
+            GateConfig::default().task_families
+        } else {
+            present
+        }
     } else {
         args.families
     };

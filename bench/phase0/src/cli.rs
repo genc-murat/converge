@@ -113,6 +113,8 @@ pub enum BenchmarkCommand {
     Matrix(MatrixArgs),
     /// Evaluate the Phase 0 gate; exit codes 0/10/11 are its own (§15.1.9).
     Gate(GateArgs),
+    /// Import external Rust code tasks (MultiPL-E or generic JSONL) into Phase 0 JSONL.
+    Import(crate::import::ImportArgs),
 }
 
 /// Step 0, 1, 2 and 6 of §15.1.9.

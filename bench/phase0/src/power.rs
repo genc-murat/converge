@@ -253,13 +253,36 @@ mod tests {
         GateConfig::load(&path).unwrap()
     }
 
+    /// Reference 2.0 pp / two-family config used to cross-check §14.1 test 52 and the
+    /// frozen Python oracle (`oracle/gate_proto.py`).
+    fn spec_2pp_config() -> GateConfig {
+        GateConfig {
+            target_delta_pp: 2.0,
+            task_families: vec![Family::Code, Family::Generation],
+            min_gain_pp_review: 2.0,
+            min_gain_pp_multi: 2.0,
+            min_gain_pp_nonverifiable: 3.0,
+            ..committed()
+        }
+    }
+
     #[test]
     fn the_committed_file_is_the_only_source_of_the_defaults() {
         let config = committed();
         assert_eq!(config, GateConfig::default());
-        assert_eq!(config.target_delta_pp, 2.0);
+        assert_eq!(config.target_delta_pp, 5.0);
+        assert_eq!(config.min_tasks, Some(360));
         assert_eq!(config.min_tasks_floor, 150);
-        assert_eq!(config.task_families, vec![Family::Code, Family::Generation]);
+        assert_eq!(config.task_families, vec![Family::Code]);
+    }
+
+    #[test]
+    fn committed_code_gate_sizes_min_tasks_to_360_from_equal_requests_pilot() {
+        let config = committed();
+        let plan = config.plan(0.33671751485073675).unwrap();
+        assert_eq!(plan.min_tasks_computed, 356);
+        assert_eq!(plan.min_tasks_rounded, 360);
+        assert_eq!(plan.min_tasks_effective, 360);
     }
 
     #[test]
@@ -283,7 +306,7 @@ mod tests {
     /// §14.1 test 52: `--dry-run` with σ̂_d = 0.15 / 0.20 / 0.10.
     #[test]
     fn test52_sigma_sizes_min_tasks() {
-        let config = committed();
+        let config = spec_2pp_config();
         for (sigma, computed, effective) in [(0.15, 442, 450), (0.20, 785, 790), (0.10, 197, 200)] {
             let plan = config.plan(sigma).unwrap();
             assert_eq!(plan.min_tasks_computed, computed, "σ̂_d = {sigma}");
@@ -305,7 +328,7 @@ mod tests {
     /// §14.1 test 52: 2.5pp clears `code` and fails `generation`.
     #[test]
     fn test52_family_thresholds_override_for_generation() {
-        let config = committed();
+        let config = spec_2pp_config();
         let delta = 2.5;
         assert!(delta >= config.threshold_pp(Family::Code, Rule::Review));
         assert!(delta >= config.threshold_pp(Family::Code, Rule::Multi));
@@ -317,7 +340,7 @@ mod tests {
     /// it doubles the raw count (ceil(2·441.5) = 883), not the rounded 442.
     #[test]
     fn design_effect_scales_the_required_tasks() {
-        let config = committed();
+        let config = spec_2pp_config();
         let doubled = GateConfig {
             design_effect: 2.0,
             ..config.clone()
@@ -332,8 +355,8 @@ mod tests {
     #[test]
     fn target_delta_must_equal_the_smallest_threshold() {
         let config = GateConfig {
-            target_delta_pp: 5.0,
-            ..GateConfig::default()
+            target_delta_pp: 9.0,
+            ..spec_2pp_config()
         };
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("smallest threshold (2)"), "{err}");
@@ -356,7 +379,7 @@ mod tests {
             eprintln!("python3 not available: oracle cross-check skipped");
             return;
         }
-        let config = committed();
+        let config = spec_2pp_config();
         let script = r#"
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location('oracle', sys.argv[1])

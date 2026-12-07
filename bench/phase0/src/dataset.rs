@@ -10,13 +10,13 @@ use std::fmt;
 use std::path::Path;
 
 use clap::ValueEnum;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// §4.9 `max_data_chars`: a longer prompt cannot be sent to a model.
 const MAX_PROMPT_CHARS: usize = 120_000;
 
 /// The two families of §15.1.3; G1–G5 run per family (§15.1.7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Family {
     Code,
@@ -33,7 +33,7 @@ impl fmt::Display for Family {
 }
 
 /// Task types the dataset may carry: a subset of §7.1 `TaskType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DatasetTaskType {
     Code,
@@ -42,7 +42,7 @@ pub enum DatasetTaskType {
 }
 
 /// One dataset row. Unknown fields are rejected (rule 1).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Phase0Task {
     pub task_id: String,
@@ -58,7 +58,7 @@ pub struct Phase0Task {
 }
 
 /// Where execution verification lives for `family = "code"`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodeBlock {
     pub target: String,
@@ -66,7 +66,7 @@ pub struct CodeBlock {
     pub tests: Vec<CodeFile>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodeFile {
     pub path: String,

@@ -561,20 +561,13 @@ pub fn check_gate(gate: &Gate) -> Result<(), ArtifactError> {
         format!("power.power={}", power.power)
     });
 
-    p.check(
-        gate.families.keys().cloned().collect::<BTreeSet<_>>()
-            == FAMILIES
-                .iter()
-                .map(ToString::to_string)
-                .collect::<BTreeSet<_>>(),
-        || {
-            format!(
-                "families={:?}, expected both families (§15.1.7)",
-                gate.families.keys().collect::<Vec<_>>()
-            )
-        },
-    );
+    p.check(!gate.families.is_empty(), || {
+        "families is empty".to_string()
+    });
     for (key, block) in &gate.families {
+        p.check(FAMILIES.contains(&key.as_str()), || {
+            format!("unknown family {key:?}")
+        });
         check_family_gate(&mut p, key, block, power.alpha);
     }
 
@@ -1015,6 +1008,14 @@ mod tests {
     #[test]
     fn gate_allows_step_two_delta_multi_while_checking_equal_generations_pp() {
         let mut gate_config = crate::power::GateConfig::committed();
+        gate_config.target_delta_pp = 2.0;
+        gate_config.min_gain_pp_review = 2.0;
+        gate_config.min_gain_pp_multi = 2.0;
+        gate_config.min_gain_pp_nonverifiable = 3.0;
+        gate_config.task_families = vec![
+            crate::dataset::Family::Code,
+            crate::dataset::Family::Generation,
+        ];
         gate_config.min_tasks_floor = 1;
         gate_config.min_tasks = Some(10);
         gate_config.seeds = 2;

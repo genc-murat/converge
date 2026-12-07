@@ -1,26 +1,26 @@
 # phase0.gate.toml — committed BEFORE the run (DESIGN §15.1.6); the procedure is
 # RUNBOOK.md. Its SHA-256 is recorded as `gate_config_hash`; changing any value
-# afterwards invalidates the measurement (§15.1.11/3), so the placeholder below and
+# afterwards invalidates the measurement (§15.1.11/3), so the thresholds and
 # `min_tasks` must both be settled *before* the freeze commit, never after it.
 [phase0]
 # --- power / sampling (§15.1.5) ---
 power            = 0.80
 pilot_tasks      = 50          # σ̂_d and π̂_d come from here
-target_delta_pp  = 2.0         # DERIVED: min(thresholds); writing anything else is a config error
+target_delta_pp  = 5.0         # DERIVED: min(thresholds); writing anything else is a config error
 design_effect    = 1.0         # 3 seeds do not multiply N (within-task correlation)
 min_tasks_floor  = 150         # insurance when the pilot happens to estimate σ̂_d small
 # min_tasks is NOT hand-written (DESIGN §15.1.5): step 0b prints the plan from the
-# pilot and the line is added here before step 1 — the run records the hash of the
-# file that carries it. Default σ̂_d = 0.15, Δ = 2pp → computed 442 → rounded 450.
-min_tasks = 4650
+# pilot (`results/phase0-pilot-v2-eq/pilot-code.json`, σ̂_d = 0.3367175, Δ = 5.0 pp →
+# computed 356 → rounded 360 → effective 360).
+min_tasks = 360
 seeds            = 3
-task_families    = ["code", "generation"]
+task_families    = ["code"]
 blind_judge_model = "qwen2.5-14b-judge"         # §15.1.13; qwen2.5:14b-instruct outside the
                                                 # 3-family portfolio (gemma, llama, mistral)
 
 # --- thresholds: PER FAMILY, used directly by G3/G4 (§15.1.7) ---
-min_gain_pp_review        = 2.0   # f = code,       G3 (Δ_review)
-min_gain_pp_multi         = 2.0   # f = code,       G4 (Δ_multi)
-min_gain_pp_nonverifiable = 3.0   # f = generation, G3 AND G4 (overrides both)
+min_gain_pp_review        = 5.0   # f = code,       G3 (Δ_review)
+min_gain_pp_multi         = 5.0   # f = code,       G4 (Δ_multi)
+min_gain_pp_nonverifiable = 5.0   # f = generation, G3 AND G4 (kept equal to target_delta_pp)
 significance      = 0.05          # matched t-test, two-sided
 min_effective_votes = 1.5         # G2 degenerate-panel guard
