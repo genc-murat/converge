@@ -9,7 +9,7 @@ Normatif tasarım [`DESIGN.md`](DESIGN.md) (v1.3.26), görev listesi [`TASKS.md`
 işletim adımları [`RUNBOOK.md`](RUNBOOK.md), profil tohumlama
 [`PROFILE-SEEDING.md`](PROFILE-SEEDING.md). Bu README yalnızca giriş ve kullanımdır.
 
-## Durum (v0.1.0 MVP)
+## Durum (v0.2.0)
 
 Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 
@@ -17,11 +17,11 @@ Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 |---|---|
 | `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır (`--strategy`, `--consensus`, `--progress` ile) |
 | Tur döngüsü: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, kalite kapısı, revision/re-eval, sentez, fallback | çalışır |
-| Public API | `execute`, `execute_with_options`, `execute_stream` (`RunStream` / `ProgressEvent`), `list_runs`, `register_validator`, `with_provider`, `replay`, `resume`, `cancel` |
+| Public API | `execute`, `execute_with_options`, `execute_stream` (`RunStream` / `ProgressEvent`), `list_runs`, `register_validator`, `set_token_estimator`, `with_provider`, `compare_strategies`, `replay`, `resume`, `cancel` |
 | Kayıt: 8 modüler SQLite tablosu, WAL, checkpoint, `model_id` yönlendirmeli idempotency, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
 | Sağlayıcı | çalışma zamanında `openai-compatible` (`http://` ve `https://`, `reqwest` + `rustls`); `model_id` anahtarlamasıyla aynı upstream `model_name` birden fazla endpoint'te tanımlanabilir; config doğrulaması `"ollama"` adını da tanır (yerel Ollama modelleri `openai-compatible` `/v1` üzerinden bağlanır) |
 | Doğrulama | `Validator` trait'i (`register_validator`), built-in `code-compile` ve `code-test`, `sandbox = "none"` (host) veya `"container"` (Docker) |
-| Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | repoda; gerçek endpoint/Docker olmadan ölçüm üretmez |
+| Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | repoda; 50 görev × 3 seed Ollama+Docker `equal-generations` ve `equal-requests` pilot v2 ölçümü tamamlandı (`insufficient_evidence`, exit 11: `tasks=50 < min_tasks=4650`) |
 
 Workspace 5 kütüphane/uygulama crate'inden oluşur: konsensüs algoritmaları `converge-consensus` crate'ine ayrılmıştır; orkestrasyon, değerlendirme, storage, bütçe (`TokenEstimator`) ve validator'lar `converge-core` altındadır.
 

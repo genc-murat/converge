@@ -34,8 +34,9 @@ impl Engine {
         seed: u64,
         temperature: f32,
     ) -> Result<ConsensusResult, ConvergeError> {
-        self.config.validate_for(task.strategy)?;
         let budget = self.config.resolve_budget(task.budget.as_ref(), None)?;
+        self.config
+            .validate_for_run(task.strategy, task.consensus_mode, &budget)?;
         // §3.6: one wall clock for the whole run, read between the phases.
         let deadline = Instant::now() + Duration::from_secs(budget.run_timeout_seconds);
         let rubric = Rubric::resolve(task.task_type, &self.config.consensus)?;

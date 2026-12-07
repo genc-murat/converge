@@ -461,10 +461,25 @@ impl Converge {
                         temperature: None,
                     };
                     let started = Instant::now();
-                    let record = match self.execute_with_options(task, exec_opts).await {
-                        Ok(result) => {
+                    let record = match self.execute_with_options(task.clone(), exec_opts).await {
+                        Ok(mut result) => {
                             let latency_ms =
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            if arm == ComparisonArm::MajorityVote {
+                                let candidates = self.run_candidates(result.run_id).await?;
+                                let families = self.model_families();
+                                let validators = self.enabled_validators();
+                                if let Some((winner, _, _)) =
+                                    converge_consensus::agreement::majority_winner(
+                                        &candidates,
+                                        task.task_type,
+                                        validators,
+                                        &families,
+                                    )
+                                {
+                                    result.answer = winner.content.clone();
+                                }
+                            }
                             let (input_tokens, output_tokens) =
                                 self.run_tokens(result.run_id).await?;
                             DatasetRecord::from_result(

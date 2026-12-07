@@ -253,15 +253,54 @@ impl Config {
     ///
     /// Rule 22 needs no check: `RankOnly` makes no synthesis requests, and rule 9
     /// already applies the Hybrid upper bound.
+    fn check_common(&self, violations: &mut Vec<String>) {
+        self.check_rubric_weights(violations);
+        self.check_models(violations);
+        self.check_topology(violations);
+        self.check_budget(violations);
+        self.check_ranges(violations);
+    }
+
     pub fn validate_for(&self, strategy: Strategy) -> Result<(), ConvergeError> {
         let mut violations = Vec::new();
-        self.check_rubric_weights(&mut violations);
-        self.check_models(&mut violations);
-        self.check_topology(&mut violations);
-        self.check_budget(&mut violations);
-        self.check_ranges(&mut violations);
+        self.check_common(&mut violations);
         self.check_strategy(strategy, &mut violations);
 
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(config_error(violations))
+        }
+    }
+
+    /// Runtime variant of [`Self::validate_for`] aware of `consensus_mode` and the resolved
+    /// run `budget`: under `VerifyOnly`, `AllModels` performs a single generation round with
+    /// zero reviews/revisions/synthesis and only needs `max_requests >= enabled_models`
+    /// (§10 rule 21, §14.3 `P2-10`).
+    pub fn validate_for_run(
+        &self,
+        strategy: Strategy,
+        consensus_mode: ConsensusMode,
+        budget: &ExecutionBudget,
+    ) -> Result<(), ConvergeError> {
+        if consensus_mode != ConsensusMode::VerifyOnly {
+            return self.validate_for(strategy);
+        }
+        let mut violations = Vec::new();
+        self.check_common(&mut violations);
+        if strategy == Strategy::AllModels {
+            let enabled = self.enabled_models().count() as u64;
+            if u64::from(budget.max_requests) < enabled {
+                push_rule(
+                    &mut violations,
+                    21,
+                    format!(
+                        "strategy all_models in verify_only mode needs max_requests >= {enabled} for {enabled} enabled models, got {}",
+                        budget.max_requests
+                    ),
+                );
+            }
+        }
         if violations.is_empty() {
             Ok(())
         } else {

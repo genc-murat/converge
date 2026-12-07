@@ -1,5 +1,20 @@
 # Sürüm notları
 
+## v0.2.0 — 2026-12-07
+
+`Cargo.toml` sürümü `0.2.0`; workspace crate'leri ve `bench/phase0` `publish = false` ile kalır (`git tag` / yayın adımı ayrı açık onay ister).
+
+### Ne getiriyor
+
+- **Modüler konsensüs crate'i (`crates/converge-consensus`)**: 10 saf konsensüs modülü (`ranking`, `weights`, `quality`, `agreement`, `convergence`, `revision`, `synthesis`, `reviewers`, `effective_votes`, `selection`) ayrı workspace crate'ine taşındı ve `converge-core` üzerinden geriye dönük uyumlu dışa aktarıldı; `agreement::majority_winner` ile §4.3.2 küme tabanlı çoğunluk seçimi eklendi.
+- **Genişletilebilir doğrulama (`Validator`, `CodeTest`)**: Async `Validator` trait'i, `Converge::register_validator` ve satır içi / haricî `#[test]` süitlerini izole `cargo-test.log` + sertleştirilmiş Docker sandbox'ıyla koşturan `CodeTest` (`code-test`) eklendi (`0` test koşulursa `Skipped`).
+- **Kütüphane ve canlı akış API'si**: `ExecuteOptions`, `Converge::execute_with_options`, `Converge::execute_stream` (`RunStream` / `ProgressEvent` + `parse_failed` akışı), `Converge::list_runs` ve `converge run --progress` eklendi; `review_job` görünür set permütasyonu `round.seed`'i kullanır ve `resolve_budget` birleştirilmiş bütçeyi §10 ile doğrular.
+- **Takılabilir token tahmini (`TokenEstimator`)**: `ConservativeByteEstimator` ve sıfır bağımlılıklı `SubwordHeuristicEstimator` + `Converge::set_token_estimator` uçtan uca `Ledger`/`replay` ve `storage::spent_with_estimator` yoluna bağlandı.
+- **Adaptive seçici, çevrimiçi öğrenme, guided decoding ve kalibrasyon**: `utility::utility` + `StdRng` ε-greedy seçimi, haricî doğrulama / `expected_output` kanıtlı çevrimiçi profil güncellemesi ve atomik `profiles.json` kaydı (`save_profiles`), `structured_output = true` modellerde `response_format` şema iletimi, `dataset::ece` ve `effective_votes_ratio` bant düşürme eklendi.
+- **Depolama, yönlendirme ve dayanıklılık**: `storage/` modüllere bölündü (`mod`, `runs`, `candidates`, `requests`, `tests` + şema sözleşme testi); `endpoint_id` (`ModelConfig.id`) anahtarlamasıyla aynı upstream `model_name` birden fazla endpoint'te çalışır; `dataset --resume` ve `--limit` hata izolasyonlu/artımlı hale getirildi; MSRV 1.85 uyumu için tüm `let`-chain ifadeleri temizlendi.
+- **`P2-10` eşit bütçeli 3-kol karşılaştırma**: `Converge::compare_strategies` (`SingleBest`, `MajorityVote`, `AdaptiveHybrid`) ve `converge dataset --compare --runs 3` eklendi; `MajorityVote` gerçek `answer_agreement` en büyük küme seçimini yapar, `VerifyOnly` altında §10 kural 21 uyumlu çalışır ve `run_tokens` tüm `llm_requests` satırlarını (review/revision/synthesis dahil) sayar.
+- **Phase 0 gerçek pilot v2 ve kapı düzeltmesi**: `bench/phase0/src/gate.rs` içindeki `delta_multi` hesabının gerçekten step-2 `equal-requests` özetinden (`&eq_result.scores`) okuması ve `scope.portfolio` alanının model ailesi öneklerini (`gemma`/`llama`/`mistral`) taşıması düzeltildi. 50 görev × 3 seed gerçek Ollama + Docker pilot v2 sonuçları (`results/phase0-pilot-v2/` + `results/phase0-pilot-v2-eq/`): `equal-generations`'da `code` `panel-rank = 0.7533` (`single-best-of-n = 0.6400`), `panel-verify-only = 0.7533` (`0` review, `6 istek/seed`); true `equal-requests` (`6 istek/seed` vs `6 istek/seed`) altında `code` `Δ_multi = +6.7 pp` (`p = 0.1678`), `generation` `Δ_multi = -2.8 pp` (`p = 0.1847`); `min_tasks = 4650` ölçeği nedeniyle kapı `insufficient_evidence` (`exit 11`) olarak kayıtlıdır.
+
 ## v0.1.0 — 2026-12-05
 
 İlk MVP sürümü. `Cargo.toml` sürümü `0.1.0`; dört crate ve Phase 0 harness'ı (`bench/phase0`) `publish = false` ile yayın dışında tutulur. Yayın adımı (tag, paket) ayrı onay ister.

@@ -22,6 +22,10 @@
 //! * a `summary.json` with a null `provenance.gate_config_hash`: §15.1.11/3 in the
 //!   DESIGN only names a *mismatch*, while the oracle skips a missing hash and the
 //!   harness reports it. No case here runs without `--gate`.
+//! * `scope.portfolio[*].family`: the frozen oracle copies the benchmark task family
+//!   (`"code"`) into `PortfolioModel.family`, whereas the Rust harness infers each
+//!   model's own family prefix (`"model"`, `"gemma"`, etc.); the model list itself
+//!   remains identically compared.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -328,23 +332,30 @@ fn run_case(case: &Case) -> (Value, Gate) {
             ),
         ],
     );
-    // Step 2 is read for its task count alone (§15.1.9), never for its scores.
-    let ends: BTreeMap<String, Vec<f64>> = [Arm::SingleBestOfN, Arm::PanelRank]
-        .iter()
-        .map(|arm| (arm.to_string(), vec![0.5; case.tasks]))
-        .collect();
+    // Step 2 matches step 1's A and D score vectors here because the frozen
+    // single-file oracle computes `Δ_multi` from step 1 alone.
+    let ends_for = |family_key: &str| -> BTreeMap<String, Vec<f64>> {
+        let fam_scores = &step_one.families[family_key].scores;
+        [Arm::SingleBestOfN, Arm::PanelRank]
+            .iter()
+            .map(|arm| {
+                let name = arm.to_string();
+                (name.clone(), fam_scores[&name].clone())
+            })
+            .collect()
+    };
     let step_two = summary(
         case.provider,
         Some(hash.clone()),
         case.seeds,
         vec![
-            family("code", case.tasks, case.seeds, None, ends.clone()),
+            family("code", case.tasks, case.seeds, None, ends_for("code")),
             family(
                 "generation",
                 case.tasks,
                 case.seeds,
                 case.human_agreement,
-                ends,
+                ends_for("generation"),
             ),
         ],
     );
@@ -435,6 +446,12 @@ fn compare(rust: &Value, oracle: &Value, path: &str, compare_ci: bool, diffs: &m
                     Some(other) if key == "ci95" && !compare_ci => {
                         if !is_interval(value) || !is_interval(other) {
                             diffs.push(format!("{path}.{key}: not a bootstrap interval"));
+                        }
+                    }
+                    // The Rust harness infers model family prefixes rather than copying task family.
+                    Some(other) if path.starts_with(".scope.portfolio[") && key == "family" => {
+                        if value.as_str().is_none() || other.as_str().is_none() {
+                            diffs.push(format!("{path}.{key}: portfolio family must be a string"));
                         }
                     }
                     Some(other) => {

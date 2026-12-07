@@ -1,6 +1,6 @@
 # Mimari
 
-Bu belge `converge` v0.1.0'ın (MVP) katmanlarını, bir run'ın akışını ve kayıt modelini
+Bu belge `converge` v0.2.0'ın katmanlarını, bir run'ın akışını ve kayıt modelini
 anlatır. Normatif kurallar [`DESIGN.md`](../DESIGN.md) §6–§13'tedir; burada yalnız kodun
 bugünkü yapısı özetlenir.
 
@@ -10,9 +10,10 @@ Bağımlılık yönü tek taraflıdır: bir katman yalnız kendinden aşağıdak
 (DESIGN §6.3). Provider katmanı consensus algoritmasını, storage karar mantığını bilmez.
 
 ```
-converge-cli          komut ağacı, JSON raporları, SIGINT
+converge-cli          komut ağacı, JSON raporları, canlı ilerleme (--progress), SIGINT
      │
-converge-core         public API + motor, tur döngüsü, karar katmanı, storage, validator'lar
+converge-core         public API + motor, tur döngüsü, karar/replay, modüler storage, validator'lar
+     ├──────────► converge-consensus   saf konsensüs algoritmaları (ranking, ağırlık, gate, sentez, uyum)
      ├──────────► converge-providers   openai-compatible istemci, mock provider, endpoint kuralları
      └──────────► converge-models      ortak veri modelleri, hata tipleri, exit kodları
 ```
@@ -21,8 +22,10 @@ converge-core         public API + motor, tur döngüsü, karar katmanı, storag
 `converge-models` ve `converge-providers`a bağlıdır, `converge-core`a bağlanmaz ve karar
 mantığını kendi gate koduyla yürütür.
 
-MVP'de orkestrasyon, değerlendirme, consensus, storage ve validator katmanları ayrı crate
-değil, `converge-core` içinde modüldür (DESIGN §6.2); crate'lere bölme v0.2'dedir.
+v0.2.0 ile saf konsensüs algoritmaları `converge-consensus` crate'ine ayrılmış,
+`converge-core` ise bunları dışa aktarmaya devam etmiştir; canlı ilerleme (`RunStream`),
+haricî `Validator` kaydı (`register_validator`) ve takılabilir `TokenEstimator` (`set_token_estimator`)
+public API'dedir.
 
 ## 2. `converge-core` modülleri
 
@@ -132,5 +135,4 @@ olayları `run_events` tablosunda (`run_id`, tur, tür, yük). §11.2'nin tam me
 ## 8. Sınırlar
 
 - `openai-compatible` sağlayıcı `reqwest` + `rustls` ile `http://` ve `https://` konuşur (bağlantı havuzu, OpenSSL yok).
-- Tek süreç, tek SQLite dosyası; dağıtık koordinasyon yok.
-- Ayrı crate'lere bölünme, harici validator kaydı, kalibrasyon verisi ve streaming v0.2'dedir.
+- Tek süreç, tek SQLite dosyası; dağıtık koordinasyon ve semantik/embedding kümeleme v0.3+ kapsamındadır.

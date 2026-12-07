@@ -724,13 +724,22 @@ fn check_family_gate(p: &mut Problems, key: &str, block: &FamilyGate, alpha: f64
             block.scores.get(&delta.control),
         ) {
             (Some(treatment), Some(control)) => {
-                let expected = 100.0 * (treatment - control);
-                p.check((expected - delta.pp).abs() <= PP_TOLERANCE, || {
-                    format!(
-                        "{label}.pp={} != 100·(scores[{}]−scores[{}])={expected:.4}",
-                        delta.pp, delta.treatment, delta.control
-                    )
-                });
+                if delta.budget_profile == "equal-generations" {
+                    let expected = 100.0 * (treatment - control);
+                    p.check((expected - delta.pp).abs() <= PP_TOLERANCE, || {
+                        format!(
+                            "{label}.pp={} != 100·(scores[{}]−scores[{}])={expected:.4}",
+                            delta.pp, delta.treatment, delta.control
+                        )
+                    });
+                } else {
+                    // `equal-requests` (`delta_multi`) is measured on step 2's summary while
+                    // `block.scores` records step 1's `equal-generations` means (§15.1.3).
+                    p.check(
+                        delta.pp.is_finite() && (-100.0..=100.0).contains(&delta.pp),
+                        || format!("{label}.pp={} outside [-100, 100]", delta.pp),
+                    );
+                }
             }
             _ => p.push(format!(
                 "{label}: scores lack {:?} or {:?}",
@@ -1001,5 +1010,99 @@ mod tests {
         let mut wrong = pilot();
         wrong.arms[1] = "panel-verify-only".to_string();
         assert!(check_pilot(&wrong).is_err());
+    }
+
+    #[test]
+    fn gate_allows_step_two_delta_multi_while_checking_equal_generations_pp() {
+        let mut gate_config = crate::power::GateConfig::committed();
+        gate_config.min_tasks_floor = 1;
+        gate_config.min_tasks = Some(10);
+        gate_config.seeds = 2;
+        let step1_scores = |vals: [f64; 4]| -> BTreeMap<String, Vec<f64>> {
+            ALL_ARMS
+                .iter()
+                .zip(vals)
+                .map(|(arm, val)| (arm.to_string(), vec![val; 10]))
+                .collect()
+        };
+        let step2_scores = [Arm::SingleBestOfN, Arm::PanelRank]
+            .into_iter()
+            .zip([vec![0.5; 10], vec![0.7; 10]])
+            .map(|(arm, vals)| (arm.to_string(), vals))
+            .collect::<BTreeMap<_, _>>();
+        let step1 = Summary::new(
+            "ollama".to_string(),
+            Some("sha256:test".to_string()),
+            2,
+            &Protocol::derive(
+                BudgetProfile::EqualGenerations,
+                &Equalization::default(),
+                3,
+                3,
+            )
+            .unwrap(),
+            [
+                (
+                    "code".to_string(),
+                    FamilySummary::new(
+                        crate::dataset::Family::Code,
+                        2,
+                        10,
+                        step1_scores([0.5, 0.5, 0.4, 0.6]),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "generation".to_string(),
+                    FamilySummary::new(
+                        crate::dataset::Family::Generation,
+                        2,
+                        10,
+                        step1_scores([0.5, 0.5, 0.4, 0.6]),
+                    )
+                    .unwrap(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let step2 = Summary::new(
+            "ollama".to_string(),
+            Some("sha256:test".to_string()),
+            2,
+            &Protocol::derive(BudgetProfile::EqualRequests, &Equalization::default(), 3, 3)
+                .unwrap(),
+            [
+                (
+                    "code".to_string(),
+                    FamilySummary::new(crate::dataset::Family::Code, 2, 10, step2_scores.clone())
+                        .unwrap(),
+                ),
+                (
+                    "generation".to_string(),
+                    FamilySummary::new(crate::dataset::Family::Generation, 2, 10, step2_scores)
+                        .unwrap(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let mut gate = crate::gate::Gate::build(crate::gate::Inputs {
+            config: &gate_config,
+            gate_config_hash: "sha256:test",
+            summary: &step1,
+            eq_summary: &step2,
+            matrix: &matrix(),
+            pilot: &pilot(),
+            results_ref: "results/phase0/summary.json".to_string(),
+            eq_results_ref: "results/phase0-eq/summary.json".to_string(),
+            generated_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .unwrap();
+        // `delta_multi.pp` is 20.0 (step 2) while step 1 D-A is 10.0; check_gate accepts it.
+        check_gate(&gate).unwrap();
+        // Mismatched `delta_review.pp` (equal-generations) still fails check_gate.
+        gate.families.get_mut("code").unwrap().delta_review.pp += 5.0;
+        assert!(check_gate(&gate).is_err());
     }
 }

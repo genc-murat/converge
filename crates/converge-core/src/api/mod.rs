@@ -179,10 +179,32 @@ impl Converge {
         self.engine.replay(run_id).await
     }
 
-    /// The run's recorded input/output tokens, summed from its candidates (§14.2
-    /// `Token Consumption`). The result carries no counts of its own, and a candidate
-    /// whose provider reported nothing counts as zero.
+    /// The run's recorded input/output tokens across all non-cancelled LLM requests
+    /// (generation, review, revision, synthesis, and format repair; §14.2 `Token Consumption`,
+    /// §14.3). Unreported rows fall back to the active [`TokenEstimator`], and runs with no
+    /// request rows fall back to candidate token usage.
     pub async fn run_tokens(&self, run_id: Uuid) -> Result<(u64, u64), ConvergeError> {
+        let requests = storage::load_llm_requests(&self.engine.pool, run_id).await?;
+        if !requests.is_empty() {
+            let estimator = self.engine.token_estimator();
+            let mut input_total = 0u64;
+            let mut output_total = 0u64;
+            for row in requests {
+                if row.status == storage::RequestStatus::Cancelled {
+                    continue;
+                }
+                if row.input_tokens.is_some() || row.output_tokens.is_some() {
+                    input_total = input_total.saturating_add(row.input_tokens.unwrap_or(0));
+                    output_total = output_total.saturating_add(row.output_tokens.unwrap_or(0));
+                } else if let Some(response) = row.response_json.as_deref() {
+                    if !response.is_empty() {
+                        output_total = output_total.saturating_add(estimator.estimate(response));
+                    }
+                }
+            }
+            return Ok((input_total, output_total));
+        }
+
         let candidates = storage::load_candidates(&self.engine.pool, run_id).await?;
         Ok(candidates
             .iter()
@@ -192,6 +214,26 @@ impl Converge {
                     output + candidate.token_usage.output_tokens.unwrap_or(0),
                 )
             }))
+    }
+
+    pub(crate) async fn run_candidates(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<Candidate>, ConvergeError> {
+        storage::load_candidates(&self.engine.pool, run_id).await
+    }
+
+    pub(crate) fn model_families(&self) -> HashMap<String, String> {
+        self.engine
+            .config
+            .models
+            .iter()
+            .map(|model| (model.id.clone(), model.family.clone()))
+            .collect()
+    }
+
+    pub(crate) fn enabled_validators(&self) -> &[String] {
+        &self.engine.config.validators.enabled
     }
 
     /// §9 `runs cancel`: flips `runs.status` and says whether anything was still running.

@@ -126,6 +126,26 @@ pub struct AnswerAgreement {
     pub degenerate: bool,
 }
 
+fn answer_clusters<'a>(
+    candidates: &'a [Candidate],
+    task_type: TaskType,
+    validators: &[String],
+    families: &HashMap<String, String>,
+) -> (Vec<Vec<&'a Candidate>>, usize) {
+    let representatives = representatives(candidates, families);
+    let total = representatives.len();
+    let clusters = match (task_type, validators.is_empty()) {
+        (TaskType::Classification, _) => clusters_by_key(&representatives, |candidate| {
+            candidate.content.trim().to_string()
+        }),
+        (TaskType::Code, false) => clusters_by_key(&representatives, |candidate| {
+            candidate.validation.as_ref().map(output)
+        }),
+        _ => clusters_by_similarity(&representatives, threshold(task_type)),
+    };
+    (clusters, total)
+}
+
 /// §4.3.2: the share of the largest answer cluster among the family representatives.
 ///
 /// Same-family candidates collapse to one representative — the lowest `candidate_id` —
@@ -138,18 +158,7 @@ pub fn answer_agreement(
     validators: &[String],
     families: &HashMap<String, String>,
 ) -> AnswerAgreement {
-    let representatives = representatives(candidates, families);
-    let clusters = match (task_type, validators.is_empty()) {
-        (TaskType::Classification, _) => clusters_by_key(&representatives, |candidate| {
-            candidate.content.trim().to_string()
-        }),
-        (TaskType::Code, false) => clusters_by_key(&representatives, |candidate| {
-            candidate.validation.as_ref().map(output)
-        }),
-        _ => clusters_by_similarity(&representatives, threshold(task_type)),
-    };
-
-    let total = representatives.len();
+    let (clusters, total) = answer_clusters(candidates, task_type, validators, families);
     if total <= 1 {
         // §4.3.2: one voice is reported as full agreement but flagged as degenerate; a
         // round with fewer than three candidates ends before this (§3.5).
@@ -163,6 +172,55 @@ pub fn answer_agreement(
         value: largest as f64 / total as f64,
         degenerate: false,
     }
+}
+
+fn validation_priority(candidate: &Candidate) -> u8 {
+    match candidate
+        .validation
+        .as_ref()
+        .map_or(ValidationState::NotConfigured, |v| v.status)
+    {
+        ValidationState::Passed => 0,
+        ValidationState::NotConfigured | ValidationState::Skipped => 1,
+        ValidationState::Failed => 2,
+    }
+}
+
+/// §14.3 / P2-10: selects a deterministic winning candidate from the largest
+/// `answer_agreement` cluster, returning `(winner, cluster_votes, total_votes)`.
+/// Ties break by whether a cluster holds a `Passed` validation, then lowest
+/// `candidate_id`.
+pub fn majority_winner<'a>(
+    candidates: &'a [Candidate],
+    task_type: TaskType,
+    validators: &[String],
+    families: &HashMap<String, String>,
+) -> Option<(&'a Candidate, usize, usize)> {
+    let (clusters, total) = answer_clusters(candidates, task_type, validators, families);
+    if total == 0 {
+        return None;
+    }
+    let winning_cluster = clusters.iter().max_by(|left, right| {
+        let left_passed = left
+            .iter()
+            .any(|candidate| validation_priority(candidate) == 0);
+        let right_passed = right
+            .iter()
+            .any(|candidate| validation_priority(candidate) == 0);
+        let left_min_id = left.iter().map(|candidate| candidate.id).min();
+        let right_min_id = right.iter().map(|candidate| candidate.id).min();
+        left.len()
+            .cmp(&right.len())
+            .then_with(|| left_passed.cmp(&right_passed))
+            // `Reverse` ordering on Uuid so earlier (smaller) candidate IDs win ties.
+            .then_with(|| right_min_id.cmp(&left_min_id))
+    })?;
+    let winner = winning_cluster.iter().copied().min_by(|left, right| {
+        validation_priority(left)
+            .cmp(&validation_priority(right))
+            .then_with(|| left.id.cmp(&right.id))
+    })?;
+    Some((winner, winning_cluster.len(), total))
 }
 
 /// §4.3.2: one representative per family, the lowest `candidate_id` in it, in
@@ -543,5 +601,64 @@ mod tests {
         ] {
             assert_eq!(threshold(task_type), 0.60);
         }
+    }
+
+    #[test]
+    fn majority_winner_picks_largest_cluster_even_when_minority_has_lowest_uuid() {
+        let families = families(&[("qwen", "qwen"), ("phi", "phi"), ("gemma", "gemma")]);
+
+        // Minority ("ham") holds the lowest UUID (1), while majority ("spam") holds 2 and 3.
+        let class_candidates = [
+            answer(1, "qwen", "ham"),
+            answer(2, "phi", "spam"),
+            answer(3, "gemma", "spam "),
+        ];
+        let (winner, votes, total) =
+            majority_winner(&class_candidates, TaskType::Classification, &[], &families).unwrap();
+        assert_eq!(votes, 2);
+        assert_eq!(total, 3);
+        assert_eq!(winner.id, Uuid::from_u128(2));
+        assert_eq!(winner.content.trim(), "spam");
+
+        // General task (5-gram Jaccard): minority holds lowest UUID (1).
+        let general_candidates = [
+            answer(1, "qwen", "completely unrelated sentence about oceans"),
+            answer(2, "phi", "the quick brown fox jumps over the lazy dog"),
+            answer(3, "gemma", "the quick brown fox jumps over a lazy dog"),
+        ];
+        let (winner, votes, total) =
+            majority_winner(&general_candidates, TaskType::General, &[], &families).unwrap();
+        assert_eq!(votes, 2);
+        assert_eq!(total, 3);
+        assert_eq!(winner.id, Uuid::from_u128(2));
+
+        // Code with validators: majority failed? No — Passed cluster wins if largest, and
+        // on ties Passed validation wins over lowest UUID.
+        let mut c1 = answer(1, "qwen", "fn a() {}");
+        c1.validation = Some(validation(ValidationState::Failed, "err1"));
+        let mut c2 = answer(2, "phi", "fn b() {}");
+        c2.validation = Some(validation(ValidationState::Failed, "err2"));
+        let mut c3 = answer(3, "gemma", "fn c() {}");
+        c3.validation = Some(validation(ValidationState::Passed, "ok"));
+        let validators = ["code-compile".to_string()];
+        let code_candidates = [c1, c2, c3];
+        let (winner, votes, total) =
+            majority_winner(&code_candidates, TaskType::Code, &validators, &families).unwrap();
+        assert_eq!(votes, 2);
+        assert_eq!(total, 3);
+        assert_eq!(winner.id, Uuid::from_u128(1));
+
+        // Equal-size tie (1 vs 1): Passed cluster beats Failed even with higher UUID.
+        let mut t1 = answer(1, "qwen", "fn a() {}");
+        t1.validation = Some(validation(ValidationState::Failed, "err1"));
+        let mut t2 = answer(2, "phi", "fn b() {}");
+        t2.validation = Some(validation(ValidationState::Passed, "ok"));
+        let tie_families = super::tests::families(&[("qwen", "qwen"), ("phi", "phi")]);
+        let tie_candidates = [t1, t2];
+        let (winner, votes, total) =
+            majority_winner(&tie_candidates, TaskType::Code, &validators, &tie_families).unwrap();
+        assert_eq!(votes, 1);
+        assert_eq!(total, 2);
+        assert_eq!(winner.id, Uuid::from_u128(2));
     }
 }

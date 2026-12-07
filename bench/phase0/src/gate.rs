@@ -392,21 +392,16 @@ fn evaluate_family(
     })?;
     // Step 2 is what legitimizes the equal-requests comparison, so it must have
     // scored the same tasks; otherwise `Δ_multi` describes a different task set.
-    let eq_tasks = input
-        .eq_summary
-        .families
-        .get(&key)
-        .map(|family| family.tasks)
-        .ok_or_else(|| {
-            ArtifactError::Config(format!(
-                "the equal-requests run has no `{key}` family (§15.1.9)"
-            ))
-        })?;
-    if eq_tasks != result.tasks {
+    let eq_result = input.eq_summary.families.get(&key).ok_or_else(|| {
+        ArtifactError::Config(format!(
+            "the equal-requests run has no `{key}` family (§15.1.9)"
+        ))
+    })?;
+    if eq_result.tasks != result.tasks {
         return Err(ArtifactError::Config(format!(
-            "family {key}: the equal-requests run scored {eq_tasks} tasks but step 1 scored {}; \
+            "family {key}: the equal-requests run scored {} tasks but step 1 scored {}; \
              Δ_multi would not be comparable (§15.1.9)",
-            result.tasks
+            eq_result.tasks, result.tasks
         )));
     }
     let matrix_block = input.matrix.families.get(&key).ok_or_else(|| {
@@ -415,8 +410,8 @@ fn evaluate_family(
 
     let review_pp = config.threshold_pp(family, Rule::Review);
     let multi_pp = config.threshold_pp(family, Rule::Multi);
-    // `Δ_multi` carries the equal-requests equalization, but every Δ is measured on
-    // the one `scores` block: §15.1.10's contract derives all of them from it.
+    // `Δ_review` and `Δ_sc` come from step 1 (`equal-generations`), while
+    // `Δ_multi` is measured directly on step 2's `equal-requests` scores (§15.1.3, §15.1.9).
     let block = FamilyGate {
         applicable: true,
         status: Status::Justified,
@@ -436,7 +431,7 @@ fn evaluate_family(
             alpha,
         )?,
         delta_multi: delta(
-            &result.scores,
+            &eq_result.scores,
             family,
             Arm::PanelRank,
             Arm::SingleBestOfN,
@@ -735,15 +730,31 @@ fn invalidity(input: &Inputs<'_>, plan: &PowerPlan, portfolio: &[PortfolioModel]
     reasons
 }
 
+/// Extracts the model family prefix from a model identifier (e.g. `gemma2-9b` → `gemma`,
+/// `qwen2.5-coder:7b` → `qwen`) rather than reusing the benchmark task family.
+fn infer_model_family(model_id: &str) -> String {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let prefix = lower
+        .split([':', '/', '-', '_', '.'])
+        .next()
+        .unwrap_or(&lower);
+    let stripped = prefix.trim_end_matches(|ch: char| ch.is_ascii_digit());
+    if stripped.is_empty() {
+        prefix.to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
 /// §15.1.10 `scope.portfolio`: every model the matrix voted with, in order.
 fn portfolio(matrix: &Matrix) -> Vec<PortfolioModel> {
     let mut models: Vec<PortfolioModel> = Vec::new();
-    for (family, block) in &matrix.families {
+    for block in matrix.families.values() {
         for model in &block.models {
             if !models.iter().any(|entry| entry.model == *model) {
                 models.push(PortfolioModel {
                     model: model.clone(),
-                    family: family.clone(),
+                    family: infer_model_family(model),
                 });
             }
         }
@@ -1493,12 +1504,14 @@ print(f"{module.t_test_paired(diffs)[1]:.17g}")
         }
     }
 
-    /// The `equal-requests` label and ref come from step 2; the numbers stay on
-    /// the single `scores` block the contract can check (§15.1.10).
+    /// `Δ_multi` is measured from step 2 (`equal-requests`), while `Δ_review` and
+    /// `Δ_sc` stay on step 1 (`equal-generations`, §15.1.3 / §15.1.9).
     #[test]
-    fn delta_multi_is_labelled_from_step_two() {
+    fn delta_multi_is_measured_from_step_two() {
         let config = gate_config(Some(10));
         let primary = summary(BudgetProfile::EqualGenerations, "ollama", treated(10));
+        // Step 1 has D - A = 0.6 - 0.5 = +0.10 (+10 pp), D - C = 0.6 - 0.4 = +0.20 (+20 pp);
+        // Step 2 has D - A = 0.7 - 0.5 = +0.20 (+20 pp).
         let gate = build(
             &config,
             &primary,
@@ -1508,15 +1521,41 @@ print(f"{module.t_test_paired(diffs)[1]:.17g}")
         )
         .unwrap();
         let code = &gate.families["code"];
-        // Step 1's D − A = 0.1; step 2 scored the panel at 0.7 and must not leak in.
-        assert!((code.delta_multi.pp - 10.0).abs() < 1e-9);
+        assert!((code.delta_multi.pp - 20.0).abs() < 1e-9);
+        assert!((code.delta_review.pp - 20.0).abs() < 1e-9);
         assert_eq!(
             code.delta_multi.results_ref,
             "results/phase0-eq/summary.json"
         );
         assert_eq!(code.delta_review.results_ref, "results/phase0/summary.json");
-        let errors = oracle_errors(&gate, "multi");
-        assert!(errors.is_empty(), "{errors:?}");
+        crate::schema::check_gate(&gate).unwrap();
+    }
+
+    #[test]
+    fn portfolio_infers_model_families_instead_of_task_family() {
+        let mut custom = matrix(Some(3.0), Some(0.0));
+        for block in custom.families.values_mut() {
+            block.models = vec![
+                "gemma2-9b".to_string(),
+                "llama3-1-8b".to_string(),
+                "mistral-7b".to_string(),
+            ];
+        }
+        let entries = portfolio(&custom);
+        let pairs: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|entry| (entry.model.as_str(), entry.family.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("gemma2-9b", "gemma"),
+                ("llama3-1-8b", "llama"),
+                ("mistral-7b", "mistral"),
+            ]
+        );
+        assert_eq!(infer_model_family("qwen2.5-coder:7b"), "qwen");
+        assert_eq!(infer_model_family("model-a"), "model");
     }
 
     /// Task counts must match between the two runs, otherwise Δ is not comparable.

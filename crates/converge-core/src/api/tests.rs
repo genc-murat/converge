@@ -2658,3 +2658,143 @@ async fn p2_10_compare_strategies_runs_three_arms_with_repeats_and_writes_report
     std::fs::remove_dir_all(&dir).unwrap();
     close_databases(&[&converge.engine.pool], &path).await;
 }
+
+/// Provider whose first model (`qwen`) gives a minority answer while `gemma` and `phi`
+/// agree on `"consensus answer"`, verifying that `MajorityVote` picks the largest
+/// cluster and `run_tokens` includes review/synthesis requests beyond generation.
+struct MajorityProvider;
+
+#[async_trait::async_trait]
+impl ModelProvider for MajorityProvider {
+    async fn generate(
+        &self,
+        request: GenerationRequest,
+    ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+        if request.model == "Mistral-7B" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let content = if request
+            .system_prompt
+            .starts_with("You are an anonymous reviewer")
+        {
+            let ids = candidate_ids(&request.user_prompt);
+            let groups: Vec<String> = ids
+                .iter()
+                .enumerate()
+                .map(|(index, id)| format!(r#"{{"rank":{index},"candidate_ids":["{id}"]}}"#))
+                .collect();
+            let scores: Vec<String> = ids
+                .iter()
+                .map(|id| {
+                    format!(
+                        r#"{{"candidate_id":"{id}","correctness":8,"completeness":8,
+                            "reasoning":8,"practicality":8}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"ranking":[{}],"scores":[{}],"confidence":0.9}}"#,
+                groups.join(","),
+                scores.join(",")
+            )
+        } else if request.model.contains("Qwen") {
+            "minority outlier answer from qwen only".to_string()
+        } else {
+            "shared majority answer across other models".to_string()
+        };
+        Ok(converge_providers::GenerationResponse {
+            content,
+            finish_reason: FinishReason::Stop,
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            latency_ms: 1,
+        })
+    }
+
+    async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+        Ok(ProviderHealth {
+            healthy: true,
+            latency_ms: Some(0),
+            message: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn p2_10_majority_vote_picks_cluster_and_counts_all_llm_request_tokens_and_handles_verify_only_rule21()
+ {
+    let path = temp_path();
+    let dir = std::env::temp_dir().join(format!("converge-p2-10-full-{}", Uuid::new_v4()));
+    let mut cfg = config(&path);
+    // Add a 4th enabled model and lower `max_requests` to 50:
+    // request_floor(3, 3) = 39 <= 50 (Adaptive fits), while
+    // request_floor(4, 3) = 52 > 50 (Hybrid AllModels would fail rule 21,
+    // but MajorityVote runs VerifyOnly which needs only 4 requests).
+    let mut fourth = cfg.models[0].clone();
+    fourth.id = "mistral".to_string();
+    fourth.name = "Mistral-7B".to_string();
+    fourth.model_name = "Mistral-7B".to_string();
+    fourth.family = "mistral".to_string();
+    fourth.endpoint = "http://127.0.0.1:8003/v1".to_string();
+    cfg.models.push(fourth);
+    cfg.budget.max_models = 4;
+    cfg.budget.max_requests = 50;
+    cfg.orchestration.exploration_epsilon = 0.0;
+
+    let converge = Converge::with_provider(cfg, Arc::new(MajorityProvider))
+        .await
+        .unwrap();
+
+    let tasks = vec![crate::dataset::DatasetTask {
+        task_id: "m1".to_string(),
+        prompt: "Classify or summarize".to_string(),
+        task_type: Some("general".to_string()),
+        expected_output: Some("shared majority answer across other models".to_string()),
+    }];
+
+    let report = converge
+        .compare_strategies(
+            &tasks,
+            &dir,
+            crate::dataset::ComparisonOptions {
+                limit: None,
+                runs: 2,
+                budget: Some(BudgetOverrides {
+                    max_rounds: Some(1),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+    let single = &report.arms[0];
+    let majority = &report.arms[1];
+    let adaptive = &report.arms[2];
+
+    assert_eq!(single.task_success_rate_mean, 1.0);
+    // SingleBest starts on `gemma` (lowest id at cold start -> 0.0), then C2 online
+    // learning shifts run 2 to `mistral` (1.0), giving deterministic 0.50 accuracy.
+    assert_eq!(single.accuracy_mean, Some(0.5));
+    assert!((single.mean_tokens - 15.0).abs() < 1e-9);
+
+    // MajorityVote runs all 4 models under VerifyOnly without tripping rule 21;
+    // quorum (`min_successful_generations = 3`) cancels the 4th in-flight request
+    // (excluded from `run_tokens` = 3 * 15 = 45.0) and selects the majority cluster.
+    assert_eq!(majority.task_success_rate_mean, 1.0);
+    assert_eq!(majority.accuracy_mean, Some(1.0));
+    assert!((majority.mean_tokens - 45.0).abs() < 1e-9);
+    assert!((majority.improvement_rate_vs_single_pp - 50.0).abs() < 1e-9);
+
+    // AdaptiveHybrid includes review (and synthesis if triggered) tokens from llm_requests,
+    // strictly exceeding generation-only (3 * 15 = 45) tokens.
+    assert_eq!(adaptive.task_success_rate_mean, 1.0);
+    assert!(
+        adaptive.mean_tokens > 45.0,
+        "expected full llm_requests tokens > 45, got {}",
+        adaptive.mean_tokens
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    close_databases(&[&converge.engine.pool], &path).await;
+}
