@@ -102,7 +102,7 @@ edilir ve run `runs resume` ile sürdürülebilir.
 | `converge runs cancel <run-id>` | Run'ı `cancelled` işaretler |
 | `converge validate [path]` | Config'i §10 kurallarıyla denetler (varsayılan `converge.toml`) |
 | `converge benchmark …` | Phase 0 karar kapısı ([`RUNBOOK.md`](RUNBOOK.md)) |
-| `converge dataset --dataset D --output DIR` | Genel JSONL veri kümesini koşar: satır başına bir görev, artımlı `runs.jsonl` + `report.md`; `--limit`, `--strategy`, `--consensus`, `--resume` |
+| `converge dataset --dataset D --output DIR` | Genel JSONL veri kümesini koşar: satır başına bir görev, artımlı `runs.jsonl` + `report.md`; `--limit`, `--strategy`, `--consensus`, `--resume`, `--compare --runs 3` |
 | `converge profile --runs R --output DIR` | Kapı artefaktından `profiles.json` tohumlar; `--arm` (varsayılan baseline kolu) |
 
 ## Çıkış kodları (§9)

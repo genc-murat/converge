@@ -120,6 +120,12 @@ struct DatasetRunArgs {
     /// Resume an interrupted batch from existing `runs.jsonl` in `--output` (C4).
     #[arg(long)]
     resume: bool,
+    /// Run equal-budget 3-strategy comparison (`single_best`, `majority_vote`, `adaptive_hybrid`) (§14.3, P2-10).
+    #[arg(long)]
+    compare: bool,
+    /// Number of repeats per strategy arm when `--compare` is enabled.
+    #[arg(long, default_value_t = 3)]
+    runs: u32,
 }
 
 #[derive(Debug, Args)]
@@ -262,15 +268,33 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
 /// `report.md`. A run's own termination is part of the report, so the batch exits 0
 /// unless it could not run at all.
 async fn dataset_run(args: DatasetRunArgs) -> Result<ExitCode, ConvergeError> {
+    let tasks = converge_core::dataset::load(&args.dataset)?;
+    let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
+    install_shutdown(&converge);
+    if args.compare {
+        let options = converge_core::dataset::ComparisonOptions {
+            limit: args.limit,
+            runs: args.runs,
+            budget: None,
+        };
+        let report = converge
+            .compare_strategies(&tasks, &args.output, options)
+            .await?;
+        println!(
+            "ok: {} görev × {} tekrar, {} kol karşılaştırıldı, çıktı {}",
+            report.tasks,
+            report.runs,
+            report.arms.len(),
+            args.output.display()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     let strategy = args.strategy.as_deref().map(parse_strategy).transpose()?;
     let consensus = args
         .consensus
         .as_deref()
         .map(parse_consensus_mode)
         .transpose()?;
-    let tasks = converge_core::dataset::load(&args.dataset)?;
-    let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
-    install_shutdown(&converge);
     let options = converge_core::dataset::DatasetRunOptions {
         limit: args.limit,
         strategy,

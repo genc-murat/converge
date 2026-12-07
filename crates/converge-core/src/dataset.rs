@@ -18,12 +18,12 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use converge_models::ConvergeError;
 use converge_models::consensus::{ConsensusResult, Flag};
 use converge_models::run::TerminationReason;
 use converge_models::task::{ConsensusMode, Strategy, Task, TaskType};
+use converge_models::{BudgetOverrides, ConvergeError};
 
-use crate::api::{Converge, parse_task_type};
+use crate::api::{Converge, ExecuteOptions, parse_task_type};
 
 /// One line of the dataset: the task plus the golden answer when there is one.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -127,6 +127,77 @@ pub struct DatasetRunOptions {
     pub strategy: Option<Strategy>,
     pub consensus: Option<ConsensusMode>,
     pub resume: bool,
+}
+
+/// The three §14.3 strategy arms compared under equal budgets (`P2-10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparisonArm {
+    SingleBest,
+    MajorityVote,
+    AdaptiveHybrid,
+}
+
+impl ComparisonArm {
+    const ALL: [Self; 3] = [Self::SingleBest, Self::MajorityVote, Self::AdaptiveHybrid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SingleBest => "single_best",
+            Self::MajorityVote => "majority_vote",
+            Self::AdaptiveHybrid => "adaptive_hybrid",
+        }
+    }
+
+    fn route(self) -> (Strategy, ConsensusMode) {
+        match self {
+            Self::SingleBest => (Strategy::SingleBest, ConsensusMode::VerifyOnly),
+            Self::MajorityVote => (Strategy::AllModels, ConsensusMode::VerifyOnly),
+            Self::AdaptiveHybrid => (Strategy::Adaptive, ConsensusMode::Hybrid),
+        }
+    }
+}
+
+/// Options for [`Converge::compare_strategies`] (`P2-10`, DESIGN §14.3).
+#[derive(Debug, Clone)]
+pub struct ComparisonOptions {
+    pub limit: Option<usize>,
+    pub runs: u32,
+    pub budget: Option<BudgetOverrides>,
+}
+
+impl Default for ComparisonOptions {
+    fn default() -> Self {
+        Self {
+            limit: None,
+            runs: 3,
+            budget: None,
+        }
+    }
+}
+
+/// Aggregated statistics for one arm across `runs` repeats (`P2-10`, §14.3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArmComparisonSummary {
+    pub arm: ComparisonArm,
+    pub runs: u32,
+    pub task_success_rate_mean: f64,
+    pub task_success_rate_std: f64,
+    pub accuracy_mean: Option<f64>,
+    pub accuracy_std: Option<f64>,
+    pub mean_tokens: f64,
+    pub mean_latency_ms: f64,
+    pub improvement_rate_vs_single_pp: f64,
+}
+
+/// Output artifact for [`Converge::compare_strategies`] (`comparison.json` / `comparison.md`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComparisonReport {
+    pub tasks: usize,
+    pub runs: u32,
+    /// §14.3 recommends N >= 30 tasks; smaller datasets are marked exploratory.
+    pub exploratory: bool,
+    pub arms: Vec<ArmComparisonSummary>,
 }
 
 impl DatasetRecord {
@@ -339,6 +410,183 @@ impl Converge {
             .collect();
         Ok(final_records)
     }
+
+    /// §14.3 (`P2-10`): compares `single_best`, `majority_vote`, and `adaptive_hybrid` under
+    /// identical budget constraints across `options.runs` repeated seeds, writing
+    /// `comparison.json` and `comparison.md` into `dir`.
+    pub async fn compare_strategies(
+        &self,
+        tasks: &[DatasetTask],
+        dir: impl AsRef<Path>,
+        options: ComparisonOptions,
+    ) -> Result<ComparisonReport, ConvergeError> {
+        if options.runs == 0 {
+            return Err(ConvergeError::Config(
+                "strategy comparison requires runs >= 1".to_string(),
+            ));
+        }
+        let selected: Vec<&DatasetTask> = tasks
+            .iter()
+            .take(options.limit.unwrap_or(tasks.len()))
+            .collect();
+        if selected.is_empty() {
+            return Err(ConvergeError::Config(
+                "strategy comparison dataset has no selected tasks".to_string(),
+            ));
+        }
+
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir)
+            .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
+
+        let base_seed = self.default_seed();
+        let mut summaries = Vec::with_capacity(ComparisonArm::ALL.len());
+
+        for arm in ComparisonArm::ALL {
+            let (strategy, consensus) = arm.route();
+            let mut success_rates = Vec::with_capacity(options.runs as usize);
+            let mut accuracies = Vec::new();
+            let mut token_means = Vec::with_capacity(options.runs as usize);
+            let mut latency_means = Vec::with_capacity(options.runs as usize);
+
+            for run_idx in 0..options.runs {
+                let mut records = Vec::with_capacity(selected.len());
+                for dataset_task in &selected {
+                    let task = dataset_task.to_task()?;
+                    let exec_opts = ExecuteOptions {
+                        strategy: Some(strategy),
+                        consensus_mode: Some(consensus),
+                        budget: options.budget.clone(),
+                        seed: Some(base_seed.wrapping_add(u64::from(run_idx))),
+                        temperature: None,
+                    };
+                    let started = Instant::now();
+                    let record = match self.execute_with_options(task, exec_opts).await {
+                        Ok(result) => {
+                            let latency_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let (input_tokens, output_tokens) =
+                                self.run_tokens(result.run_id).await?;
+                            DatasetRecord::from_result(
+                                dataset_task,
+                                &result,
+                                input_tokens,
+                                output_tokens,
+                                latency_ms,
+                            )
+                        }
+                        Err(ConvergeError::Cancelled) => return Err(ConvergeError::Cancelled),
+                        Err(err) => {
+                            let latency_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            DatasetRecord::from_error(dataset_task, &err, latency_ms)
+                        }
+                    };
+                    records.push(record);
+                }
+
+                let successful = records.iter().filter(|r| r.success()).count();
+                success_rates.push(ratio(successful, records.len()));
+
+                let scored: Vec<&DatasetRecord> = records
+                    .iter()
+                    .filter(|r| r.expected_match.is_some())
+                    .collect();
+                if !scored.is_empty() {
+                    let matched = scored
+                        .iter()
+                        .filter(|r| r.expected_match == Some(true))
+                        .count();
+                    accuracies.push(ratio(matched, scored.len()));
+                }
+
+                token_means.push(mean(
+                    records
+                        .iter()
+                        .map(|r| (r.input_tokens + r.output_tokens) as f64),
+                ));
+                latency_means.push(mean(records.iter().map(|r| r.latency_ms as f64)));
+            }
+
+            let (accuracy_mean, accuracy_std) = if accuracies.is_empty() {
+                (None, None)
+            } else {
+                (
+                    Some(mean(accuracies.iter().copied())),
+                    Some(dispersion(accuracies.iter().copied())),
+                )
+            };
+            summaries.push(ArmComparisonSummary {
+                arm,
+                runs: options.runs,
+                task_success_rate_mean: mean(success_rates.iter().copied()),
+                task_success_rate_std: dispersion(success_rates.iter().copied()),
+                accuracy_mean,
+                accuracy_std,
+                mean_tokens: mean(token_means.iter().copied()),
+                mean_latency_ms: mean(latency_means.iter().copied()),
+                improvement_rate_vs_single_pp: 0.0,
+            });
+        }
+
+        let single_primary = summaries
+            .first()
+            .map_or(0.0, |s| s.accuracy_mean.unwrap_or(s.task_success_rate_mean));
+        for summary in &mut summaries {
+            let primary = summary
+                .accuracy_mean
+                .unwrap_or(summary.task_success_rate_mean);
+            summary.improvement_rate_vs_single_pp = (primary - single_primary) * 100.0;
+        }
+
+        let report = ComparisonReport {
+            tasks: selected.len(),
+            runs: options.runs,
+            exploratory: selected.len() < 30,
+            arms: summaries,
+        };
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|err| ConvergeError::Config(format!("comparison json: {err}")))?;
+        fs::write(dir.join("comparison.json"), json)
+            .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
+        fs::write(dir.join("comparison.md"), comparison_markdown(&report))
+            .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
+        Ok(report)
+    }
+}
+
+fn comparison_markdown(report: &ComparisonReport) -> String {
+    let mut text = String::from("# Eşit bütçeli strateji karşılaştırması (§14.3, P2-10)\n\n");
+    text.push_str(&format!(
+        "- görev sayısı: {}\n- tekrar (--runs): {}\n- kapsam: {}\n\n",
+        report.tasks,
+        report.runs,
+        if report.exploratory {
+            "keşifsel (N < 30)"
+        } else {
+            "doğrulayıcı (N >= 30)"
+        }
+    ));
+    text.push_str(
+        "| Kol | Task Success Rate (ort ± σ) | Doğruluk (ort ± σ) | İyileşme (pp) | Ort. Token | Ort. Gecikme (ms) |\n\
+         |---|---|---|---|---|---|\n",
+    );
+    for arm in &report.arms {
+        let acc = match (arm.accuracy_mean, arm.accuracy_std) {
+            (Some(m), Some(s)) => format!("{m:.4} ± {s:.4}"),
+            _ => "-".to_string(),
+        };
+        text.push_str(&format!(
+            "| {} | {:.4} ± {:.4} | {acc} | {:+.2} pp | {:.1} | {:.1} |\n",
+            arm.arm.label(),
+            arm.task_success_rate_mean,
+            arm.task_success_rate_std,
+            arm.improvement_rate_vs_single_pp,
+            arm.mean_tokens,
+            arm.mean_latency_ms
+        ));
+    }
+    text
 }
 
 fn load_records(path: &Path) -> Result<Vec<DatasetRecord>, ConvergeError> {

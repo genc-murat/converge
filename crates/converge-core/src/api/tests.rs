@@ -2588,3 +2588,73 @@ async fn c4_resume_with_smaller_limit_preserves_prior_completed_records() {
     std::fs::remove_dir_all(&dir).unwrap();
     close_databases(&[&converge.engine.pool], &path).await;
 }
+
+#[tokio::test]
+async fn p2_10_compare_strategies_runs_three_arms_with_repeats_and_writes_report() {
+    let path = temp_path();
+    let dir = std::env::temp_dir().join(format!("converge-p2-10-{}", Uuid::new_v4()));
+    let cfg = config(&path);
+    let converge = Converge::with_provider(
+        cfg,
+        Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let tasks = vec![
+        crate::dataset::DatasetTask {
+            task_id: "c1".to_string(),
+            prompt: "One".to_string(),
+            task_type: None,
+            expected_output: Some("answer from Mistral-7B".to_string()),
+        },
+        crate::dataset::DatasetTask {
+            task_id: "c2".to_string(),
+            prompt: "Two".to_string(),
+            task_type: None,
+            expected_output: Some("answer from Qwen2.5-3B".to_string()),
+        },
+    ];
+    let report = converge
+        .compare_strategies(
+            &tasks,
+            &dir,
+            crate::dataset::ComparisonOptions {
+                limit: None,
+                runs: 3,
+                budget: Some(BudgetOverrides {
+                    max_rounds: Some(1),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.tasks, 2);
+    assert_eq!(report.runs, 3);
+    assert!(report.exploratory);
+    assert_eq!(report.arms.len(), 3);
+    assert_eq!(
+        report.arms[0].arm,
+        crate::dataset::ComparisonArm::SingleBest
+    );
+    assert_eq!(
+        report.arms[1].arm,
+        crate::dataset::ComparisonArm::MajorityVote
+    );
+    assert_eq!(
+        report.arms[2].arm,
+        crate::dataset::ComparisonArm::AdaptiveHybrid
+    );
+    assert!(dir.join("comparison.json").exists());
+    let md = std::fs::read_to_string(dir.join("comparison.md")).unwrap();
+    assert!(md.contains("single_best"));
+    assert!(md.contains("majority_vote"));
+    assert!(md.contains("adaptive_hybrid"));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    close_databases(&[&converge.engine.pool], &path).await;
+}

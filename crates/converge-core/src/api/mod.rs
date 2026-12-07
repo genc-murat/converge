@@ -163,6 +163,10 @@ impl Converge {
         self.engine.config.general.default_consensus
     }
 
+    pub fn default_seed(&self) -> u64 {
+        self.engine.config.general.seed
+    }
+
     pub fn profiles(&self) -> BTreeMap<String, ModelProfile> {
         self.engine.profiles_snapshot()
     }
