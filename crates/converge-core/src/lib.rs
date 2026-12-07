@@ -32,7 +32,10 @@ pub mod validators;
 pub mod visible;
 pub mod weights;
 
-pub use api::{Converge, Engine, parse_task_type, task_from_file, task_from_toml};
+pub use api::{
+    Converge, Engine, parse_consensus_mode, parse_strategy, parse_task_type, task_from_file,
+    task_from_toml,
+};
 pub use config::Config;
 pub use converge_models as models;
 pub use converge_providers as providers;

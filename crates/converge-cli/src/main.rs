@@ -17,7 +17,10 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 #[cfg(feature = "benchmark")]
 use converge_bench_phase0::cli::BenchmarkArgs;
 use converge_core::models::{BudgetOverrides, ConvergeError, ExitCode as ConvergeExit, Task};
-use converge_core::{Config, Converge, parse_task_type, storage, task_from_file};
+use converge_core::{
+    Config, Converge, parse_consensus_mode, parse_strategy, parse_task_type, storage,
+    task_from_file,
+};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -72,6 +75,10 @@ struct RunArgs {
     output: Option<PathBuf>,
     #[arg(long, value_name = "TYPE")]
     task_type: Option<String>,
+    #[arg(long, value_name = "STRATEGY")]
+    strategy: Option<String>,
+    #[arg(long, value_name = "MODE")]
+    consensus: Option<String>,
     #[arg(long)]
     max_rounds: Option<u8>,
 }
@@ -103,6 +110,10 @@ struct DatasetRunArgs {
     /// Run at most this many tasks, in file order.
     #[arg(long)]
     limit: Option<usize>,
+    #[arg(long, value_name = "STRATEGY")]
+    strategy: Option<String>,
+    #[arg(long, value_name = "MODE")]
+    consensus: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -185,8 +196,14 @@ async fn main() -> ExitCode {
 /// result written to stdout or `--output`. The exit code is the termination's (§9 table),
 /// so a quality-gate veto still writes its result and exits 4.
 async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
+    let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
     let mut task = match (&args.task, &args.file) {
-        (Some(prompt), _) => Task::new(prompt.clone()),
+        (Some(prompt), _) => {
+            let mut task = Task::new(prompt.clone());
+            task.strategy = converge.default_strategy();
+            task.consensus_mode = converge.default_consensus();
+            task
+        }
         (None, Some(path)) => task_from_file(path)?,
         (None, None) => {
             return Err(ConvergeError::Config(
@@ -197,6 +214,12 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
     if let Some(name) = &args.task_type {
         task.task_type = parse_task_type(name)?;
     }
+    if let Some(name) = &args.strategy {
+        task.strategy = parse_strategy(name)?;
+    }
+    if let Some(name) = &args.consensus {
+        task.consensus_mode = parse_consensus_mode(name)?;
+    }
     if let Some(rounds) = args.max_rounds {
         // §7.2: the CLI value wins over the task file, field by field.
         task.budget = Some(BudgetOverrides {
@@ -205,7 +228,6 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
         });
     }
 
-    let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
     install_shutdown(&converge);
     let result = converge.execute(task).await?;
     let json = serde_json::to_string_pretty(&result)
@@ -223,10 +245,18 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
 /// `report.md`. A run's own termination is part of the report, so the batch exits 0
 /// unless it could not run at all.
 async fn dataset_run(args: DatasetRunArgs) -> Result<ExitCode, ConvergeError> {
+    let strategy = args.strategy.as_deref().map(parse_strategy).transpose()?;
+    let consensus = args
+        .consensus
+        .as_deref()
+        .map(parse_consensus_mode)
+        .transpose()?;
     let tasks = converge_core::dataset::load(&args.dataset)?;
     let converge = Arc::new(Converge::from_file(CONFIG_PATH).await?);
     install_shutdown(&converge);
-    let records = converge.run_dataset(&tasks, args.limit).await?;
+    let records = converge
+        .run_dataset_with(&tasks, args.limit, strategy, consensus)
+        .await?;
     converge_core::dataset::write(&args.output, &records)?;
     let successful = records.iter().filter(|record| record.success()).count();
     println!(

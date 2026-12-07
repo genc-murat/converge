@@ -72,3 +72,15 @@ pub fn parse_task_type(name: &str) -> Result<TaskType, ConvergeError> {
     serde_json::from_value(serde_json::Value::String(name.to_string()))
         .map_err(|err| ConvergeError::Config(format!("unknown task type `{name}`: {err}")))
 }
+
+/// `--strategy`: the snake_case name of a [`Strategy`].
+pub fn parse_strategy(name: &str) -> Result<Strategy, ConvergeError> {
+    serde_json::from_value(serde_json::Value::String(name.to_string()))
+        .map_err(|err| ConvergeError::Config(format!("unknown strategy `{name}`: {err}")))
+}
+
+/// `--consensus`: the snake_case name of a [`ConsensusMode`].
+pub fn parse_consensus_mode(name: &str) -> Result<ConsensusMode, ConvergeError> {
+    serde_json::from_value(serde_json::Value::String(name.to_string()))
+        .map_err(|err| ConvergeError::Config(format!("unknown consensus mode `{name}`: {err}")))
+}

@@ -20,7 +20,7 @@ use uuid::Uuid;
 use converge_models::ConvergeError;
 use converge_models::consensus::{ConsensusResult, Flag};
 use converge_models::run::TerminationReason;
-use converge_models::task::{Task, TaskType};
+use converge_models::task::{ConsensusMode, Strategy, Task, TaskType};
 
 use crate::api::{Converge, parse_task_type};
 
@@ -162,9 +162,25 @@ impl Converge {
         tasks: &[DatasetTask],
         limit: Option<usize>,
     ) -> Result<Vec<DatasetRecord>, ConvergeError> {
+        self.run_dataset_with(tasks, limit, None, None).await
+    }
+
+    /// Variant of [`Converge::run_dataset`] that applies optional `strategy` and `consensus`
+    /// overrides (defaulting to the engine config defaults when `None`).
+    pub async fn run_dataset_with(
+        &self,
+        tasks: &[DatasetTask],
+        limit: Option<usize>,
+        strategy: Option<Strategy>,
+        consensus: Option<ConsensusMode>,
+    ) -> Result<Vec<DatasetRecord>, ConvergeError> {
+        let strategy = strategy.unwrap_or_else(|| self.default_strategy());
+        let consensus = consensus.unwrap_or_else(|| self.default_consensus());
         let mut records = Vec::new();
         for dataset_task in tasks.iter().take(limit.unwrap_or(tasks.len())) {
-            let task = dataset_task.to_task()?;
+            let mut task = dataset_task.to_task()?;
+            task.strategy = strategy;
+            task.consensus_mode = consensus;
             let started = Instant::now();
             let result = self.execute(task).await?;
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

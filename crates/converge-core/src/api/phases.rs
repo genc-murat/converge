@@ -7,7 +7,7 @@ use std::time::Duration;
 use chrono::Utc;
 use converge_models::{
     Candidate, CandidateKind, CheckStatus, ConsensusMode, ConvergeError, ExecutionBudget,
-    FinishReason, ModelConfig, ProviderError, ReviewSession, Task, TaskType, TokenUsage,
+    FinishReason, ModelConfig, ProviderError, ReviewSession, Strategy, Task, TaskType, TokenUsage,
     ValidationCheck, ValidationStatus,
 };
 use converge_providers::{GenerationRequest, ModelProvider};
@@ -16,7 +16,9 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::Engine;
-use super::decide::{RoundState, active_set, review_policy, round_state, score, synthesis_pair};
+use super::decide::{
+    RoundState, active_set, review_policy, round_state, score, synthesis_pair, zero_review_active,
+};
 use crate::request::{Policy, Record};
 use crate::rubric::Rubric;
 use crate::storage::{self, Job, LlmPhase};
@@ -588,11 +590,11 @@ impl Engine {
             models,
             budget,
         } = *round;
-        if task.consensus_mode != ConsensusMode::Hybrid {
+        if task.strategy == Strategy::SingleBest || task.consensus_mode != ConsensusMode::Hybrid {
             return Ok(());
         }
         let active = active_set(candidates, round);
-        if active.len() < 2 {
+        if active.len() < 2 || zero_review_active(&self.config, task, &active) {
             return Ok(());
         }
         let state = round_state(

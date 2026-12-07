@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use converge_models::{
-    Candidate, CandidateKind, ConfidenceBand, ConsensusResult, ConvergeError, ExecutionBudget,
-    Flag, ModelConfig, ModelProfile, ReviewSession, Task, TerminationReason, ValidationState,
+    Candidate, CandidateKind, ConfidenceBand, ConsensusMode, ConsensusResult, ConvergeError,
+    ExecutionBudget, Flag, ModelConfig, ModelProfile, ReviewSession, Strategy, Task,
+    TerminationReason, ValidationState,
 };
 use uuid::Uuid;
 
@@ -86,8 +87,11 @@ pub(super) fn decide(
     // recorded round, which is where `execute` stopped asking.
     let mut previous: Option<RoundState> = None;
     let mut terminal = None;
+    let mut terminal_zero_review = false;
     for &round in &rounds {
         let active = active_set(candidates, round);
+        let round_sess = round_sessions(sessions, round, &active);
+        let is_zero_review = zero_review_active(config, task, &active) && round_sess.is_empty();
         let state = round_state(
             config,
             task,
@@ -97,6 +101,11 @@ pub(super) fn decide(
             round,
             profiles,
         );
+        if is_zero_review {
+            terminal = Some((state, TerminationReason::Converged));
+            terminal_zero_review = true;
+            break;
+        }
         let stopped = convergence::stop(
             &convergence::AfterRound {
                 round,
@@ -127,67 +136,101 @@ pub(super) fn decide(
         push(&mut flags, flag);
     }
 
-    // §5: the critical-disagreement stop — no reviewer to add, and no revision left.
-    let revised = candidates.iter().any(|candidate| {
-        candidate.round == last_round && candidate.kind == CandidateKind::Revision
-    });
-    let forced_band = revision::stop(
-        state.rater,
-        config.orchestration.critical_disagreement_below,
-        false,
-        revised,
-    )
-    .map(|stopped| {
-        termination = stopped.termination;
-        push(&mut flags, stopped.flag);
-        stopped.confidence_band
-    });
-
-    // §4.7.1 then §4.7.2: an accepted synthesis is the final answer; otherwise the chain.
     let minimum = config.consensus.minimum_quality_score;
-    let outcome = synthesis_outcome(config, task, &state, candidates, sessions, last_round);
-    let chain = || -> Result<(Ruled, converge_models::FinalSource), ConvergeError> {
-        let ordered: Vec<(Candidate, f64)> = state
-            .ordered
-            .iter()
-            .map(|ruled| (ruled.candidate.clone(), ruled.quality_score))
-            .collect();
-        let (final_candidate, source) =
-            synthesis::fallback(&ordered, minimum).ok_or_else(insufficient)?;
-        let ruled = state
-            .ordered
-            .iter()
-            .find(|ruled| ruled.candidate.id == final_candidate.id)
-            .expect("the fallback chain picks from the ordered candidates")
-            .clone();
-        Ok((ruled, source))
-    };
+    let mut forced_band = None;
     let mut synthesis_pair = None;
-    let (final_ruled, mut final_source) = match outcome {
-        Some(outcome) if outcome.accepted => {
-            synthesis_pair = Some(outcome.pair);
-            (outcome.ruled, converge_models::FinalSource::Synthesis)
-        }
-        Some(outcome) => {
-            for flag in outcome.flags {
-                push(&mut flags, flag);
-            }
-            chain()?
-        }
-        None => chain()?,
-    };
+    let (final_ruled, mut final_source, confidence_signal, mut confidence_band) =
+        if terminal_zero_review {
+            let final_ruled = state.ordered.first().cloned().ok_or_else(insufficient)?;
+            let val_status = final_ruled
+                .candidate
+                .validation
+                .as_ref()
+                .map_or(ValidationState::NotConfigured, |v| v.status);
+            let signal = match val_status {
+                ValidationState::Passed => {
+                    0.4 * 1.0 + 0.3 * state.answer_agreement + 0.3 * final_ruled.v
+                }
+                ValidationState::Failed => 0.0,
+                ValidationState::NotConfigured | ValidationState::Skipped => 0.5,
+            };
+            let band_val = band(
+                signal,
+                config.consensus.low_confidence_below,
+                config.consensus.high_confidence_above,
+            );
+            (
+                final_ruled,
+                converge_models::FinalSource::BestCandidate,
+                signal,
+                band_val,
+            )
+        } else {
+            // §5: the critical-disagreement stop — no reviewer to add, and no revision left.
+            let revised = candidates.iter().any(|candidate| {
+                candidate.round == last_round && candidate.kind == CandidateKind::Revision
+            });
+            forced_band = revision::stop(
+                state.rater,
+                config.orchestration.critical_disagreement_below,
+                false,
+                revised,
+            )
+            .map(|stopped| {
+                termination = stopped.termination;
+                push(&mut flags, stopped.flag);
+                stopped.confidence_band
+            });
 
-    // §4.6: the final candidate's confidence signal and band.
-    let confidence_signal =
-        0.4 * (final_ruled.consensus_score / 10.0) + 0.3 * state.rater + 0.3 * final_ruled.v;
-    let mut confidence_band = band(
-        confidence_signal,
-        config.consensus.low_confidence_below,
-        config.consensus.high_confidence_above,
-    );
-    if flags.contains(&Flag::InsufficientReviewers) {
-        confidence_band = step_down(confidence_band);
-    }
+            // §4.7.1 then §4.7.2: an accepted synthesis is the final answer; otherwise the chain.
+            let outcome = synthesis_outcome(config, task, &state, candidates, sessions, last_round);
+            let chain = || -> Result<(Ruled, converge_models::FinalSource), ConvergeError> {
+                let ordered: Vec<(Candidate, f64)> = state
+                    .ordered
+                    .iter()
+                    .map(|ruled| (ruled.candidate.clone(), ruled.quality_score))
+                    .collect();
+                let (final_candidate, source) =
+                    synthesis::fallback(&ordered, minimum).ok_or_else(insufficient)?;
+                let ruled = state
+                    .ordered
+                    .iter()
+                    .find(|ruled| ruled.candidate.id == final_candidate.id)
+                    .expect("the fallback chain picks from the ordered candidates")
+                    .clone();
+                Ok((ruled, source))
+            };
+            let (final_ruled, final_source) = match outcome {
+                Some(outcome) if outcome.accepted => {
+                    synthesis_pair = Some(outcome.pair);
+                    (outcome.ruled, converge_models::FinalSource::Synthesis)
+                }
+                Some(outcome) => {
+                    for flag in outcome.flags {
+                        push(&mut flags, flag);
+                    }
+                    chain()?
+                }
+                None => chain()?,
+            };
+            let confidence_signal = 0.4 * (final_ruled.consensus_score / 10.0)
+                + 0.3 * state.rater
+                + 0.3 * final_ruled.v;
+            let mut confidence_band = band(
+                confidence_signal,
+                config.consensus.low_confidence_below,
+                config.consensus.high_confidence_above,
+            );
+            if flags.contains(&Flag::InsufficientReviewers) {
+                confidence_band = step_down(confidence_band);
+            }
+            (
+                final_ruled,
+                final_source,
+                confidence_signal,
+                confidence_band,
+            )
+        };
     let validation = final_ruled
         .candidate
         .validation
@@ -203,8 +246,8 @@ pub(super) fn decide(
     if let Some(forced) = forced_band {
         confidence_band = forced;
     }
-    // §4.2.6/§5: the quality gate is its own mandatory stop.
-    if let Some(veto) = quality::gate(final_ruled.quality_score, minimum) {
+    // §4.2.6/§5: the quality gate is its own mandatory stop (not applied on zero-review).
+    if !terminal_zero_review && let Some(veto) = quality::gate(final_ruled.quality_score, minimum) {
         push(&mut flags, veto.flag);
         confidence_band = ConfidenceBand::Low;
         final_source = veto.final_source;
@@ -390,6 +433,34 @@ pub(super) fn by_consensus(state: &RoundState) -> Vec<&Ruled> {
     ruled
 }
 
+/// Whether the active round resolves directly from external validation or single-model
+/// execution with zero peer review and zero synthesis.
+pub(super) fn zero_review_active(config: &Config, task: &Task, active: &[Candidate]) -> bool {
+    if task.strategy == Strategy::SingleBest || task.consensus_mode == ConsensusMode::VerifyOnly {
+        return true;
+    }
+    if !code_compile_enabled(config) {
+        return false;
+    }
+    let mut passed_code: Option<&str> = None;
+    for candidate in active {
+        let is_passed = candidate
+            .validation
+            .as_ref()
+            .is_some_and(|val| val.status == ValidationState::Passed);
+        if !is_passed {
+            continue;
+        }
+        let code = validators::extract_code(&candidate.content).trim();
+        match passed_code {
+            None => passed_code = Some(code),
+            Some(first) if first != code => return false,
+            Some(_) => {}
+        }
+    }
+    passed_code.is_some()
+}
+
 /// §4.2–§4.6 over one round's recorded answers: weights, the §4.2.4 ranks and scores, the
 /// §4.2.7 order, the §4.3 agreements and the §5 producer ranking.
 pub(super) fn round_state(
@@ -410,6 +481,88 @@ pub(super) fn round_state(
         .any(|candidate| !data::fits(&candidate.content))
     {
         push(&mut flags, Flag::ContextOverflow);
+    }
+
+    let families: HashMap<String, String> = models
+        .iter()
+        .map(|model| (model.id.clone(), model.family.clone()))
+        .collect();
+
+    if sessions.is_empty() && zero_review_active(config, task, candidates) {
+        let mut sorted: Vec<&Candidate> = candidates.iter().collect();
+        let val_priority = |candidate: &Candidate| -> u8 {
+            if !validators_enabled {
+                return 1;
+            }
+            match candidate
+                .validation
+                .as_ref()
+                .map_or(ValidationState::NotConfigured, |v| v.status)
+            {
+                ValidationState::Passed => 0,
+                ValidationState::NotConfigured | ValidationState::Skipped => 1,
+                ValidationState::Failed => 2,
+            }
+        };
+        let seeded_quality = |candidate: &Candidate| -> f64 {
+            profiles
+                .get(&candidate.model_id)
+                .filter(|profile| profile.observations.generation > 0)
+                .map_or(0.5, |profile| profile.generation_quality)
+        };
+        sorted.sort_by(|a, b| {
+            val_priority(a)
+                .cmp(&val_priority(b))
+                .then_with(|| {
+                    validation_score(b, validators_enabled)
+                        .total_cmp(&validation_score(a, validators_enabled))
+                })
+                .then_with(|| seeded_quality(b).total_cmp(&seeded_quality(a)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let len = sorted.len();
+        let denom = len.saturating_sub(1).max(1) as f64;
+        let mut ordered = Vec::with_capacity(len);
+        let mut producer_inputs = Vec::with_capacity(len);
+        for (pos, candidate) in sorted.into_iter().enumerate() {
+            let rank = pos as f64 / denom;
+            let v = validation_score(candidate, validators_enabled);
+            let is_passed = validators_enabled
+                && candidate
+                    .validation
+                    .as_ref()
+                    .is_some_and(|val| val.status == ValidationState::Passed);
+            let quality_score = if is_passed {
+                10.0
+            } else {
+                (seeded_quality(candidate) * 10.0).clamp(0.0, 10.0)
+            };
+            producer_inputs.push((candidate.model_id.as_str(), rank, quality_score));
+            ordered.push(Ruled {
+                candidate: candidate.clone(),
+                quality_score,
+                v,
+                consensus_score: 10.0 * (1.0 - rank),
+            });
+        }
+        let producers = ranking::producers(&producer_inputs);
+        let answers = agreement::answer_agreement(
+            candidates,
+            task.task_type,
+            &config.validators.enabled,
+            &families,
+        );
+        if answers.degenerate {
+            push(&mut flags, Flag::AnswerAgreementDegenerate);
+        }
+        return RoundState {
+            ordered,
+            flags,
+            rater: answers.value,
+            answer_agreement: answers.value,
+            producers,
+        };
     }
 
     let panel_weights = weights::reviewer_weights(
@@ -526,10 +679,6 @@ pub(super) fn round_state(
     if rater.insufficient_data {
         push(&mut flags, Flag::InsufficientAgreementData);
     }
-    let families: HashMap<String, String> = models
-        .iter()
-        .map(|model| (model.id.clone(), model.family.clone()))
-        .collect();
     let answers = agreement::answer_agreement(
         candidates,
         task.task_type,

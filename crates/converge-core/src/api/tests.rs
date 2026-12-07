@@ -1650,3 +1650,183 @@ fn validation_aware_synthesis_pair_skips_sole_passed_and_pairs_multiple_passed()
     assert_eq!(c1.candidate.model_id, "p1");
     assert_eq!(c2.candidate.model_id, "p2");
 }
+
+struct CodePanelProvider {
+    calls: Mutex<usize>,
+    valid_model: String,
+    valid_code: String,
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for CodePanelProvider {
+    async fn generate(
+        &self,
+        request: GenerationRequest,
+    ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+        *self.calls.lock().unwrap() += 1;
+        let content = if request.model == self.valid_model {
+            self.valid_code.clone()
+        } else {
+            "pub fn broken( {".to_string()
+        };
+        Ok(converge_providers::GenerationResponse {
+            content,
+            finish_reason: FinishReason::Stop,
+            input_tokens: Some(12),
+            output_tokens: Some(8),
+            latency_ms: 1,
+        })
+    }
+
+    async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+        Ok(ProviderHealth {
+            healthy: true,
+            latency_ms: Some(0),
+            message: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn verify_only_panel_skips_review_and_synthesis_and_replays_cleanly() {
+    use converge_models::{ConfidenceBand, ConsensusMode};
+
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec!["code-compile".to_string()];
+    let pool = storage::open(&path).await.unwrap();
+    let calls = Arc::new(CodePanelProvider {
+        calls: Mutex::new(0),
+        valid_model: "Gemma-3-4B".to_string(),
+        valid_code: "pub fn valid_answer() -> i32 { 42 }".to_string(),
+    });
+    let engine = Engine {
+        pool: pool.clone(),
+        provider: Arc::clone(&calls) as Arc<dyn ModelProvider>,
+        config: cfg,
+        interrupted: Arc::new(AtomicBool::new(false)),
+        profiles: Default::default(),
+    };
+
+    let mut task = Task::new("Return a function returning 42");
+    task.task_type = TaskType::Code;
+    task.consensus_mode = ConsensusMode::VerifyOnly;
+
+    let result = engine.execute(task).await.unwrap();
+    assert_eq!(*calls.calls.lock().unwrap(), 3);
+    assert_eq!(result.answer, "pub fn valid_answer() -> i32 { 42 }");
+    assert_eq!(result.final_source, FinalSource::BestCandidate);
+    assert_eq!(result.termination, TerminationReason::Converged);
+    assert_eq!(result.confidence_band, ConfidenceBand::High);
+    assert_eq!(result.rounds, 1);
+    assert!(
+        storage::load_review_sessions(&pool, result.run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        storage::load_candidates(&pool, result.run_id)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let replayed = engine.replay(result.run_id).await.unwrap();
+    assert_eq!(replayed, result);
+    close_databases(&[&pool], &path).await;
+}
+
+#[tokio::test]
+async fn single_best_strategy_runs_one_strongest_model_without_review_and_replays() {
+    use converge_models::{ConfidenceBand, ModelProfile};
+
+    let path = temp_path();
+    let cfg = config(&path);
+    let mut profiles = std::collections::BTreeMap::new();
+    for (id, q) in [("qwen", 0.60), ("gemma", 0.50), ("phi", 0.92)] {
+        let mut profile = ModelProfile::cold_start(id);
+        profile.generation_quality = q;
+        profile.observations.generation = 4;
+        profiles.insert(id.to_string(), profile);
+    }
+
+    let pool = storage::open(&path).await.unwrap();
+    let provider = Arc::new(Scripted {
+        calls: Mutex::new(0),
+    });
+    let engine = Engine {
+        pool: pool.clone(),
+        provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        config: cfg,
+        interrupted: Arc::new(AtomicBool::new(false)),
+        profiles,
+    };
+
+    let mut task = Task::new("Summarize the release changelog");
+    task.strategy = Strategy::SingleBest;
+
+    let result = engine.execute(task).await.unwrap();
+    assert_eq!(*provider.calls.lock().unwrap(), 1);
+    assert_eq!(result.answer, "answer from phi4-mini");
+    assert_eq!(result.final_source, FinalSource::BestCandidate);
+    assert_eq!(result.termination, TerminationReason::Converged);
+    assert_eq!(result.confidence_band, ConfidenceBand::Medium);
+    assert_eq!(result.rounds, 1);
+    assert!(
+        storage::load_review_sessions(&pool, result.run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let replayed = engine.replay(result.run_id).await.unwrap();
+    assert_eq!(replayed, result);
+    close_databases(&[&pool], &path).await;
+}
+
+#[tokio::test]
+async fn hybrid_verify_first_short_circuits_sole_passing_candidate_and_replays() {
+    use converge_models::{ConfidenceBand, ConsensusMode};
+
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec!["code-compile".to_string()];
+    let pool = storage::open(&path).await.unwrap();
+    let provider = Arc::new(CodePanelProvider {
+        calls: Mutex::new(0),
+        valid_model: "Gemma-3-4B".to_string(),
+        valid_code: "pub fn answer() -> i32 { 7 }".to_string(),
+    });
+    let engine = Engine {
+        pool: pool.clone(),
+        provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        config: cfg,
+        interrupted: Arc::new(AtomicBool::new(false)),
+        profiles: Default::default(),
+    };
+
+    let mut task = Task::new("Return 7");
+    task.task_type = TaskType::Code;
+    task.strategy = Strategy::Adaptive;
+    task.consensus_mode = ConsensusMode::Hybrid;
+
+    let result = engine.execute(task).await.unwrap();
+    assert_eq!(*provider.calls.lock().unwrap(), 3);
+    assert_eq!(result.answer, "pub fn answer() -> i32 { 7 }");
+    assert_eq!(result.final_source, FinalSource::BestCandidate);
+    assert_eq!(result.termination, TerminationReason::Converged);
+    assert_eq!(result.confidence_band, ConfidenceBand::High);
+    assert_eq!(result.rounds, 1);
+    assert!(
+        storage::load_review_sessions(&pool, result.run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let replayed = engine.replay(result.run_id).await.unwrap();
+    assert_eq!(replayed, result);
+    close_databases(&[&pool], &path).await;
+}

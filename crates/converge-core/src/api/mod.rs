@@ -31,8 +31,9 @@ use std::time::Instant;
 
 use chrono::Utc;
 use converge_models::{
-    Candidate, ConsensusResult, ConvergeError, ExecutionBudget, FinalSource, Flag, ModelConfig,
-    ModelProfile, ReviewSession, RunState, RunStatus, Strategy, Task, TerminationReason,
+    Candidate, ConsensusMode, ConsensusResult, ConvergeError, ExecutionBudget, FinalSource, Flag,
+    ModelConfig, ModelProfile, ReviewSession, RunState, RunStatus, Strategy, Task,
+    TerminationReason,
 };
 use converge_providers::{ModelProvider, OpenAiCompatibleProvider};
 use sqlx::SqlitePool;
@@ -45,7 +46,9 @@ use crate::config::Config;
 use crate::rubric::Rubric;
 use crate::{seeding, storage, templates, utility};
 
-pub use task_file::{parse_task_type, task_from_file, task_from_toml};
+pub use task_file::{
+    parse_consensus_mode, parse_strategy, parse_task_type, task_from_file, task_from_toml,
+};
 
 /// §13: the round a fresh run starts at; the checkpoint always names the next one.
 const FIRST_ROUND: u8 = 1;
@@ -84,6 +87,14 @@ impl Converge {
 
     pub async fn execute(&self, task: Task) -> Result<ConsensusResult, ConvergeError> {
         self.engine.execute(task).await
+    }
+
+    pub fn default_strategy(&self) -> Strategy {
+        self.engine.config.general.default_strategy
+    }
+
+    pub fn default_consensus(&self) -> ConsensusMode {
+        self.engine.config.general.default_consensus
     }
 
     pub async fn get_run(&self, run_id: Uuid) -> Result<RunState, ConvergeError> {
@@ -599,31 +610,32 @@ impl Engine {
 
     /// §3.7: `all_models` generates with the whole enabled portfolio, `adaptive` starts from
     /// `initial_models` (ordered by seeded `generation_quality` descending when calibrated,
-    /// preserving config order on cold start or ties).
+    /// preserving config order on cold start or ties), and `single_best` runs only the top
+    /// seeded (or first enabled) model.
     fn models_for(&self, task: &Task) -> Vec<ModelConfig> {
         let enabled: Vec<ModelConfig> = self.config.enabled_models().cloned().collect();
+        let rank_by_quality = |models: Vec<ModelConfig>| -> Vec<ModelConfig> {
+            let mut indexed: Vec<(usize, ModelConfig)> = models.into_iter().enumerate().collect();
+            if indexed.iter().any(|(_, model)| {
+                self.profiles
+                    .get(&model.id)
+                    .is_some_and(|profile| profile.observations.generation > 0)
+            }) {
+                indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+                    self.model_utility(&b.id)
+                        .total_cmp(&self.model_utility(&a.id))
+                        .then_with(|| idx_a.cmp(idx_b))
+                });
+            }
+            indexed.into_iter().map(|(_, model)| model).collect()
+        };
         match task.strategy {
             Strategy::AllModels => enabled,
-            Strategy::Adaptive => {
-                let mut indexed: Vec<(usize, ModelConfig)> =
-                    enabled.into_iter().enumerate().collect();
-                if indexed.iter().any(|(_, model)| {
-                    self.profiles
-                        .get(&model.id)
-                        .is_some_and(|profile| profile.observations.generation > 0)
-                }) {
-                    indexed.sort_by(|(idx_a, a), (idx_b, b)| {
-                        self.model_utility(&b.id)
-                            .total_cmp(&self.model_utility(&a.id))
-                            .then_with(|| idx_a.cmp(idx_b))
-                    });
-                }
-                indexed
-                    .into_iter()
-                    .take(self.config.orchestration.initial_models)
-                    .map(|(_, model)| model)
-                    .collect()
-            }
+            Strategy::Adaptive => rank_by_quality(enabled)
+                .into_iter()
+                .take(self.config.orchestration.initial_models)
+                .collect(),
+            Strategy::SingleBest => rank_by_quality(enabled).into_iter().take(1).collect(),
         }
     }
 

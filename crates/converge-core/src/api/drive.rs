@@ -7,12 +7,14 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use converge_models::{
     Candidate, ConsensusResult, ConvergeError, ExecutionBudget, ModelConfig, ReviewSession,
-    RunState, RunStatus, Task, ValidationState,
+    RunState, RunStatus, Strategy, Task, ValidationState,
 };
 use uuid::Uuid;
 
 use super::Engine;
-use super::decide::{RoundState, decide, limits, quality_gap, round_state, tokens};
+use super::decide::{
+    RoundState, decide, limits, quality_gap, round_state, tokens, zero_review_active,
+};
 use super::phases::{ReviewRound, RevisionRound, SynthesisRound};
 use crate::rubric::Rubric;
 use crate::{convergence, orchestration, revision, storage};
@@ -52,6 +54,43 @@ impl Engine {
             self.run_validation_phase(run_id, round, task, &mut active)
                 .await?;
             candidates.extend(active.iter().cloned());
+
+            if zero_review_active(&self.config, task, &active) {
+                let state = round_state(
+                    &self.config,
+                    task,
+                    &models,
+                    &active,
+                    &sessions,
+                    round,
+                    &self.profiles,
+                );
+                self.event(
+                    run_id,
+                    Some(round),
+                    "evaluation_completed",
+                    serde_json::json!({
+                        "candidates": active.len(),
+                        "rater_agreement": state.rater,
+                        "answer_agreement": state.answer_agreement,
+                        "consensus_score": state.ordered.first().map(|ruled| ruled.consensus_score),
+                        "quality_score": state.ordered.first().map(|ruled| ruled.quality_score),
+                    }),
+                )
+                .await?;
+                storage::save_round(
+                    &self.pool,
+                    &RunState {
+                        run_id,
+                        status: RunStatus::Running,
+                        termination: None,
+                        current_round: round + 1,
+                    },
+                    &[],
+                )
+                .await?;
+                break;
+            }
 
             let round_sessions = self
                 .run_review_phase(
@@ -225,7 +264,11 @@ impl Engine {
             temperature: self.config.general.temperature,
             max_output_tokens: budget.max_output_tokens,
             seed: self.config.general.seed,
-            min_successful_generations: self.config.orchestration.min_successful_generations,
+            min_successful_generations: if task.strategy == Strategy::SingleBest {
+                1
+            } else {
+                self.config.orchestration.min_successful_generations
+            },
             max_parallel_requests: budget.max_parallel_requests,
             request_timeout: Duration::from_secs(budget.request_timeout_seconds),
             max_retries: self.config.network.max_retries,

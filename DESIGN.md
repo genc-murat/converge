@@ -344,6 +344,8 @@ Paralel istek profili de artık tek faz içinde gerçekten eşzamanlı: `review`
 
 **Etkileşim:** `RankOnly` + `AllModels` birlikte geçerlidir (ör. hızlı, sentezsiz toplu test). Öncelik: CLI > `Task` > `[general] default_*` (§10).
 
+**Faz 0 v2 mimari yön notu:** Phase 0 (4 kol × 50 görev × 3 seed) ölçümlerine dayanarak iki yeni birinci sınıf seçenek ve bir kısa devre kuralı eklendi: (1) `ConsensusMode::VerifyOnly` (CLI `--consensus verify_only`): haricî doğrulayıcının (`code-compile` vb.) belirleyici olduğu panel koşularında review ve sentezi tamamen atlayarak en iyi doğrulanmış adayı seçer; (2) `Strategy::SingleBest` (CLI `--strategy single_best`): tohumlanmış `generation_quality` sırasına göre en güçlü tek modeli (soğuk başlangıçta config sırasındaki ilk etkin modeli) tek istekte çalıştırıp `BestCandidate` ile döner; (3) `ConsensusMode::Hybrid` altında doğrulayıcı `code-compile` etkin ve `Passed` adaylar özdeş (veya tek bir `Passed` aday mevcut) ise review ve sentez atlanarak doğrulanmış kazanan doğrudan kesinleşir (`zero_review_active`). Tüm sıfır-review yolları `replay` ile birebir deterministiktir.
+
 ## 4. Hybrid consensus
 
 ### 4.1 Rubric profilleri

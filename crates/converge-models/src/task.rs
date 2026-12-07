@@ -39,6 +39,8 @@ pub enum Strategy {
     Adaptive,
     /// Every `enabled` model in every round; no adaptive selection/growth (§3.7).
     AllModels,
+    /// Single strongest enabled model with no peer review or synthesis.
+    SingleBest,
 }
 
 /// Selection strategy of the result (§3.7).
@@ -49,6 +51,8 @@ pub enum ConsensusMode {
     Hybrid,
     /// Synthesis is skipped; the answer is picked from the rank order.
     RankOnly,
+    /// External validation only; peer review and synthesis are skipped.
+    VerifyOnly,
 }
 
 impl Task {
@@ -90,7 +94,11 @@ mod tests {
         assert_eq!(json, "\"code\"");
         let json = serde_json::to_string(&Strategy::AllModels).unwrap();
         assert_eq!(json, "\"all_models\"");
+        let json = serde_json::to_string(&Strategy::SingleBest).unwrap();
+        assert_eq!(json, "\"single_best\"");
         let json = serde_json::to_string(&ConsensusMode::RankOnly).unwrap();
         assert_eq!(json, "\"rank_only\"");
+        let json = serde_json::to_string(&ConsensusMode::VerifyOnly).unwrap();
+        assert_eq!(json, "\"verify_only\"");
     }
 }
