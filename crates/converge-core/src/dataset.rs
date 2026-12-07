@@ -258,10 +258,14 @@ impl Converge {
             .consensus
             .unwrap_or_else(|| self.default_consensus());
 
+        let mut ordered_keys: Vec<String> = Vec::new();
         let mut existing: HashMap<String, DatasetRecord> = HashMap::new();
         let mut completed: BTreeSet<String> = BTreeSet::new();
         if options.resume && runs_path.exists() {
             for record in load_records(&runs_path)? {
+                if !existing.contains_key(&record.task_id) {
+                    ordered_keys.push(record.task_id.clone());
+                }
                 if record.error.is_none() {
                     completed.insert(record.task_id.clone());
                 } else {
@@ -301,9 +305,9 @@ impl Converge {
                     )
                 }
                 Err(ConvergeError::Cancelled) => {
-                    let partial: Vec<DatasetRecord> = selected
+                    let partial: Vec<DatasetRecord> = ordered_keys
                         .iter()
-                        .filter_map(|t| existing.get(&t.task_id).cloned())
+                        .filter_map(|id| existing.get(id).cloned())
                         .collect();
                     fs::write(dir.join("report.md"), report(&partial)).map_err(|err| {
                         ConvergeError::Config(format!("output `{}`: {err}", dir.display()))
@@ -317,14 +321,22 @@ impl Converge {
                 }
             };
             append_record(&runs_path, &record)?;
+            if !existing.contains_key(&dataset_task.task_id) {
+                ordered_keys.push(dataset_task.task_id.clone());
+            }
             existing.insert(dataset_task.task_id.clone(), record);
         }
+
+        let all_records: Vec<DatasetRecord> = ordered_keys
+            .iter()
+            .filter_map(|id| existing.get(id).cloned())
+            .collect();
+        write(dir, &all_records)?;
 
         let final_records: Vec<DatasetRecord> = selected
             .iter()
             .filter_map(|t| existing.get(&t.task_id).cloned())
             .collect();
-        write(dir, &final_records)?;
         Ok(final_records)
     }
 }

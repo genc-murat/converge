@@ -11,6 +11,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::storage;
+
 /// Per-run execution overrides for [`super::Converge::execute_with_options`] and
 /// [`super::Converge::execute_stream`] (DESIGN §13).
 #[derive(Debug, Clone, Default)]
@@ -79,4 +81,39 @@ impl Drop for SinkGuard {
             guard.remove(&self.run_id);
         }
     }
+}
+
+pub(super) async fn emit_event(
+    pool: &sqlx::SqlitePool,
+    sinks: &EventSinks,
+    run_id: Uuid,
+    round: Option<u8>,
+    kind: &str,
+    payload: serde_json::Value,
+) -> Result<(), ConvergeError> {
+    let timestamp = Utc::now();
+    let payload_text = payload.to_string();
+    storage::append_event(
+        pool,
+        &storage::RunEvent {
+            run_id,
+            round,
+            kind,
+            payload: &payload_text,
+            created_at: timestamp,
+        },
+    )
+    .await?;
+    if let Ok(guard) = sinks.read() {
+        if let Some(tx) = guard.get(&run_id) {
+            let _ = tx.send(ProgressEvent {
+                run_id,
+                round,
+                kind: kind.to_string(),
+                payload,
+                timestamp,
+            });
+        }
+    }
+    Ok(())
 }

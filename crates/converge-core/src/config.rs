@@ -289,6 +289,11 @@ impl Config {
         for overrides in [task, cli].into_iter().flatten() {
             budget = budget.merge(overrides);
         }
+        let mut violations = Vec::new();
+        check_execution_budget(&budget, &mut violations);
+        if !violations.is_empty() {
+            return Err(config_error(violations));
+        }
         Ok(budget)
     }
 
@@ -466,14 +471,14 @@ impl Config {
                 ),
             );
         }
-        if let Some(ratio) = consensus.effective_votes_ratio
-            && (!ratio.is_finite() || ratio <= 0.0 || ratio > 1.0)
-        {
-            push_rule(
-                violations,
-                12,
-                format!("effective_votes_ratio must be within (0, 1], got {ratio}"),
-            );
+        if let Some(ratio) = consensus.effective_votes_ratio {
+            if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
+                push_rule(
+                    violations,
+                    12,
+                    format!("effective_votes_ratio must be within (0, 1], got {ratio}"),
+                );
+            }
         }
         if !consensus.min_score_gap.is_finite() || consensus.min_score_gap < 0.0 {
             push_rule(
@@ -547,25 +552,72 @@ impl Config {
 
 /// Rules 8, 10 and 11 — the ones decidable from `[budget]` alone.
 fn check_budget_section(budget: &BudgetConfig, violations: &mut Vec<String>) {
-    if budget.max_rounds < 1 {
+    check_budget_values(
+        budget.max_rounds,
+        budget.max_models,
+        budget.max_parallel_requests,
+        budget.max_requests,
+        budget.max_total_tokens,
+        budget.max_output_tokens,
+        budget.connect_timeout_seconds,
+        budget.request_timeout_seconds,
+        budget.run_timeout_seconds,
+        violations,
+    );
+}
+
+fn check_execution_budget(budget: &ExecutionBudget, violations: &mut Vec<String>) {
+    check_budget_values(
+        budget.max_rounds,
+        budget.max_models,
+        budget.max_parallel_requests,
+        budget.max_requests,
+        budget.max_total_tokens,
+        budget.max_output_tokens,
+        budget.connect_timeout_seconds,
+        budget.request_timeout_seconds,
+        budget.run_timeout_seconds,
+        violations,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_budget_values(
+    max_rounds: u8,
+    max_models: usize,
+    max_parallel_requests: usize,
+    max_requests: u32,
+    max_total_tokens: u64,
+    max_output_tokens: u32,
+    connect: u64,
+    request: u64,
+    run: u64,
+    violations: &mut Vec<String>,
+) {
+    if max_rounds < 1 {
         push_rule(violations, 8, "max_rounds must be >= 1");
     }
-    if budget.max_total_tokens == 0
-        || budget.max_output_tokens == 0
-        || budget.max_total_tokens < u64::from(budget.max_output_tokens)
+    if max_models < 1 {
+        push_rule(violations, 7, "max_models must be >= 1");
+    }
+    if max_parallel_requests < 1 {
+        push_rule(violations, 24, "max_parallel_requests must be >= 1");
+    }
+    if max_requests < 1 {
+        push_rule(violations, 9, "max_requests must be >= 1");
+    }
+    if max_total_tokens == 0
+        || max_output_tokens == 0
+        || max_total_tokens < u64::from(max_output_tokens)
     {
         push_rule(
             violations,
             10,
             format!(
-                "need 0 < max_output_tokens ({}) <= max_total_tokens ({})",
-                budget.max_output_tokens, budget.max_total_tokens
+                "need 0 < max_output_tokens ({max_output_tokens}) <= max_total_tokens ({max_total_tokens})"
             ),
         );
     }
-    let connect = budget.connect_timeout_seconds;
-    let request = budget.request_timeout_seconds;
-    let run = budget.run_timeout_seconds;
     if connect == 0 || request == 0 || run == 0 || connect > request || request > run {
         push_rule(
             violations,
@@ -954,5 +1006,32 @@ enabled = true
         let field = example_config().replace("seed = 42", "seed = 42\nsurprise = 1");
         let err = Config::parse(&field).unwrap_err();
         assert!(err.to_string().contains("surprise"), "{err}");
+    }
+
+    #[test]
+    fn invalid_budget_override_is_rejected() {
+        let cfg = Config::parse(&example_config()).unwrap();
+
+        let err = cfg
+            .resolve_budget(
+                Some(&BudgetOverrides {
+                    max_rounds: Some(0),
+                    ..Default::default()
+                }),
+                None,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("rule 8"), "{err}");
+
+        let err = cfg
+            .resolve_budget(
+                None,
+                Some(&BudgetOverrides {
+                    request_timeout_seconds: Some(5),
+                    ..Default::default()
+                }),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("rule 11"), "{err}");
     }
 }

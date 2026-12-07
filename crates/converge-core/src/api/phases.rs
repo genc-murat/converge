@@ -18,6 +18,7 @@ use super::Engine;
 use super::decide::{
     RoundState, active_set, review_policy, round_state, score, synthesis_pair, zero_review_active,
 };
+use super::stream::{EventSinks, emit_event};
 use crate::request::{Policy, Record};
 use crate::rubric::Rubric;
 use crate::storage::{self, Job, LlmPhase};
@@ -91,23 +92,25 @@ async fn review_reply(
 
 /// One reviewer's exchange: the review, and §8.4's single repair unless the job is a judge's.
 /// §11.2: a reviewer whose reply could not be read is dropped; the event names it.
-async fn parse_failed(pool: &SqlitePool, job: &ReviewJob) -> Result<(), ConvergeError> {
-    let payload = serde_json::json!({ "model": job.model.id }).to_string();
-    storage::append_event(
+async fn parse_failed(
+    pool: &SqlitePool,
+    sinks: &EventSinks,
+    job: &ReviewJob,
+) -> Result<(), ConvergeError> {
+    emit_event(
         pool,
-        &storage::RunEvent {
-            run_id: job.run_id,
-            round: Some(job.round),
-            kind: "parse_failed",
-            payload: &payload,
-            created_at: Utc::now(),
-        },
+        sinks,
+        job.run_id,
+        Some(job.round),
+        "parse_failed",
+        serde_json::json!({ "model": job.model.id }),
     )
     .await
 }
 
 async fn reviewer_session(
     pool: &SqlitePool,
+    sinks: &EventSinks,
     provider: &dyn ModelProvider,
     seed: u64,
     temperature: f32,
@@ -141,7 +144,7 @@ async fn reviewer_session(
     let answer = match review::read(&reply, &job.visible, &job.model.capabilities, false) {
         review::Reply::Parsed(parsed) => parsed,
         review::Reply::Drop => {
-            parse_failed(pool, &job).await?;
+            parse_failed(pool, sinks, &job).await?;
             return Ok(None);
         }
         review::Reply::Repair => {
@@ -169,7 +172,7 @@ async fn reviewer_session(
             match review::read(&second, &job.visible, &job.model.capabilities, true) {
                 review::Reply::Parsed(parsed) => parsed,
                 _ => {
-                    parse_failed(pool, &job).await?;
+                    parse_failed(pool, sinks, &job).await?;
                     return Ok(None);
                 }
             }
@@ -316,17 +319,18 @@ impl Engine {
         let mut view = visible::ReviewerView {
             run_id: round.run_id,
             round: round.round,
-            seed: self.config.general.seed,
+            seed: round.seed,
             reviewer_id: &model.id,
         }
         .visible_set(candidates, |candidate| score(round.previous, candidate));
         // §3.5 renewal: the replacement has to see the candidate whose panel failed, even
         // when this pass's rotation would have left it out of the view.
-        if let Some(id) = ensure
-            && !view.iter().any(|candidate| candidate.id == id)
-            && let Some(candidate) = candidates.iter().find(|candidate| candidate.id == id)
-        {
-            view.push(candidate);
+        if let Some(id) = ensure {
+            if !view.iter().any(|candidate| candidate.id == id) {
+                if let Some(candidate) = candidates.iter().find(|candidate| candidate.id == id) {
+                    view.push(candidate);
+                }
+            }
         }
         let (prompt, eliminated) = review::user_prompt(round.task, &view)?;
         let visible: Vec<Uuid> = view
@@ -470,9 +474,11 @@ impl Engine {
             let permits = limiter.acquire(&job.model.endpoint).await?;
             let provider = Arc::clone(&self.provider);
             let pool = self.pool.clone();
+            let sinks = Arc::clone(&self.event_sinks);
             tasks.spawn(async move {
                 let _permits = permits;
-                let session = reviewer_session(&pool, &*provider, seed, temperature, job).await;
+                let session =
+                    reviewer_session(&pool, &sinks, &*provider, seed, temperature, job).await;
                 (position, session)
             });
         }

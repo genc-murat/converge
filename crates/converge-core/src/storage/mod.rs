@@ -37,6 +37,7 @@ pub use candidates::{
 pub use requests::{
     Job, LlmPhase, LlmRequestRecord, LlmRequestRow, RecordedReply, RequestStatus,
     cancel_llm_request, load_llm_requests, load_replies, save_llm_request, spent,
+    spent_with_estimator,
 };
 pub use runs::{
     EventRow, NewRun, ReplayInputs, RunEvent, RunSummary, append_event, cancel_run, discard_round,

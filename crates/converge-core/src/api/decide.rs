@@ -250,21 +250,23 @@ pub(super) fn decide(
         confidence_band = forced;
     }
     // §4.2.6/§5: the quality gate is its own mandatory stop (not applied on zero-review).
-    if !terminal_zero_review && let Some(veto) = quality::gate(final_ruled.quality_score, minimum) {
-        push(&mut flags, veto.flag);
-        confidence_band = ConfidenceBand::Low;
-        final_source = veto.final_source;
-        termination = veto.termination;
+    if !terminal_zero_review {
+        if let Some(veto) = quality::gate(final_ruled.quality_score, minimum) {
+            push(&mut flags, veto.flag);
+            confidence_band = ConfidenceBand::Low;
+            final_source = veto.final_source;
+            termination = veto.termination;
+        }
     }
 
     // §7.6: an accepted synthesis carries the two candidates it was built from; a fallback
     // carries only the final one. The pair comes from the synthesis verdict, not from a
     // second reading of the ranking, so the two cannot disagree.
     let mut selected_candidates = vec![final_ruled.candidate.id];
-    if final_source == converge_models::FinalSource::Synthesis
-        && let Some((first, second)) = synthesis_pair
-    {
-        selected_candidates.extend([first, second]);
+    if final_source == converge_models::FinalSource::Synthesis {
+        if let Some((first, second)) = synthesis_pair {
+            selected_candidates.extend([first, second]);
+        }
     }
 
     Ok(ConsensusResult {

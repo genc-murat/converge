@@ -586,29 +586,29 @@ impl<'a> ArmRunner<'a> {
         // 1. Verify-first filter for verifiable (`code`) tasks when a verifier is attached.
         let mut pool_indices: Vec<usize> = (0..draft.candidates.len()).collect();
         let mut verifier_scores: Option<Vec<f64>> = None;
-        if task.family == Family::Code
-            && let Some(verifier) = self.verifier
-        {
-            let scores: Vec<f64> = draft
-                .candidates
-                .iter()
-                .map(|candidate| verifier.score(task, &candidate.content))
-                .collect();
-            let max_v = scores.iter().copied().fold(0.0_f64, f64::max);
-            if max_v > 0.0 {
-                let best: Vec<usize> = scores
+        if task.family == Family::Code {
+            if let Some(verifier) = self.verifier {
+                let scores: Vec<f64> = draft
+                    .candidates
                     .iter()
-                    .enumerate()
-                    .filter(|(_, score)| (**score - max_v).abs() < 1e-12)
-                    .map(|(index, _)| index)
+                    .map(|candidate| verifier.score(task, &candidate.content))
                     .collect();
-                if best.len() == 1 || identical_code(&draft.candidates, &best) {
-                    draft.answer = draft.candidates[best[0]].content.clone();
-                    return Ok(draft.finish());
+                let max_v = scores.iter().copied().fold(0.0_f64, f64::max);
+                if max_v > 0.0 {
+                    let best: Vec<usize> = scores
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, score)| (**score - max_v).abs() < 1e-12)
+                        .map(|(index, _)| index)
+                        .collect();
+                    if best.len() == 1 || identical_code(&draft.candidates, &best) {
+                        draft.answer = draft.candidates[best[0]].content.clone();
+                        return Ok(draft.finish());
+                    }
+                    pool_indices = best;
                 }
-                pool_indices = best;
+                verifier_scores = Some(scores);
             }
-            verifier_scores = Some(scores);
         }
 
         // 2. Peer review over `pool_indices` (self-review ban, §3.4), with profile weights
@@ -759,56 +759,58 @@ impl<'a> ArmRunner<'a> {
             .await?;
 
         let fallback_content = draft.candidates[best_tied].content.clone();
-        if task.family == Family::Code
-            && let Some(verifier) = self.verifier
-        {
-            let fallback_v = verifier_scores
-                .as_ref()
-                .map_or_else(|| verifier.score(task, &fallback_content), |v| v[best_tied]);
-            let synth_v = verifier.score(task, &synth_text);
-            draft.answer = if synth_v >= fallback_v {
-                synth_text
-            } else {
-                fallback_content
-            };
-        } else if task.family == Family::Generation && saw_real_scores {
-            let gate_reviewer = self
-                .portfolio
-                .models()
-                .iter()
-                .find(|model| model.config.id != synthesizer.config.id)
-                .unwrap_or_else(|| self.portfolio.best_generation());
-            let pair_cands = [
-                Candidate {
-                    model_id: synthesizer.config.id.clone(),
-                    content: synth_text.clone(),
-                },
-                draft.candidates[best_tied].clone(),
-            ];
-            let vote = self
-                .reviewer
-                .rank(
-                    &gate_reviewer.config.model_name,
-                    task,
-                    sample_seed(seed, tied.len() + 1),
-                    &pair_cands,
-                    &[0, 1],
-                )
-                .await;
-            draft.review_requests += vote.requests;
-            draft.input_tokens += vote.input_tokens;
-            draft.output_tokens += vote.output_tokens;
-            let synth_wins = match (vote.scores.get(&0), vote.scores.get(&1)) {
-                (Some(s_synth), Some(s_fallback)) => s_synth > s_fallback,
-                _ => false,
-            };
-            draft.answer = if synth_wins {
-                synth_text
-            } else {
-                fallback_content
-            };
-        } else {
-            draft.answer = synth_text;
+        match (task.family, self.verifier) {
+            (Family::Code, Some(verifier)) => {
+                let fallback_v = verifier_scores
+                    .as_ref()
+                    .map_or_else(|| verifier.score(task, &fallback_content), |v| v[best_tied]);
+                let synth_v = verifier.score(task, &synth_text);
+                draft.answer = if synth_v >= fallback_v {
+                    synth_text
+                } else {
+                    fallback_content
+                };
+            }
+            (Family::Generation, _) if saw_real_scores => {
+                let gate_reviewer = self
+                    .portfolio
+                    .models()
+                    .iter()
+                    .find(|model| model.config.id != synthesizer.config.id)
+                    .unwrap_or_else(|| self.portfolio.best_generation());
+                let pair_cands = [
+                    Candidate {
+                        model_id: synthesizer.config.id.clone(),
+                        content: synth_text.clone(),
+                    },
+                    draft.candidates[best_tied].clone(),
+                ];
+                let vote = self
+                    .reviewer
+                    .rank(
+                        &gate_reviewer.config.model_name,
+                        task,
+                        sample_seed(seed, tied.len() + 1),
+                        &pair_cands,
+                        &[0, 1],
+                    )
+                    .await;
+                draft.review_requests += vote.requests;
+                draft.input_tokens += vote.input_tokens;
+                draft.output_tokens += vote.output_tokens;
+                let synth_wins = match (vote.scores.get(&0), vote.scores.get(&1)) {
+                    (Some(s_synth), Some(s_fallback)) => s_synth > s_fallback,
+                    _ => false,
+                };
+                draft.answer = if synth_wins {
+                    synth_text
+                } else {
+                    fallback_content
+                };
+            }
+            _ => {
+                draft.answer = synth_text;
+            }
         }
         Ok(draft.finish())
     }

@@ -208,11 +208,11 @@ impl GenerationRound<'_> {
         if candidates.len() < self.min_successful_generations {
             // §12.1: no answer at all plus a sick endpoint is a provider failure
             // (`run_failed`), not a phase decision (`InsufficientCandidates`).
-            if candidates.is_empty()
-                && let Some(error) = provider_failure(&*provider).await
-            {
-                storage::fail_run(pool, self.run_id).await?;
-                return Err(error);
+            if candidates.is_empty() {
+                if let Some(error) = provider_failure(&*provider).await {
+                    storage::fail_run(pool, self.run_id).await?;
+                    return Err(error);
+                }
             }
             return Err(ConvergeError::InsufficientCandidates {
                 need: self.min_successful_generations,

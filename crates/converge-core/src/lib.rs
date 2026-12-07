@@ -29,6 +29,9 @@ pub use api::{
     Converge, Engine, ExecuteOptions, ProgressEvent, RunStream, parse_consensus_mode,
     parse_strategy, parse_task_type, task_from_file, task_from_toml,
 };
+pub use budget::{
+    ConservativeByteEstimator, SubwordHeuristicEstimator, TokenEstimator, estimate_text_tokens,
+};
 pub use config::Config;
 pub use converge_models as models;
 pub use converge_providers as providers;

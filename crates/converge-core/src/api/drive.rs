@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use converge_models::{
     Candidate, ConsensusResult, ConvergeError, ExecutionBudget, ModelConfig, ModelProfile,
-    QualityField, ReviewSession, RunState, RunStatus, Strategy, Task, ValidationState,
+    QualityField, ReviewSession, RunState, RunStatus, Strategy, Task, TaskType, ValidationState,
 };
 use uuid::Uuid;
 
@@ -226,7 +226,8 @@ impl Engine {
             &mut sessions,
         )
         .await?;
-        let spent = storage::spent(&self.pool, run_id).await?;
+        let estimator = self.token_estimator();
+        let spent = storage::spent_with_estimator(&self.pool, run_id, &*estimator).await?;
         let result = decide(
             &self.config,
             task,
@@ -267,11 +268,13 @@ impl Engine {
                 let obs = match candidate.validation.as_ref().map(|v| v.status) {
                     Some(ValidationState::Passed) => Some(1.0),
                     Some(ValidationState::Failed) => Some(0.0),
-                    _ => task.expected_output.as_deref().map(|expected| {
-                        if candidate.content.trim() == expected.trim() {
-                            1.0
+                    _ => task.expected_output.as_deref().and_then(|expected| {
+                        if task.task_type == TaskType::Code && expected.contains("#[test]") {
+                            None
+                        } else if candidate.content.trim() == expected.trim() {
+                            Some(1.0)
                         } else {
-                            0.0
+                            Some(0.0)
                         }
                     }),
                 }?;
@@ -300,14 +303,14 @@ impl Engine {
             }
             guard.clone()
         };
-        if let Some(path) = self.config.general.profile_file.as_deref()
-            && let Err(err) = seeding::save_profiles(path, &snapshot)
-        {
-            tracing::warn!(
-                error = %err,
-                path = %path.display(),
-                "could not persist updated profiles after run"
-            );
+        if let Some(path) = self.config.general.profile_file.as_deref() {
+            if let Err(err) = seeding::save_profiles(path, &snapshot) {
+                tracing::warn!(
+                    error = %err,
+                    path = %path.display(),
+                    "could not persist updated profiles after run"
+                );
+            }
         }
     }
 

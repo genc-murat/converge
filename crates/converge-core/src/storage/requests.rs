@@ -7,7 +7,7 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use super::{integer, optional_integer, optional_text, storage_error, text};
-use crate::budget::{Spending, est_tokens};
+use crate::budget::{ConservativeByteEstimator, Spending, TokenEstimator};
 use crate::text::{from_name, name};
 
 /// §11.1 `llm_requests.phase`.
@@ -225,13 +225,23 @@ pub async fn load_llm_requests(
         .collect()
 }
 
-/// §7.2: what the run's recorded requests add up to. A request the quorum cancelled was
-/// never charged (§3.6), so those rows are left out.
+/// §7.2: what the run's recorded requests add up to under [`ConservativeByteEstimator`].
+/// A request the quorum cancelled was never charged (§3.6), so those rows are left out.
 pub async fn spent(pool: &SqlitePool, run_id: Uuid) -> Result<Spending, ConvergeError> {
+    spent_with_estimator(pool, run_id, &ConservativeByteEstimator).await
+}
+
+/// §7.2 / E4: sums recorded spending using the caller-provided [`TokenEstimator`] for
+/// requests whose provider omitted token usage.
+pub async fn spent_with_estimator(
+    pool: &SqlitePool,
+    run_id: Uuid,
+    estimator: &dyn TokenEstimator,
+) -> Result<Spending, ConvergeError> {
     let rows = sqlx::query(
         "SELECT COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) AS tokens, \
          input_tokens IS NULL AND output_tokens IS NULL AS unreported, \
-         LENGTH(CAST(COALESCE(response_json, '') AS BLOB)) AS bytes \
+         COALESCE(response_json, '') AS response_json \
          FROM llm_requests WHERE run_id = ?1 AND status <> ?2",
     )
     .bind(run_id.to_string())
@@ -245,7 +255,8 @@ pub async fn spent(pool: &SqlitePool, run_id: Uuid) -> Result<Spending, Converge
         let unreported = integer(row, "unreported")? != 0;
         let tokens = if unreported {
             spent.unreported = spent.unreported.saturating_add(1);
-            est_tokens(u64::try_from(integer(row, "bytes")?).unwrap_or(u64::MAX))
+            let response = text(row, "response_json")?;
+            estimator.estimate(&response)
         } else {
             u64::try_from(integer(row, "tokens")?).unwrap_or(u64::MAX)
         };

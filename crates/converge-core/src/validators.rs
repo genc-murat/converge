@@ -194,7 +194,8 @@ impl CodeTest {
             }
         }
 
-        let log_path = directory.join("cargo-test.log");
+        let log_path =
+            std::env::temp_dir().join(format!("converge-test-log-{}.log", Uuid::new_v4()));
         let Ok(stdout_log) = File::create(&log_path) else {
             let _ = fs::remove_dir_all(&directory);
             return check(
@@ -204,6 +205,7 @@ impl CodeTest {
             );
         };
         let Ok(stderr_log) = stdout_log.try_clone() else {
+            let _ = fs::remove_file(&log_path);
             let _ = fs::remove_dir_all(&directory);
             return check(
                 Self::NAME,
@@ -230,11 +232,20 @@ impl CodeTest {
             self.timeout,
             container.as_deref(),
         );
-        let summary = fs::read_to_string(&log_path)
-            .ok()
-            .and_then(|log| last_test_result_line(&log));
+        let log_content = fs::read_to_string(&log_path).ok();
+        let _ = fs::remove_file(&log_path);
         let _ = fs::remove_dir_all(&directory);
 
+        let ran_count = log_content.as_deref().and_then(executed_test_count);
+        if status == CheckStatus::Passed && ran_count.unwrap_or(0) == 0 {
+            return check(
+                Self::NAME,
+                CheckStatus::Skipped,
+                "cargo test ran 0 tests; no execution evidence",
+            );
+        }
+
+        let summary = log_content.as_deref().and_then(last_test_result_line);
         let details = summary.unwrap_or_else(|| match status {
             CheckStatus::Passed => "cargo test exited 0".to_string(),
             CheckStatus::Failed => "cargo test exited non-zero".to_string(),
@@ -284,6 +295,27 @@ fn last_test_result_line(log: &str) -> Option<String> {
         .map(str::trim)
         .find(|line| line.contains("test result:"))
         .map(str::to_string)
+}
+
+fn executed_test_count(log: &str) -> Option<u64> {
+    let mut saw = false;
+    let mut total = 0_u64;
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains("test result:") {
+            continue;
+        }
+        saw = true;
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[1].starts_with("passed") || pair[1].starts_with("failed") {
+                if let Ok(n) = pair[0].parse::<u64>() {
+                    total = total.saturating_add(n);
+                }
+            }
+        }
+    }
+    saw.then_some(total)
 }
 
 /// §7.8: `timeout_seconds` bounds the child process; a timeout kills it — and the
@@ -639,6 +671,13 @@ mod tests {
 
         let broken = runner.check(&candidate("pub fn add( {"), &task(TaskType::Code));
         assert_eq!(broken.status, CheckStatus::Failed);
+
+        let no_tests = runner.check(
+            &candidate("pub fn add(a: u8, b: u8) -> u8 { a + b }"),
+            &task(TaskType::Code),
+        );
+        assert_eq!(no_tests.status, CheckStatus::Skipped);
+        assert!(no_tests.details.contains("0 tests"));
 
         let skipped = runner.check(&candidate("hello"), &task(TaskType::Generation));
         assert_eq!(skipped.status, CheckStatus::Skipped);

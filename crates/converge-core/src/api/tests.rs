@@ -184,6 +184,7 @@ async fn a_dataset_run_writes_one_record_and_the_report() {
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
     let converge = Converge {
@@ -263,6 +264,7 @@ async fn a_seeded_profile_reaches_the_run_snapshot_without_latency_or_cost() {
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
     };
     let converge = Converge {
         engine: Arc::new(engine),
@@ -325,6 +327,7 @@ async fn execute_returns_a_recorded_result() {
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
     let converge = Converge {
@@ -466,6 +469,9 @@ async fn recorded_run(path: &Path) -> (Converge, ConsensusResult) {
             interrupted: Arc::new(AtomicBool::new(false)),
             validators: Default::default(),
             event_sinks: Default::default(),
+            token_estimator: std::sync::RwLock::new(Arc::new(
+                crate::budget::ConservativeByteEstimator,
+            )),
             profiles: Default::default(),
         }),
     };
@@ -494,6 +500,7 @@ async fn the_run_logs_its_metrics_and_decision_events() {
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
 
@@ -668,6 +675,9 @@ async fn profiled(path: &Path, latency: Duration, config: Config) -> (Arc<Profil
             interrupted: Arc::new(AtomicBool::new(false)),
             validators: Default::default(),
             event_sinks: Default::default(),
+            token_estimator: std::sync::RwLock::new(Arc::new(
+                crate::budget::ConservativeByteEstimator,
+            )),
             profiles: Default::default(),
         }),
     };
@@ -819,6 +829,9 @@ async fn test15_a_changed_config_replays_the_same_result() {
             interrupted: Arc::new(AtomicBool::new(false)),
             validators: Default::default(),
             event_sinks: Default::default(),
+            token_estimator: std::sync::RwLock::new(Arc::new(
+                crate::budget::ConservativeByteEstimator,
+            )),
             profiles: Default::default(),
         }),
     };
@@ -920,6 +933,9 @@ async fn test42_a_cancelled_run_stops_with_cancelled() {
             interrupted: Arc::new(AtomicBool::new(false)),
             validators: Default::default(),
             event_sinks: Default::default(),
+            token_estimator: std::sync::RwLock::new(Arc::new(
+                crate::budget::ConservativeByteEstimator,
+            )),
             profiles: Default::default(),
         }),
     };
@@ -1018,6 +1034,9 @@ async fn test43_a_critical_disagreement_revises_and_re_evaluates() {
             interrupted: Arc::new(AtomicBool::new(false)),
             validators: Default::default(),
             event_sinks: Default::default(),
+            token_estimator: std::sync::RwLock::new(Arc::new(
+                crate::budget::ConservativeByteEstimator,
+            )),
             profiles: Default::default(),
         }),
     };
@@ -1133,6 +1152,9 @@ async fn a_synthesis_judge_repairs_under_its_own_job() {
             interrupted: Arc::new(AtomicBool::new(false)),
             validators: Default::default(),
             event_sinks: Default::default(),
+            token_estimator: std::sync::RwLock::new(Arc::new(
+                crate::budget::ConservativeByteEstimator,
+            )),
             profiles: Default::default(),
         }),
     };
@@ -1305,6 +1327,7 @@ async fn events_of(
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
     let result = engine
@@ -1487,6 +1510,7 @@ async fn a_run_that_ends_on_an_error_is_failed() {
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
 
@@ -1528,6 +1552,7 @@ async fn the_ledger_reads_the_run_request_rows() {
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
     let result = engine
@@ -1557,7 +1582,7 @@ fn the_review_policy_reads_the_round_budget() {
     let overridden = config
         .resolve_budget(
             Some(&BudgetOverrides {
-                request_timeout_seconds: Some(7),
+                request_timeout_seconds: Some(15),
                 ..BudgetOverrides::default()
             }),
             None,
@@ -1565,7 +1590,7 @@ fn the_review_policy_reads_the_round_budget() {
         .unwrap();
 
     let policy = review_policy(&overridden, 3);
-    assert_eq!(policy.request_timeout, Duration::from_secs(7));
+    assert_eq!(policy.request_timeout, Duration::from_secs(15));
     assert_eq!(policy.max_retries, 3);
 }
 
@@ -1595,6 +1620,7 @@ async fn seeded_review_weights_affect_scoring_and_replay_reproduces_them() {
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: std::sync::RwLock::new(profiles),
     };
 
@@ -1735,6 +1761,7 @@ async fn verify_only_panel_skips_review_and_synthesis_and_replays_cleanly() {
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
 
@@ -1793,6 +1820,7 @@ async fn single_best_strategy_runs_one_strongest_model_without_review_and_replay
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: std::sync::RwLock::new(profiles),
     };
 
@@ -1838,6 +1866,7 @@ async fn hybrid_verify_first_short_circuits_sole_passing_candidate_and_replays()
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
 
@@ -1892,6 +1921,7 @@ async fn c1_seeded_utility_and_epsilon_greedy_differentiate_selection_and_replay
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
     let cold_res = cold_engine
@@ -1929,6 +1959,7 @@ async fn c1_seeded_utility_and_epsilon_greedy_differentiate_selection_and_replay
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: std::sync::RwLock::new(profiles),
     };
     let seeded_res = seeded_engine
@@ -1980,6 +2011,7 @@ async fn c2_online_profile_update_converges_and_persists_profiles_json() {
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
 
@@ -2104,6 +2136,9 @@ async fn c4_resilient_dataset_survives_mid_batch_error_and_resume_skips_complete
             interrupted: Arc::new(AtomicBool::new(false)),
             validators: Default::default(),
             event_sinks: Default::default(),
+            token_estimator: std::sync::RwLock::new(Arc::new(
+                crate::budget::ConservativeByteEstimator,
+            )),
             profiles: Default::default(),
         }),
     };
@@ -2197,6 +2232,7 @@ async fn c5_low_effective_votes_ratio_discounts_confidence_band_and_replays() {
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
 
@@ -2230,6 +2266,7 @@ async fn d5_shared_upstream_model_across_distinct_ids_runs_and_replays_cleanly()
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
         event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
         profiles: Default::default(),
     };
 
@@ -2428,5 +2465,126 @@ async fn e5_execute_stream_emits_ordered_progress_events_and_returns_result() {
             .iter()
             .any(|k| k == "synthesis_accepted" || k == "fallback_selected" || k == "converged")
     );
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn e4_custom_token_estimator_drives_spending_and_replays() {
+    struct Unreporting;
+
+    #[async_trait::async_trait]
+    impl ModelProvider for Unreporting {
+        async fn generate(
+            &self,
+            request: GenerationRequest,
+        ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+            let mut reply = Scripted {
+                calls: Mutex::new(0),
+            }
+            .generate(request)
+            .await?;
+            reply.input_tokens = None;
+            reply.output_tokens = None;
+            Ok(reply)
+        }
+
+        async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+            Ok(ProviderHealth {
+                healthy: true,
+                latency_ms: Some(0),
+                message: None,
+            })
+        }
+    }
+
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.budget.max_rounds = 1;
+    let converge = Converge::with_provider(cfg, Arc::new(Unreporting))
+        .await
+        .unwrap();
+    converge.set_token_estimator(Arc::new(crate::budget::SubwordHeuristicEstimator));
+
+    let result = converge
+        .execute(Task::new("Estimate tokens"))
+        .await
+        .unwrap();
+    let byte_spent = storage::spent(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap();
+    let heuristic_spent = storage::spent_with_estimator(
+        &converge.engine.pool,
+        result.run_id,
+        &crate::budget::SubwordHeuristicEstimator,
+    )
+    .await
+    .unwrap();
+    assert!(byte_spent.unreported > 0);
+    assert_eq!(byte_spent.unreported, heuristic_spent.unreported);
+    assert_ne!(byte_spent.tokens, heuristic_spent.tokens);
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn c4_resume_with_smaller_limit_preserves_prior_completed_records() {
+    let path = temp_path();
+    let dir = std::env::temp_dir().join(format!("converge-c4-limit-{}", Uuid::new_v4()));
+    let mut cfg = config(&path);
+    cfg.budget.max_rounds = 1;
+    let converge = Converge::with_provider(
+        cfg,
+        Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let tasks = vec![
+        crate::dataset::DatasetTask {
+            task_id: "t1".to_string(),
+            prompt: "First".to_string(),
+            task_type: None,
+            expected_output: None,
+        },
+        crate::dataset::DatasetTask {
+            task_id: "t2".to_string(),
+            prompt: "Second".to_string(),
+            task_type: None,
+            expected_output: None,
+        },
+        crate::dataset::DatasetTask {
+            task_id: "t3".to_string(),
+            prompt: "Third".to_string(),
+            task_type: None,
+            expected_output: None,
+        },
+    ];
+    let first = converge
+        .run_dataset_resilient(&tasks, &dir, crate::dataset::DatasetRunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 3);
+
+    let resumed = converge
+        .run_dataset_resilient(
+            &tasks,
+            &dir,
+            crate::dataset::DatasetRunOptions {
+                limit: Some(1),
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.len(), 1);
+
+    let persisted = std::fs::read_to_string(dir.join("runs.jsonl")).unwrap();
+    let persisted_count = persisted.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(persisted_count, 3);
+
+    std::fs::remove_dir_all(&dir).unwrap();
     close_databases(&[&converge.engine.pool], &path).await;
 }

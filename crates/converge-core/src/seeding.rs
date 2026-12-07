@@ -130,17 +130,25 @@ pub fn save_profiles(
             profiles: profiles.clone(),
         },
     };
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|err| {
-            ConvergeError::Config(format!("profiles `{}`: {err}", path.display()))
-        })?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| {
+                ConvergeError::Config(format!("profiles `{}`: {err}", path.display()))
+            })?;
+        }
     }
     let json = serde_json::to_string_pretty(&seeding)
         .map_err(|err| ConvergeError::Config(format!("profiles `{}`: {err}", path.display())))?;
-    fs::write(path, json)
+    let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
+    fs::write(&tmp, json)
         .map_err(|err| ConvergeError::Config(format!("profiles `{}`: {err}", path.display())))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ConvergeError::Config(format!(
+            "profiles `{}`: {err}",
+            path.display()
+        )));
+    }
     Ok(())
 }
 

@@ -63,7 +63,8 @@ impl Engine {
             .recorded_sessions(&config, &rubric, run_id, &candidates)
             .await?;
 
-        let spent = storage::spent(&self.pool, run_id).await?;
+        let estimator = self.token_estimator();
+        let spent = storage::spent_with_estimator(&self.pool, run_id, &*estimator).await?;
         let replay = decide(
             &config,
             &task,

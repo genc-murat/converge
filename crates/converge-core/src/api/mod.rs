@@ -45,8 +45,8 @@ use uuid::Uuid;
 
 use self::decide::{active_set, digest, round_state};
 use self::replay::reparse;
-use self::stream::{EventSinks, SinkGuard};
-use crate::budget::Ledger;
+use self::stream::{EventSinks, SinkGuard, emit_event};
+use crate::budget::{ConservativeByteEstimator, Ledger, TokenEstimator};
 use crate::config::Config;
 use crate::rubric::Rubric;
 use crate::validators::Validator;
@@ -107,6 +107,12 @@ impl Converge {
     /// `[validators].enabled` runs it during candidate and synthesis validation.
     pub fn register_validator(&self, validator: Arc<dyn Validator>) {
         self.engine.register_validator(validator);
+    }
+
+    /// E4: replaces the token estimator used when computing fallback token spending for
+    /// requests whose provider omitted token usage.
+    pub fn set_token_estimator(&self, estimator: Arc<dyn TokenEstimator>) {
+        self.engine.set_token_estimator(estimator);
     }
 
     pub async fn execute(&self, task: Task) -> Result<ConsensusResult, ConvergeError> {
@@ -213,6 +219,8 @@ pub struct Engine {
     profiles: RwLock<BTreeMap<String, ModelProfile>>,
     /// §7.8 / §13 (v0.2): user-registered custom validators, keyed by `Validator::name`.
     validators: RwLock<BTreeMap<String, Arc<dyn Validator>>>,
+    /// E4: fallback token estimator for unreported provider responses.
+    token_estimator: RwLock<Arc<dyn TokenEstimator>>,
     /// §13 (v0.2): active `execute_stream` subscribers keyed by `run_id`.
     event_sinks: EventSinks,
     /// §12.4: the graceful-shutdown flag `Converge::shutdown` raises.
@@ -234,6 +242,7 @@ impl Engine {
             provider,
             profiles: RwLock::new(profiles),
             validators: RwLock::new(BTreeMap::new()),
+            token_estimator: RwLock::new(Arc::new(ConservativeByteEstimator)),
             event_sinks: Arc::new(RwLock::new(HashMap::new())),
             interrupted: Arc::new(AtomicBool::new(false)),
         }
@@ -271,6 +280,22 @@ impl Engine {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.insert(validator.name().to_string(), validator);
+    }
+
+    /// E4: replaces the fallback token estimator used for unreported provider responses.
+    pub fn set_token_estimator(&self, estimator: Arc<dyn TokenEstimator>) {
+        let mut guard = self
+            .token_estimator
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = estimator;
+    }
+
+    pub(super) fn token_estimator(&self) -> Arc<dyn TokenEstimator> {
+        self.token_estimator
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// §13 (v0.2): returns recorded runs, newest first.
@@ -564,31 +589,7 @@ impl Engine {
         kind: &str,
         payload: serde_json::Value,
     ) -> Result<(), ConvergeError> {
-        let timestamp = Utc::now();
-        let payload_text = payload.to_string();
-        storage::append_event(
-            &self.pool,
-            &storage::RunEvent {
-                run_id,
-                round,
-                kind,
-                payload: &payload_text,
-                created_at: timestamp,
-            },
-        )
-        .await?;
-        if let Ok(guard) = self.event_sinks.read() {
-            if let Some(tx) = guard.get(&run_id) {
-                let _ = tx.send(ProgressEvent {
-                    run_id,
-                    round,
-                    kind: kind.to_string(),
-                    payload,
-                    timestamp,
-                });
-            }
-        }
-        Ok(())
+        emit_event(&self.pool, &self.event_sinks, run_id, round, kind, payload).await
     }
 
     /// §11.2: a terminal event. A log row that cannot be written must not replace the outcome —
@@ -613,7 +614,8 @@ impl Engine {
         run_id: Uuid,
         budget: &ExecutionBudget,
     ) -> Result<Ledger, ConvergeError> {
-        let spent = storage::spent(&self.pool, run_id).await?;
+        let estimator = self.token_estimator();
+        let spent = storage::spent_with_estimator(&self.pool, run_id, &*estimator).await?;
         Ok(Ledger::new(budget.clone()).with_spent(spent))
     }
 
@@ -778,7 +780,8 @@ impl Engine {
                     .await?;
             }
             TerminationReason::BudgetExhausted => {
-                let spent = storage::spent(&self.pool, run_id).await?;
+                let estimator = self.token_estimator();
+                let spent = storage::spent_with_estimator(&self.pool, run_id, &*estimator).await?;
                 self.event(
                     run_id,
                     Some(round),
