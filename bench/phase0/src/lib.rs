@@ -32,7 +32,7 @@ pub mod summary;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 
@@ -42,7 +42,7 @@ use arms::{
 };
 use cli::{BenchmarkArgs, BenchmarkCommand, RunArgs};
 use code::ContainerScorer;
-use converge_providers::{MockProvider, ModelProvider, OpenAiCompatibleProvider};
+use converge_providers::{HttpTimeouts, MockProvider, ModelProvider, OpenAiCompatibleProvider};
 use dataset::{Family, Phase0Task};
 use judge::{Backend, BlindJudge};
 use portfolio::RealPortfolio;
@@ -263,7 +263,13 @@ async fn run_arms(run: RunArgs) -> u8 {
     // One provider for the whole run: the mock fixtures, or the endpoints the
     // portfolio file names (§8.1: a request carries the `model_name` only).
     let provider_box: Box<dyn ModelProvider> = match &real {
-        Some(real) => match OpenAiCompatibleProvider::from_models(&real.provider_models()) {
+        Some(real) => match OpenAiCompatibleProvider::from_models_with_timeouts(
+            &real.provider_models(),
+            HttpTimeouts {
+                connect: Duration::from_secs(10),
+                request: Some(Duration::from_secs(300)),
+            },
+        ) {
             Ok(provider) => Box::new(provider),
             Err(err) => return fail(EXIT_ERROR, err),
         },

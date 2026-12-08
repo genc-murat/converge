@@ -575,7 +575,20 @@ impl<'a> ArmRunner<'a> {
             response_format: None,
             endpoint_id: Some(model.config.id.clone()),
         };
-        let response = self.provider.generate(request).await?;
+        let mut attempt = 0u8;
+        let response = loop {
+            match self.provider.generate(request.clone()).await {
+                Ok(response) => break response,
+                Err(err) if err.is_retryable() && attempt < 2 => {
+                    attempt += 1;
+                    eprintln!(
+                        "note: {} {} retry {attempt}/2 after transient error: {err}",
+                        arm, model.config.id
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        };
         draft.generations += 1;
         draft.input_tokens += response.input_tokens.unwrap_or(0);
         draft.output_tokens += response.output_tokens.unwrap_or(0);
