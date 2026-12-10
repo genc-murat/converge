@@ -6,6 +6,7 @@
 //! provider is built), `validate` through the §10 rules; `runs resume` is the last command of
 //! the tree `P5-01` asks for and reports that its body lands with `P6-01`.
 
+mod doctor;
 mod observability;
 mod report;
 
@@ -13,10 +14,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 #[cfg(feature = "benchmark")]
 use converge_bench_phase0::cli::BenchmarkArgs;
-use converge_core::models::{BudgetOverrides, ConvergeError, ExitCode as ConvergeExit, Task};
+use converge_core::models::{
+    BudgetOverrides, ConsensusResult, ConvergeError, ExitCode as ConvergeExit, Task,
+};
 use converge_core::{
     Config, Converge, ExecuteOptions, parse_consensus_mode, parse_strategy, parse_task_type,
     storage,
@@ -69,6 +72,8 @@ enum Command {
         /// Defaults to `--config` (or the standard config path).
         path: Option<PathBuf>,
     },
+    /// Run pre-flight checks for config, API keys, endpoints, sandbox, and storage.
+    Doctor(doctor::DoctorArgs),
     /// Phase 0 decision gate (§15.1): run arms, build matrix.json, evaluate gate.
     #[cfg(feature = "benchmark")]
     Benchmark(Box<BenchmarkArgs>),
@@ -76,6 +81,12 @@ enum Command {
     Dataset(DatasetRunArgs),
     /// Seed model profiles from golden-task artifacts (§3.1, PROFILE-SEEDING.md).
     Profile(ProfileSeedArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    Json,
+    Text,
 }
 
 #[derive(Debug, Args)]
@@ -87,7 +98,13 @@ struct RunArgs {
     /// TOML task file (§9) instead of `--task`.
     #[arg(long)]
     file: Option<PathBuf>,
-    /// Write the result JSON here instead of stdout.
+    /// JSON Schema file passed as `expected_output` (used by `json-schema` validator).
+    #[arg(long, value_name = "PATH")]
+    schema: Option<PathBuf>,
+    /// Output format written to stdout or `--output`.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    format: OutputFormat,
+    /// Write the result here instead of stdout.
     #[arg(long)]
     output: Option<PathBuf>,
     #[arg(long, value_name = "TYPE")]
@@ -222,6 +239,10 @@ async fn main() -> ExitCode {
                 Err(error) => report::fail(&error),
             }
         }
+        Command::Doctor(args) => match doctor::run(config_path(), args).await {
+            Ok(code) => code,
+            Err(error) => report::fail(&error),
+        },
     }
 }
 
@@ -229,6 +250,7 @@ async fn main() -> ExitCode {
 /// result written to stdout or `--output`. The exit code is the termination's (§9 table),
 /// so a quality-gate veto still writes its result and exits 4.
 async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
+    let schema_json = args.schema.as_deref().map(load_schema_file).transpose()?;
     let converge = Arc::new(Converge::from_file(config_path()).await?);
     let mut task = match (&args.task, &args.file) {
         (Some(prompt), _) => {
@@ -236,7 +258,7 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
             if let Some(name) = &args.task_type {
                 task.task_type = parse_task_type(name)?;
             }
-            task.strategy = converge.default_strategy();
+            task.strategy = converge.default_strategy_for(task.task_type);
             task.consensus_mode = converge.default_consensus_for(task.task_type);
             task
         }
@@ -253,6 +275,9 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
             ));
         }
     };
+    if let Some(schema) = schema_json {
+        task.expected_output = Some(schema);
+    }
     if let Some(name) = &args.strategy {
         task.strategy = parse_strategy(name)?;
     }
@@ -280,15 +305,57 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
     } else {
         converge.execute(task).await?
     };
-    let json = serde_json::to_string_pretty(&result)
-        .map_err(|err| ConvergeError::Storage(format!("cannot write the result: {err}")))?;
+    let rendered = match args.format {
+        OutputFormat::Json => serde_json::to_string_pretty(&result)
+            .map_err(|err| ConvergeError::Storage(format!("cannot write the result: {err}")))?,
+        OutputFormat::Text => format_text(&result),
+    };
     match &args.output {
-        Some(path) => std::fs::write(path, format!("{json}\n")).map_err(|err| {
+        Some(path) => std::fs::write(path, format!("{rendered}\n")).map_err(|err| {
             ConvergeError::Storage(format!("cannot write {}: {err}", path.display()))
         })?,
-        None => println!("{json}"),
+        None => println!("{rendered}"),
     }
     Ok(ExitCode::from(result.termination.exit_code().as_i32() as u8))
+}
+
+fn load_schema_file(path: &Path) -> Result<String, ConvergeError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| ConvergeError::Config(format!("schema `{}`: {err}", path.display())))?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+        ConvergeError::Config(format!(
+            "schema `{}` is not valid JSON: {err}",
+            path.display()
+        ))
+    })?;
+    if !parsed.is_object() {
+        return Err(ConvergeError::Config(format!(
+            "schema `{}` must be a JSON object",
+            path.display()
+        )));
+    }
+    Ok(raw)
+}
+
+fn format_text(result: &ConsensusResult) -> String {
+    let flags = if result.flags.is_empty() {
+        "-".to_string()
+    } else {
+        result.flags.iter().map(name).collect::<Vec<_>>().join(", ")
+    };
+    format!(
+        "{}\n\n---\nrun_id: {}\ntermination: {}\nrounds: {}\nsource: {}\nvalidation: {}\nquality: {:.2}\nconsensus: {:.2}\nagreement: {:.2}\nflags: {}",
+        result.answer,
+        result.run_id,
+        name(&result.termination),
+        result.rounds,
+        name(&result.final_source),
+        name(&result.validation.status),
+        result.quality_score,
+        result.consensus_score,
+        result.rater_agreement,
+        flags,
+    )
 }
 
 /// §15.1.9: the general dataset path — every task once, then `runs.jsonl` and
@@ -303,6 +370,7 @@ async fn dataset_run(args: DatasetRunArgs) -> Result<ExitCode, ConvergeError> {
             limit: args.limit,
             runs: args.runs,
             budget: None,
+            resume: args.resume,
         };
         let report = converge
             .compare_strategies(&tasks, &args.output, options)
@@ -526,5 +594,84 @@ mod tests {
 
         let absent = Cli::try_parse_from(["converge", "runs", "show", "x"]).expect("no flag");
         assert!(absent.config.is_none() || std::env::var_os("CONVERGE_CONFIG").is_some());
+    }
+
+    #[test]
+    fn parses_doctor_and_run_schema_and_format_flags() {
+        let doc = Cli::try_parse_from(["converge", "doctor", "--json", "--skip-network"])
+            .expect("doctor flags");
+        match doc.command {
+            Command::Doctor(args) => {
+                assert!(args.json);
+                assert!(args.skip_network);
+            }
+            other => panic!("expected Doctor, got {other:?}"),
+        }
+
+        let run = Cli::try_parse_from([
+            "converge",
+            "run",
+            "--task",
+            "hello",
+            "--schema",
+            "schema.json",
+            "--format",
+            "text",
+        ])
+        .expect("run flags");
+        match run.command {
+            Command::Run(args) => {
+                assert_eq!(args.schema, Some(PathBuf::from("schema.json")));
+                assert_eq!(args.format, OutputFormat::Text);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_schema_file_requires_json_object() {
+        let dir = std::env::temp_dir().join(format!("converge-cli-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.json");
+        std::fs::write(&good, r#"{"type":"object"}"#).unwrap();
+        assert_eq!(load_schema_file(&good).unwrap(), r#"{"type":"object"}"#);
+
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "[1, 2, 3]").unwrap();
+        assert!(load_schema_file(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_text_renders_answer_and_metadata_footer() {
+        use converge_core::models::{
+            ConfidenceBand, ConsensusResult, FinalSource, Flag, TerminationReason, ValidationState,
+            ValidationStatus,
+        };
+        let result = ConsensusResult {
+            run_id: Uuid::nil(),
+            answer: "final answer".to_string(),
+            final_candidate_id: Uuid::nil(),
+            final_source: FinalSource::BestCandidate,
+            confidence_band: ConfidenceBand::High,
+            confidence_signal: 0.9,
+            consensus_score: 0.88,
+            quality_score: 8.5,
+            rater_agreement: 0.91,
+            answer_agreement: 0.85,
+            rounds: 2,
+            selected_candidates: vec![Uuid::nil()],
+            unresolved_issues: Vec::new(),
+            flags: vec![Flag::ValidationFailed],
+            termination: TerminationReason::Converged,
+            validation: ValidationStatus {
+                status: ValidationState::Passed,
+                checks: Vec::new(),
+            },
+        };
+        let rendered = format_text(&result);
+        assert!(rendered.starts_with("final answer\n\n---\n"), "{rendered}");
+        assert!(rendered.contains("termination: converged"), "{rendered}");
+        assert!(rendered.contains("flags: validation_failed"), "{rendered}");
     }
 }

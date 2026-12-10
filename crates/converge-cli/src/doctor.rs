@@ -1,0 +1,404 @@
+//! `converge doctor`: pre-flight diagnostic checks for config, API keys, endpoints,
+//! Docker/host validator sandbox, `command` executable, and SQLite database path.
+
+use std::path::Path;
+use std::process::{ExitCode, Stdio};
+use std::time::Duration;
+
+use clap::Args;
+use converge_core::Config;
+use converge_core::config::SandboxMode;
+use converge_core::models::{ConvergeError, ExitCode as ConvergeExit};
+use converge_providers::{HttpTimeouts, ModelProvider, PortfolioProvider};
+use serde::Serialize;
+use tokio::process::Command;
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Emit diagnostic report as JSON instead of a human-readable checklist.
+    #[arg(long)]
+    pub json: bool,
+    /// Skip live endpoint `/models` probes (verify config, API key env vars, sandbox, command, db).
+    #[arg(long)]
+    pub skip_network: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorCheck {
+    pub name: &'static str,
+    pub status: DoctorStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub config_path: String,
+    pub ok: bool,
+    pub checks: Vec<DoctorCheck>,
+}
+
+pub async fn run(config_path: &Path, args: DoctorArgs) -> Result<ExitCode, ConvergeError> {
+    let mut checks = Vec::new();
+
+    let config = match Config::from_file(config_path) {
+        Ok(cfg) => {
+            checks.push(DoctorCheck {
+                name: "config",
+                status: DoctorStatus::Ok,
+                detail: format!(
+                    "{} ({} models, {} enabled)",
+                    config_path.display(),
+                    cfg.models.len(),
+                    cfg.enabled_models().count()
+                ),
+            });
+            cfg
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "config",
+                status: DoctorStatus::Fail,
+                detail: err.to_string(),
+            });
+            let report = DoctorReport {
+                config_path: config_path.display().to_string(),
+                ok: false,
+                checks,
+            };
+            render(&report, args.json)?;
+            return Ok(ExitCode::from(ConvergeExit::ConfigInvalid.as_i32() as u8));
+        }
+    };
+
+    let (key_check, keys_ok) = check_api_keys(&config);
+    checks.push(key_check);
+
+    let endpoint_check = check_endpoints(&config, args.skip_network, keys_ok).await;
+    checks.push(endpoint_check);
+
+    checks.push(check_sandbox(&config).await);
+    checks.push(check_command_validator(&config));
+    checks.push(check_database(&config));
+
+    let has_fail = checks.iter().any(|c| c.status == DoctorStatus::Fail);
+    let only_endpoints_failed = has_fail
+        && checks
+            .iter()
+            .filter(|c| c.status == DoctorStatus::Fail)
+            .all(|c| c.name == "endpoints");
+
+    let report = DoctorReport {
+        config_path: config_path.display().to_string(),
+        ok: !has_fail,
+        checks,
+    };
+    render(&report, args.json)?;
+
+    if !has_fail {
+        Ok(ExitCode::SUCCESS)
+    } else if only_endpoints_failed {
+        Ok(ExitCode::from(ConvergeExit::General.as_i32() as u8))
+    } else {
+        Ok(ExitCode::from(ConvergeExit::ConfigInvalid.as_i32() as u8))
+    }
+}
+
+fn check_api_keys(config: &Config) -> (DoctorCheck, bool) {
+    let mut required = 0usize;
+    let mut missing = Vec::new();
+    for model in config.enabled_models() {
+        if let Some(var) = model.api_key_env.as_deref() {
+            required += 1;
+            let present = std::env::var(var)
+                .map(|val| !val.trim().is_empty())
+                .unwrap_or(false);
+            if !present {
+                missing.push(format!("{} ({var})", model.id));
+            }
+        }
+    }
+    if required == 0 {
+        return (
+            DoctorCheck {
+                name: "api_keys",
+                status: DoctorStatus::Ok,
+                detail: "no api_key_env required by enabled models".to_string(),
+            },
+            true,
+        );
+    }
+    if missing.is_empty() {
+        (
+            DoctorCheck {
+                name: "api_keys",
+                status: DoctorStatus::Ok,
+                detail: format!("{required} environment variable(s) set"),
+            },
+            true,
+        )
+    } else {
+        (
+            DoctorCheck {
+                name: "api_keys",
+                status: DoctorStatus::Fail,
+                detail: format!("missing or empty: {}", missing.join(", ")),
+            },
+            false,
+        )
+    }
+}
+
+async fn check_endpoints(config: &Config, skip_network: bool, keys_ok: bool) -> DoctorCheck {
+    if skip_network {
+        return DoctorCheck {
+            name: "endpoints",
+            status: DoctorStatus::Warn,
+            detail: "skipped via --skip-network".to_string(),
+        };
+    }
+    if !keys_ok {
+        return DoctorCheck {
+            name: "endpoints",
+            status: DoctorStatus::Warn,
+            detail: "skipped because required api_key_env variable(s) are unset".to_string(),
+        };
+    }
+    let timeouts = HttpTimeouts {
+        connect: Duration::from_secs(config.budget.connect_timeout_seconds),
+        request: Some(Duration::from_secs(10)),
+    };
+    let provider = match PortfolioProvider::from_models_with_timeouts(&config.models, timeouts) {
+        Ok(provider) => provider,
+        Err(err) => {
+            return DoctorCheck {
+                name: "endpoints",
+                status: DoctorStatus::Fail,
+                detail: err.to_string(),
+            };
+        }
+    };
+    match provider.health_check().await {
+        Ok(health) if health.healthy => DoctorCheck {
+            name: "endpoints",
+            status: DoctorStatus::Ok,
+            detail: format!(
+                "{} ({} ms)",
+                health.message.unwrap_or_else(|| "healthy".to_string()),
+                health.latency_ms.unwrap_or(0)
+            ),
+        },
+        Ok(health) => DoctorCheck {
+            name: "endpoints",
+            status: DoctorStatus::Fail,
+            detail: health
+                .message
+                .unwrap_or_else(|| "unhealthy endpoint".to_string()),
+        },
+        Err(err) => DoctorCheck {
+            name: "endpoints",
+            status: DoctorStatus::Fail,
+            detail: err.to_string(),
+        },
+    }
+}
+
+async fn check_sandbox(config: &Config) -> DoctorCheck {
+    let uses_process = config
+        .validators
+        .enabled
+        .iter()
+        .any(|name| matches!(name.as_str(), "code-compile" | "code-test" | "command"));
+    if !uses_process {
+        return DoctorCheck {
+            name: "sandbox",
+            status: DoctorStatus::Ok,
+            detail: "no process-based validators enabled".to_string(),
+        };
+    }
+    if config.validators.sandbox == SandboxMode::None {
+        return DoctorCheck {
+            name: "sandbox",
+            status: DoctorStatus::Warn,
+            detail: "sandbox = none; validators execute directly on host".to_string(),
+        };
+    }
+    let mut cmd = Command::new("docker");
+    cmd.args(["info", "--format", "{{.ServerVersion}}"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            DoctorCheck {
+                name: "sandbox",
+                status: DoctorStatus::Ok,
+                detail: if version.is_empty() {
+                    "docker daemon reachable".to_string()
+                } else {
+                    format!("docker daemon v{version}")
+                },
+            }
+        }
+        Ok(Ok(output)) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            DoctorCheck {
+                name: "sandbox",
+                status: DoctorStatus::Fail,
+                detail: if stderr.is_empty() {
+                    format!("docker info exited {}", output.status)
+                } else {
+                    format!("docker info failed: {stderr}")
+                },
+            }
+        }
+        Ok(Err(err)) => DoctorCheck {
+            name: "sandbox",
+            status: DoctorStatus::Fail,
+            detail: format!("docker executable unavailable: {err}"),
+        },
+        Err(_) => DoctorCheck {
+            name: "sandbox",
+            status: DoctorStatus::Fail,
+            detail: "docker info timed out after 5s".to_string(),
+        },
+    }
+}
+
+fn check_command_validator(config: &Config) -> DoctorCheck {
+    if !config
+        .validators
+        .enabled
+        .iter()
+        .any(|name| name == "command")
+    {
+        return DoctorCheck {
+            name: "command_validator",
+            status: DoctorStatus::Ok,
+            detail: "command validator not enabled".to_string(),
+        };
+    }
+    let Some((program, _)) = config.validators.command.split_first() else {
+        return DoctorCheck {
+            name: "command_validator",
+            status: DoctorStatus::Fail,
+            detail: "`command` enabled but [validators].command is empty".to_string(),
+        };
+    };
+    if program.trim().is_empty() {
+        return DoctorCheck {
+            name: "command_validator",
+            status: DoctorStatus::Fail,
+            detail: "[validators].command[0] is empty".to_string(),
+        };
+    }
+    if config.validators.sandbox == SandboxMode::Container {
+        return DoctorCheck {
+            name: "command_validator",
+            status: DoctorStatus::Ok,
+            detail: format!(
+                "configured (`{}` in container image `{}`)",
+                program,
+                config
+                    .validators
+                    .command_image
+                    .as_deref()
+                    .unwrap_or("default rust sandbox")
+            ),
+        };
+    }
+    if executable_exists(program) {
+        DoctorCheck {
+            name: "command_validator",
+            status: DoctorStatus::Ok,
+            detail: format!("host executable `{program}` found"),
+        }
+    } else {
+        DoctorCheck {
+            name: "command_validator",
+            status: DoctorStatus::Fail,
+            detail: format!("host executable `{program}` not found on PATH"),
+        }
+    }
+}
+
+fn check_database(config: &Config) -> DoctorCheck {
+    let Some(path) = config.general.database.as_deref() else {
+        return DoctorCheck {
+            name: "database",
+            status: DoctorStatus::Ok,
+            detail: "persistence off (in-memory)".to_string(),
+        };
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent.exists() {
+        if parent.is_dir() {
+            DoctorCheck {
+                name: "database",
+                status: DoctorStatus::Ok,
+                detail: format!("{} (parent directory exists)", path.display()),
+            }
+        } else {
+            DoctorCheck {
+                name: "database",
+                status: DoctorStatus::Fail,
+                detail: format!(
+                    "{}: parent `{}` is not a directory",
+                    path.display(),
+                    parent.display()
+                ),
+            }
+        }
+    } else {
+        DoctorCheck {
+            name: "database",
+            status: DoctorStatus::Ok,
+            detail: format!(
+                "{} (parent `{}` will be created on first run)",
+                path.display(),
+                parent.display()
+            ),
+        }
+    }
+}
+
+fn executable_exists(program: &str) -> bool {
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 || candidate.is_absolute() {
+        return candidate.is_file();
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(program).is_file())
+}
+
+fn render(report: &DoctorReport, as_json: bool) -> Result<(), ConvergeError> {
+    if as_json {
+        let json = serde_json::to_string_pretty(report)
+            .map_err(|err| ConvergeError::Storage(format!("cannot format doctor report: {err}")))?;
+        println!("{json}");
+        return Ok(());
+    }
+    println!("converge doctor: {}", report.config_path);
+    for check in &report.checks {
+        let tag = match check.status {
+            DoctorStatus::Ok => "OK  ",
+            DoctorStatus::Warn => "WARN",
+            DoctorStatus::Fail => "FAIL",
+        };
+        println!("  [{tag}] {:<18} {}", check.name, check.detail);
+    }
+    Ok(())
+}
