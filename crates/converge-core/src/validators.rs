@@ -597,11 +597,15 @@ async fn run_with_timeout_and_input(
 
 /// Built-in `command` validator: runs an external executable (`[validators].command`)
 /// directly (never via shell) with the candidate materialized to `CONVERGE_CANDIDATE_FILE`
-/// and piped to `stdin`. Exit 0 → `Passed`, non-zero → `Failed`, spawn/timeout → `Error`.
+/// and piped to `stdin`. Under `SandboxMode::Container`, executes inside a hardened
+/// network-less Docker container (`[validators].command_image` or [`SANDBOX_IMAGE`]).
+/// Exit 0 → `Passed`, non-zero → `Failed`, spawn/timeout → `Error`.
 #[derive(Debug, Clone)]
 pub struct CommandValidator {
     pub command: Vec<String>,
     pub timeout: Duration,
+    pub sandbox: SandboxMode,
+    pub image: Option<String>,
 }
 
 impl CommandValidator {
@@ -609,7 +613,24 @@ impl CommandValidator {
 
     #[must_use]
     pub fn new(command: Vec<String>, timeout: Duration) -> Self {
-        Self { command, timeout }
+        Self {
+            command,
+            timeout,
+            sandbox: SandboxMode::None,
+            image: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: SandboxMode) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    #[must_use]
+    pub fn with_image(mut self, image: Option<String>) -> Self {
+        self.image = image;
+        self
     }
 
     pub async fn check(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
@@ -632,15 +653,6 @@ impl CommandValidator {
         } else {
             candidate.content.as_str()
         };
-        let file_path = std::env::temp_dir().join(format!("converge-cmd-{}.txt", Uuid::new_v4()));
-        if let Err(err) = fs::write(&file_path, payload) {
-            return check(
-                Self::NAME,
-                CheckStatus::Error,
-                &format!("failed to materialize candidate file: {err}"),
-            );
-        }
-
         let task_type_name = match task.task_type {
             TaskType::Code => "code",
             TaskType::Generation => "generation",
@@ -649,13 +661,60 @@ impl CommandValidator {
             TaskType::Reasoning => "reasoning",
             TaskType::General => "general",
         };
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .env("CONVERGE_CANDIDATE_FILE", &file_path)
-            .env("CONVERGE_TASK_TYPE", task_type_name);
-        let outcome =
-            run_with_timeout_and_input(cmd, Some(payload.as_bytes()), self.timeout, None).await;
-        let _ = fs::remove_file(&file_path);
+
+        let outcome = match self.sandbox {
+            SandboxMode::None => {
+                let file_path =
+                    std::env::temp_dir().join(format!("converge-cmd-{}.txt", Uuid::new_v4()));
+                if let Err(err) = fs::write(&file_path, payload) {
+                    return check(
+                        Self::NAME,
+                        CheckStatus::Error,
+                        &format!("failed to materialize candidate file: {err}"),
+                    );
+                }
+                let mut cmd = Command::new(program);
+                cmd.args(args)
+                    .env("CONVERGE_CANDIDATE_FILE", &file_path)
+                    .env("CONVERGE_TASK_TYPE", task_type_name);
+                let out =
+                    run_with_timeout_and_input(cmd, Some(payload.as_bytes()), self.timeout, None)
+                        .await;
+                let _ = fs::remove_file(&file_path);
+                out
+            }
+            SandboxMode::Container => {
+                let directory =
+                    std::env::temp_dir().join(format!("converge-cmd-{}", Uuid::new_v4()));
+                if fs::create_dir_all(&directory).is_err()
+                    || fs::write(directory.join("candidate.txt"), payload).is_err()
+                {
+                    let _ = fs::remove_dir_all(&directory);
+                    return check(
+                        Self::NAME,
+                        CheckStatus::Error,
+                        "failed to materialize candidate sandbox directory",
+                    );
+                }
+                let image = self
+                    .image
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(SANDBOX_IMAGE);
+                let (cmd, container_name) =
+                    container_user_command(&directory, image, program, args, task_type_name);
+                let out = run_with_timeout_and_input(
+                    cmd,
+                    Some(payload.as_bytes()),
+                    self.timeout,
+                    Some(container_name.as_str()),
+                )
+                .await;
+                let _ = fs::remove_dir_all(&directory);
+                out
+            }
+        };
 
         match outcome {
             Outcome::Exited { success: true, .. } => {
@@ -1055,6 +1114,31 @@ fn validate_json_value(value: &Value, schema: &Value, path: &str, errors: &mut V
             errors.push(format!("{path}: matched forbidden `not` schema"));
         }
     }
+}
+
+/// Hardened `docker run` for the `command` validator: mounts the candidate directory
+/// read-only at `/work`, exposes `/work/candidate.txt` via `CONVERGE_CANDIDATE_FILE`,
+/// keeps `-i` open for `stdin` piping, and enforces network/CPU/memory/PID isolation.
+fn container_user_command(
+    directory: &Path,
+    image: &str,
+    program: &str,
+    args: &[String],
+    task_type: &str,
+) -> (Command, String) {
+    let name = format!("converge-cmd-{}", Uuid::new_v4());
+    let mut command = Command::new("docker");
+    command.args(["run", "--rm", "-i", "--name", &name, "--network", "none"]);
+    command.args(["--read-only", "--tmpfs", "/tmp:exec,mode=1777"]);
+    command.args(["--user", &owner(directory)]);
+    command.args(["--cpus", "1", "--memory", "256m", "--pids-limit", "128"]);
+    command.args(["-e", "CONVERGE_CANDIDATE_FILE=/work/candidate.txt"]);
+    command.args(["-e", &format!("CONVERGE_TASK_TYPE={task_type}")]);
+    command.args(["-v"]);
+    command.arg(format!("{}:/work:ro", directory.display()));
+    command.args(["-w", "/work", image, program]);
+    command.args(args);
+    (command, name)
 }
 
 /// Hardened `docker run` for `code-test`: mounts `/tmp` with `exec` so compiled test
@@ -1582,6 +1666,36 @@ mod tests {
         let fail = block(failing.check(&candidate("anything"), &task(TaskType::Generation)));
         assert_eq!(fail.status, CheckStatus::Failed);
         assert!(fail.details.contains("bad output"), "{}", fail.details);
+    }
+
+    #[test]
+    fn command_validator_container_command_sets_sandbox_and_env() {
+        let dir = Path::new("/tmp/converge-cmd-unit");
+        let (cmd, name) = container_user_command(
+            dir,
+            "python:3.12-slim",
+            "python3",
+            &["-m".into(), "pytest".into()],
+            "generation",
+        );
+        assert!(name.starts_with("converge-cmd-"));
+        let args: Vec<&str> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert_eq!(cmd.as_std().get_program().to_str().unwrap(), "docker");
+        assert!(args.contains(&"-i"), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--network", "none"]));
+        assert!(args.contains(&"--read-only"));
+        assert!(args.contains(&"CONVERGE_CANDIDATE_FILE=/work/candidate.txt"));
+        assert!(args.contains(&"CONVERGE_TASK_TYPE=generation"));
+        assert!(args.contains(&"/tmp/converge-cmd-unit:/work:ro"));
+        assert!(
+            args.windows(4)
+                .any(|w| w == ["python:3.12-slim", "python3", "-m", "pytest"]),
+            "{args:?}"
+        );
     }
 
     #[test]

@@ -17,7 +17,8 @@ use uuid::Uuid;
 
 use super::Engine;
 use super::decide::{
-    RoundState, active_set, review_policy, round_state, score, synthesis_pair, zero_review_active,
+    RoundState, active_set, review_policy, round_state, score, synthesis_pair_for,
+    zero_review_active,
 };
 use super::stream::{EventSinks, emit_event};
 use crate::request::{Policy, Record};
@@ -291,10 +292,14 @@ impl Engine {
                 validators::CodeCompile::NAME => plan.push(Slot::Single(Arc::new(compile))),
                 validators::CodeTest::NAME => plan.push(Slot::Single(Arc::new(test))),
                 validators::CommandValidator::NAME => {
-                    plan.push(Slot::Single(Arc::new(validators::CommandValidator::new(
-                        self.config.validators.command.clone(),
-                        timeout,
-                    ))));
+                    plan.push(Slot::Single(Arc::new(
+                        validators::CommandValidator::new(
+                            self.config.validators.command.clone(),
+                            timeout,
+                        )
+                        .with_sandbox(sandbox)
+                        .with_image(self.config.validators.command_image.clone()),
+                    )));
                 }
                 validators::JsonSchemaValidator::NAME => {
                     plan.push(Slot::Single(Arc::new(
@@ -750,7 +755,7 @@ impl Engine {
             round,
             &profiles,
         );
-        let Some((first, second)) = synthesis_pair(&state) else {
+        let Some((first, second)) = synthesis_pair_for(&state, &self.config.consensus) else {
             return Ok(());
         };
         let pool = reviewers::Pool::new(
