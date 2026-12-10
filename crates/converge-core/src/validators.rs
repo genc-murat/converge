@@ -186,11 +186,8 @@ impl CodeCompile {
 
         let (command, container) = match self.sandbox {
             SandboxMode::None => {
-                let mut command = Command::new("cargo");
-                command
-                    .arg("check")
-                    .arg("--offline")
-                    .current_dir(&directory);
+                let mut command = host_cargo_command(&directory);
+                command.args(["check", "--offline", "--color", "never"]);
                 (command, None)
             }
             SandboxMode::Container => {
@@ -303,8 +300,8 @@ impl CodeTest {
 
         let (command, container) = match self.sandbox {
             SandboxMode::None => {
-                let mut command = Command::new("cargo");
-                command.arg("test").arg("--offline").current_dir(&directory);
+                let mut command = host_cargo_command(&directory);
+                command.args(["test", "--offline", "--color", "never"]);
                 (command, None)
             }
             SandboxMode::Container => {
@@ -465,15 +462,35 @@ fn executed_test_count(log: &str) -> Option<u64> {
 /// The compiler output from the first real error on, clipped to [`MAX_DETAIL_BYTES`].
 /// Cargo's closing `could not compile` / `aborting` lines carry no information and are not
 /// a starting point.
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn compiler_excerpt(output: &str) -> Option<String> {
+    let clean = strip_ansi(output);
     let mut offset = 0;
-    for line in output.split_inclusive('\n') {
+    for line in clean.split_inclusive('\n') {
         let trimmed = line.trim_start();
         let is_error = trimmed.starts_with("error[") || trimmed.starts_with("error:");
         let is_noise = trimmed.starts_with("error: could not compile")
-            || trimmed.starts_with("error: aborting");
+            || trimmed.starts_with("error: aborting")
+            || trimmed.starts_with("error: process didn't exit successfully");
         if is_error && !is_noise {
-            return Some(clip(output[offset..].trim(), MAX_DETAIL_BYTES));
+            return Some(clip(clean[offset..].trim(), MAX_DETAIL_BYTES));
         }
         offset += line.len();
     }
@@ -482,7 +499,8 @@ fn compiler_excerpt(output: &str) -> Option<String> {
 
 /// The `panicked at` lines of failed tests with the message line that follows each.
 fn panic_excerpt(output: &str) -> Option<String> {
-    let lines: Vec<&str> = output.lines().collect();
+    let clean = strip_ansi(output);
+    let lines: Vec<&str> = clean.lines().collect();
     let mut picked = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         if line.contains("panicked at") {
@@ -1183,6 +1201,19 @@ fn container_user_command(
     (command, name)
 }
 
+fn host_cargo_command(directory: &Path) -> Command {
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(directory)
+        .env("CARGO_TERM_COLOR", "never")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_TARGET_DIR");
+    command
+}
+
 /// Hardened `docker run` for `code-test`: mounts `/tmp` with `exec` so compiled test
 /// binaries can run inside the read-only container.
 fn container_test_command(directory: &Path) -> (Command, String) {
@@ -1201,7 +1232,16 @@ fn container_test_command(directory: &Path) -> (Command, String) {
     command.args(["-e", "HOME=/work", "-e", "CARGO_HOME=/work/.cargo"]);
     command.args(["-v"]);
     command.arg(format!("{}:/work", directory.display()));
-    command.args(["-w", "/work", SANDBOX_IMAGE, "cargo", "test", "--offline"]);
+    command.args([
+        "-w",
+        "/work",
+        SANDBOX_IMAGE,
+        "cargo",
+        "test",
+        "--offline",
+        "--color",
+        "never",
+    ]);
     (command, name)
 }
 
@@ -1228,7 +1268,16 @@ fn container_command(directory: &Path) -> (Command, String) {
     command.args(["-e", "HOME=/work", "-e", "CARGO_HOME=/work/.cargo"]);
     command.args(["-v"]);
     command.arg(format!("{}:/work", directory.display()));
-    command.args(["-w", "/work", SANDBOX_IMAGE, "cargo", "check", "--offline"]);
+    command.args([
+        "-w",
+        "/work",
+        SANDBOX_IMAGE,
+        "cargo",
+        "check",
+        "--offline",
+        "--color",
+        "never",
+    ]);
     (command, name)
 }
 
@@ -1599,6 +1648,17 @@ mod tests {
         let clipped = compiler_excerpt(&long).unwrap();
         assert!(clipped.len() <= MAX_DETAIL_BYTES + '…'.len_utf8());
         assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn compiler_excerpt_strips_ansi_color_sequences() {
+        let colored = "\x1b[1m\x1b[38;5;9merror[E0425]\x1b[0m: \x1b[1mcannot find value `missing` in this scope\x1b[0m\n \x1b[36m-->\x1b[0m src/lib.rs:1:30\n";
+        let excerpt = compiler_excerpt(colored).unwrap();
+        assert!(
+            excerpt.starts_with("error[E0425]: cannot find value `missing`"),
+            "{excerpt}"
+        );
+        assert!(!excerpt.contains('\x1b'), "{excerpt}");
     }
 
     /// The failure details name the cause: the compiler error for a broken build, the panic
