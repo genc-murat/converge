@@ -7,6 +7,8 @@
 //! interrupted run from `runs.current_round`.
 
 mod doctor;
+mod init;
+mod models;
 mod observability;
 mod report;
 
@@ -67,11 +69,15 @@ enum Command {
         #[command(subcommand)]
         command: RunsCommand,
     },
-    /// Check a TOML config file against the §10 rules.
+    /// Validate a TOML config file against the §10 rules.
     Validate {
         /// Defaults to `--config` (or the standard config path).
         path: Option<PathBuf>,
     },
+    /// Generate a starter `converge.toml` portfolio (`local`, `mixed`, or `cloud`).
+    Init(init::InitArgs),
+    /// Inspect configured portfolio models and optional `/models` endpoint health.
+    Models(models::ModelsArgs),
     /// Run pre-flight checks for config, API keys, endpoints, sandbox, and storage.
     Doctor(doctor::DoctorArgs),
     /// Phase 0 decision gate (§15.1): run arms, build matrix.json, evaluate gate.
@@ -130,6 +136,19 @@ enum RunsCommand {
     },
     /// One run's record as JSON (§11.1, §14.2).
     Show { run_id: String },
+    /// Recorded lifecycle events for one run (§11.2).
+    Events {
+        run_id: String,
+        /// Filter events by exact `kind` (e.g. `context_overflow`, `retry_attempted`).
+        #[arg(long)]
+        kind: Option<String>,
+        /// Filter events by round number.
+        #[arg(long)]
+        round: Option<u8>,
+        /// Emit matching events as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Continue an interrupted run.
     Resume { run_id: String },
     /// Mark a run cancelled (§11.4).
@@ -219,6 +238,15 @@ async fn main() -> ExitCode {
                 Ok(code) => code,
                 Err(error) => report::fail(&error),
             },
+            RunsCommand::Events {
+                run_id,
+                kind,
+                round,
+                json,
+            } => match runs_events(run_id, kind, round, json).await {
+                Ok(code) => code,
+                Err(error) => report::fail(&error),
+            },
             RunsCommand::Resume { run_id } => match resume(run_id).await {
                 Ok(code) => code,
                 Err(error) => report::fail(&error),
@@ -239,6 +267,14 @@ async fn main() -> ExitCode {
                 Err(error) => report::fail(&error),
             }
         }
+        Command::Init(args) => match init::run(config_path(), args) {
+            Ok(code) => code,
+            Err(error) => report::fail(&error),
+        },
+        Command::Models(args) => match models::run(config_path(), args).await {
+            Ok(code) => code,
+            Err(error) => report::fail(&error),
+        },
         Command::Doctor(args) => match doctor::run(config_path(), args).await {
             Ok(code) => code,
             Err(error) => report::fail(&error),
@@ -563,6 +599,74 @@ async fn runs_show(run_id: String) -> Result<ExitCode, ConvergeError> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[derive(Serialize)]
+struct EventJsonRow {
+    id: i64,
+    round: Option<u8>,
+    kind: String,
+    payload: serde_json::Value,
+    created_at: String,
+}
+
+/// §9 `runs events`: prints stored `run_events` rows in chronological order.
+async fn runs_events(
+    run_id: String,
+    kind: Option<String>,
+    round: Option<u8>,
+    as_json: bool,
+) -> Result<ExitCode, ConvergeError> {
+    let run_id = parse_run_id(&run_id)?;
+    let pool = storage::open(history_database()?).await?;
+    if storage::load_summary(&pool, run_id).await?.is_none() {
+        return Err(ConvergeError::Storage(format!("run {run_id} not found")));
+    }
+    let rows: Vec<_> = storage::load_event_log(&pool, run_id)
+        .await?
+        .into_iter()
+        .filter(|event| kind.as_deref().is_none_or(|k| event.kind == k))
+        .filter(|event| round.is_none_or(|r| event.round == Some(r)))
+        .collect();
+    if as_json {
+        let json_rows: Vec<EventJsonRow> = rows
+            .into_iter()
+            .map(|event| EventJsonRow {
+                id: event.id,
+                round: event.round,
+                kind: event.kind,
+                payload: match serde_json::from_str(&event.payload) {
+                    Ok(value) => value,
+                    Err(_) => serde_json::Value::String(event.payload),
+                },
+                created_at: event.created_at.to_rfc3339(),
+            })
+            .collect();
+        let out = serde_json::to_string_pretty(&serde_json::json!({
+            "run_id": run_id,
+            "events": json_rows,
+        }))
+        .map_err(|err| ConvergeError::Storage(format!("cannot format events: {err}")))?;
+        println!("{out}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if rows.is_empty() {
+        println!("no events recorded");
+        return Ok(ExitCode::SUCCESS);
+    }
+    for event in rows {
+        let round_col = event
+            .round
+            .map_or_else(|| "-".to_string(), |r| format!("r{r}"));
+        println!(
+            "{}  {:<4}  {:<22}  {}",
+            event.created_at.to_rfc3339(),
+            round_col,
+            event.kind,
+            event.payload
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// §10 rule 20: the history lives in the `general.database` file; with persistence off
 /// nothing is recorded, so there is nothing to list.
 fn history_database() -> Result<std::path::PathBuf, ConvergeError> {
@@ -745,5 +849,60 @@ mod tests {
         assert!(rendered.starts_with("final answer\n\n---\n"), "{rendered}");
         assert!(rendered.contains("termination: converged"), "{rendered}");
         assert!(rendered.contains("flags: validation_failed"), "{rendered}");
+    }
+
+    #[test]
+    fn parses_init_models_and_runs_events_commands() {
+        let init_cmd =
+            Cli::try_parse_from(["converge", "init", "--preset", "mixed", "--force"]).unwrap();
+        assert!(matches!(
+            init_cmd.command,
+            Command::Init(init::InitArgs {
+                preset: init::InitPreset::Mixed,
+                output: None,
+                force: true,
+            })
+        ));
+
+        let models_cmd =
+            Cli::try_parse_from(["converge", "models", "--json", "--enabled-only"]).unwrap();
+        assert!(matches!(
+            models_cmd.command,
+            Command::Models(models::ModelsArgs {
+                json: true,
+                enabled_only: true,
+                check: false,
+            })
+        ));
+
+        let events_cmd = Cli::try_parse_from([
+            "converge",
+            "runs",
+            "events",
+            "00000000-0000-0000-0000-000000000000",
+            "--kind",
+            "context_overflow",
+            "--round",
+            "2",
+            "--json",
+        ])
+        .unwrap();
+        match events_cmd.command {
+            Command::Runs {
+                command:
+                    RunsCommand::Events {
+                        run_id,
+                        kind,
+                        round,
+                        json,
+                    },
+            } => {
+                assert_eq!(run_id, "00000000-0000-0000-0000-000000000000");
+                assert_eq!(kind.as_deref(), Some("context_overflow"));
+                assert_eq!(round, Some(2));
+                assert!(json);
+            }
+            other => panic!("expected RunsCommand::Events, got {other:?}"),
+        }
     }
 }

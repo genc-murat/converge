@@ -306,6 +306,16 @@ pub struct EventRow {
     pub payload: String,
 }
 
+/// A stored `run_events` row with its primary key and timestamp, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventLogRow {
+    pub id: i64,
+    pub round: Option<u8>,
+    pub kind: String,
+    pub payload: String,
+    pub created_at: DateTime<Utc>,
+}
+
 pub async fn load_events(pool: &SqlitePool, run_id: Uuid) -> Result<Vec<EventRow>, ConvergeError> {
     let rows =
         sqlx::query("SELECT round, kind, payload FROM run_events WHERE run_id = ?1 ORDER BY id")
@@ -319,6 +329,31 @@ pub async fn load_events(pool: &SqlitePool, run_id: Uuid) -> Result<Vec<EventRow
                 round: optional_integer(row, "round")?.map(|round| round as u8),
                 kind: text(row, "kind")?,
                 payload: text(row, "payload")?,
+            })
+        })
+        .collect()
+}
+
+/// Loads all recorded lifecycle events for `run_id` with IDs and timestamps in chronological order.
+pub async fn load_event_log(
+    pool: &SqlitePool,
+    run_id: Uuid,
+) -> Result<Vec<EventLogRow>, ConvergeError> {
+    let rows = sqlx::query(
+        "SELECT id, round, kind, payload, created_at FROM run_events WHERE run_id = ?1 ORDER BY id",
+    )
+    .bind(run_id.to_string())
+    .fetch_all(pool)
+    .await
+    .map_err(storage_error)?;
+    rows.iter()
+        .map(|row| {
+            Ok(EventLogRow {
+                id: integer(row, "id")?,
+                round: optional_integer(row, "round")?.map(|round| round as u8),
+                kind: text(row, "kind")?,
+                payload: text(row, "payload")?,
+                created_at: parse_time(&text(row, "created_at")?)?,
             })
         })
         .collect()

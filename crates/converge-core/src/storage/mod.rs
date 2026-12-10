@@ -40,9 +40,10 @@ pub use requests::{
     spent_with_estimator,
 };
 pub use runs::{
-    EventRow, NewRun, ReplayInputs, RunEvent, RunSummary, append_event, cancel_run, discard_round,
-    fail_run, has_event, insert_run, insert_task, load_events, load_replay_inputs, load_result,
-    load_run, load_summary, load_task, recent_runs, save_result, save_round,
+    EventLogRow, EventRow, NewRun, ReplayInputs, RunEvent, RunSummary, append_event, cancel_run,
+    discard_round, fail_run, has_event, insert_run, insert_task, load_event_log, load_events,
+    load_replay_inputs, load_result, load_run, load_summary, load_task, recent_runs, save_result,
+    save_round,
 };
 
 /// The DDL in `migrations/`, checked and embedded at build time (§11.3).

@@ -342,3 +342,213 @@ fn replay_does_not_require_api_keys() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn init_generates_valid_configs_and_refuses_overwrite_without_force() {
+    let dir = TempDir::new("converge-cli-init");
+    for preset in ["local", "mixed", "cloud"] {
+        let out_path = dir.path().join(format!("{preset}.toml"));
+        let init_out = Command::new(bin())
+            .args([
+                "init",
+                "--preset",
+                preset,
+                "--output",
+                out_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            init_out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+        let val_out = Command::new(bin())
+            .args(["validate", out_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(
+            val_out.status.code(),
+            Some(0),
+            "preset {preset} failed validate: {}",
+            String::from_utf8_lossy(&val_out.stderr)
+        );
+    }
+
+    let existing = dir.path().join("local.toml");
+    let refuse = Command::new(bin())
+        .args([
+            "init",
+            "--preset",
+            "cloud",
+            "--output",
+            existing.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refuse.status.code(), Some(2));
+
+    let force = Command::new(bin())
+        .args([
+            "init",
+            "--preset",
+            "cloud",
+            "--output",
+            existing.to_str().unwrap(),
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(force.status.code(), Some(0));
+    assert!(
+        fs::read_to_string(&existing)
+            .unwrap()
+            .contains("gpt-4o-mini")
+    );
+}
+
+#[test]
+fn models_lists_portfolio_as_table_and_json_without_api_keys() {
+    let dir = TempDir::new("converge-cli-models");
+    let cfg = dir.path().join("converge.toml");
+    let body = format!(
+        "{}\napi_key_env = \"CONVERGE_DEFINITELY_UNSET_MODELS_KEY\"\n\n[[models]]\nid = \"disabled_m\"\nprovider = \"openai-compatible\"\nendpoint = \"http://127.0.0.1:8009/v1\"\nmodel = \"tiny\"\nfamily = \"tiny\"\ncontext_window = 256\nenabled = false\n",
+        mixed_valid_config("", "")
+    );
+    fs::write(&cfg, body).unwrap();
+
+    let json_out = Command::new(bin())
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["models", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        json_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let models = report["models"].as_array().unwrap();
+    assert_eq!(models.len(), 4);
+    assert_eq!(models[2]["api_key_set"], false);
+    assert_eq!(models[3]["enabled"], false);
+
+    let enabled_out = Command::new(bin())
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["models", "--enabled-only", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(enabled_out.status.code(), Some(0));
+    let enabled_report: Value = serde_json::from_slice(&enabled_out.stdout).unwrap();
+    assert_eq!(enabled_report["models"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn runs_events_prints_recorded_events_with_filters_and_json() {
+    let dir = TempDir::new("converge-cli-runs-events");
+    let db_path = dir.path().join("converge.db");
+    let cfg_path = dir.path().join("converge.toml");
+    fs::write(
+        &cfg_path,
+        mixed_valid_config(&format!("database = \"{}\"", db_path.display()), ""),
+    )
+    .unwrap();
+
+    let run_id = Uuid::new_v4();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let pool = converge_core::storage::open(&db_path).await.unwrap();
+        let task = converge_core::models::Task::new("Inspect event timeline");
+        converge_core::storage::insert_task(&pool, &task)
+            .await
+            .unwrap();
+        converge_core::storage::insert_run(
+            &pool,
+            &converge_core::storage::NewRun {
+                run_id,
+                task: &task,
+                profile_snapshot: "{}",
+                config_snapshot: "{}",
+                prompt_template_version: "1",
+                prompt_template_snapshot: "{}",
+                rubric_snapshot: "{}",
+                seed: 42,
+                temperature: 0.2,
+                config_hash: "test-hash",
+                started_at: task.created_at,
+            },
+        )
+        .await
+        .unwrap();
+        for (round, kind, payload) in [
+            (None, "run_started", r#"{"models":3}"#),
+            (
+                Some(1),
+                "context_overflow",
+                r#"{"model":"phi","phase":"generation"}"#,
+            ),
+            (Some(2), "generation_completed", r#"{"candidates":3}"#),
+        ] {
+            converge_core::storage::append_event(
+                &pool,
+                &converge_core::storage::RunEvent {
+                    run_id,
+                    round,
+                    kind,
+                    payload,
+                    created_at: task.created_at,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+    });
+
+    let run_id_str = run_id.to_string();
+    let all_json = Command::new(bin())
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["runs", "events", &run_id_str, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        all_json.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&all_json.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&all_json.stdout).unwrap();
+    assert_eq!(parsed["events"].as_array().unwrap().len(), 3);
+
+    let filtered = Command::new(bin())
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args([
+            "runs",
+            "events",
+            &run_id_str,
+            "--kind",
+            "context_overflow",
+            "--round",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(filtered.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&filtered.stdout);
+    assert!(stdout.contains("context_overflow"), "{stdout}");
+    assert!(!stdout.contains("run_started"), "{stdout}");
+
+    let missing = Command::new(bin())
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["runs", "events", &Uuid::nil().to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+}

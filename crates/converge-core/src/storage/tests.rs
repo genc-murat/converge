@@ -696,6 +696,44 @@ async fn discard_round_clears_context_overflow_for_target_round_only() {
     close(pool, &path).await;
 }
 
+#[tokio::test]
+async fn load_event_log_returns_ordered_rows_with_timestamps() {
+    let path = temp_path();
+    let pool = open(&path).await.unwrap();
+    let run_id = seed_run(&pool).await;
+    let t1 = Utc::now();
+    let t2 = t1 + chrono::Duration::seconds(1);
+    for (round, kind, payload, created_at) in [
+        (None, "run_started", r#"{"models":3}"#, t1),
+        (Some(1), "generation_completed", r#"{"candidates":3}"#, t2),
+    ] {
+        append_event(
+            &pool,
+            &RunEvent {
+                run_id,
+                round,
+                kind,
+                payload,
+                created_at,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let log = load_event_log(&pool, run_id).await.unwrap();
+    assert_eq!(log.len(), 2);
+    assert!(log[0].id < log[1].id);
+    assert_eq!(log[0].round, None);
+    assert_eq!(log[0].kind, "run_started");
+    assert_eq!(log[0].created_at, t1);
+    assert_eq!(log[1].round, Some(1));
+    assert_eq!(log[1].kind, "generation_completed");
+    assert_eq!(log[1].created_at, t2);
+
+    close(pool, &path).await;
+}
+
 fn candidate(
     run_id: Uuid,
     round: u8,
