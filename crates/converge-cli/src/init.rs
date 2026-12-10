@@ -176,6 +176,12 @@ api_key_env = "GEMINI_API_KEY"
 
 pub fn run(default_path: &Path, args: InitArgs) -> Result<ExitCode, ConvergeError> {
     let target = args.output.as_deref().unwrap_or(default_path);
+    if target.is_dir() {
+        return Err(ConvergeError::Config(format!(
+            "{} is a directory; pass a file path",
+            target.display()
+        )));
+    }
     if target.exists() && !args.force {
         return Err(ConvergeError::Config(format!(
             "{} already exists; pass --force to overwrite",
@@ -191,11 +197,20 @@ pub fn run(default_path: &Path, args: InitArgs) -> Result<ExitCode, ConvergeErro
     std::fs::write(target, content).map_err(|err| {
         ConvergeError::Storage(format!("cannot write {}: {err}", target.display()))
     })?;
+    let doctor_cmd = if target == Path::new("converge.toml") {
+        "converge doctor --skip-network".to_string()
+    } else {
+        format!(
+            "converge --config {} doctor --skip-network",
+            target.display()
+        )
+    };
     println!(
-        "wrote {} (preset: {}, 3 models)\nnext: converge validate {} && converge doctor --skip-network",
+        "wrote {} (preset: {}, 3 models)\nnext: converge validate {} && {}",
         target.display(),
         args.preset.as_str(),
-        target.display()
+        target.display(),
+        doctor_cmd
     );
     Ok(ExitCode::SUCCESS)
 }
@@ -257,6 +272,17 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         let text = std::fs::read_to_string(&target).unwrap();
         assert!(text.contains("preset cloud"), "{text}");
+
+        let dir_err = run(
+            &dir,
+            InitArgs {
+                preset: InitPreset::Local,
+                output: None,
+                force: true,
+            },
+        )
+        .unwrap_err();
+        assert!(dir_err.to_string().contains("directory"), "{dir_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

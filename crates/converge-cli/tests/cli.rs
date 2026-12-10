@@ -364,6 +364,14 @@ fn init_generates_valid_configs_and_refuses_overwrite_without_force() {
             "{}",
             String::from_utf8_lossy(&init_out.stderr)
         );
+        let init_stdout = String::from_utf8_lossy(&init_out.stdout);
+        assert!(
+            init_stdout.contains(&format!(
+                "--config {} doctor --skip-network",
+                out_path.display()
+            )),
+            "{init_stdout}"
+        );
         let val_out = Command::new(bin())
             .args(["validate", out_path.to_str().unwrap()])
             .output()
@@ -406,6 +414,12 @@ fn init_generates_valid_configs_and_refuses_overwrite_without_force() {
             .unwrap()
             .contains("gpt-4o-mini")
     );
+
+    let dir_fail = Command::new(bin())
+        .args(["init", "--output", dir.path().to_str().unwrap(), "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(dir_fail.status.code(), Some(2));
 }
 
 #[test]
@@ -445,6 +459,62 @@ fn models_lists_portfolio_as_table_and_json_without_api_keys() {
     assert_eq!(enabled_out.status.code(), Some(0));
     let enabled_report: Value = serde_json::from_slice(&enabled_out.stdout).unwrap();
     assert_eq!(enabled_report["models"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn models_check_exits_nonzero_when_api_key_missing_and_renders_aligned_table() {
+    let dir = TempDir::new("converge-cli-models-check");
+    let cfg = dir.path().join("mixed.toml");
+    let init = Command::new(bin())
+        .args([
+            "init",
+            "--preset",
+            "mixed",
+            "--output",
+            cfg.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    let table_out = Command::new(bin())
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["models"])
+        .output()
+        .unwrap();
+    assert_eq!(table_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&table_out.stdout);
+    let lines: Vec<&str> = stdout.lines().skip(1).collect();
+    let endpoint_col = lines[0].find("ENDPOINT").unwrap();
+    assert!(
+        lines[1..]
+            .iter()
+            .all(|row| row.len() > endpoint_col && row[endpoint_col..].starts_with("http"))
+    );
+
+    let check_out = Command::new(bin())
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["models", "--check", "--json"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .output()
+        .unwrap();
+    assert_eq!(
+        check_out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&check_out.stdout)
+    );
+    let report: Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert!(
+        report["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["health"].as_str().is_some_and(|h| h.contains("missing")))
+    );
 }
 
 #[test]
@@ -551,4 +621,16 @@ fn runs_events_prints_recorded_events_with_filters_and_json() {
         .output()
         .unwrap();
     assert_eq!(missing.status.code(), Some(1));
+
+    let no_match = Command::new(bin())
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["runs", "events", &run_id_str, "--kind", "nonexistent"])
+        .output()
+        .unwrap();
+    assert_eq!(no_match.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&no_match.stdout).trim(),
+        "no matching events"
+    );
 }

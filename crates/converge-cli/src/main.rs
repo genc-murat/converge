@@ -649,7 +649,11 @@ async fn runs_events(
         return Ok(ExitCode::SUCCESS);
     }
     if rows.is_empty() {
-        println!("no events recorded");
+        if kind.is_some() || round.is_some() {
+            println!("no matching events");
+        } else {
+            println!("no events recorded");
+        }
         return Ok(ExitCode::SUCCESS);
     }
     for event in rows {

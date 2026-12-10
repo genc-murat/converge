@@ -101,7 +101,7 @@ async fn probe_model(model: &ModelConfig, connect_timeout_seconds: u64) -> (Stri
     }
     if let Some(var) = model.api_key_env.as_deref() {
         if !env_is_set(var) {
-            return (format!("skipped: missing {var}"), true);
+            return (format!("missing {var}"), false);
         }
     }
     let timeouts = HttpTimeouts {
@@ -133,13 +133,32 @@ pub async fn run(config_path: &Path, args: ModelsArgs) -> Result<ExitCode, Conve
     let mut views = build_views(&config, args.enabled_only);
     let mut all_healthy = true;
     if args.check {
-        for view in &mut views {
-            if let Some(model) = config.models.iter().find(|m| m.id == view.id) {
-                let (status, ok) = probe_model(model, config.budget.connect_timeout_seconds).await;
-                if !ok {
-                    all_healthy = false;
+        let mut tasks = tokio::task::JoinSet::new();
+        for (idx, view) in views.iter_mut().enumerate() {
+            if let Some(model) = config.models.iter().find(|m| m.id == view.id).cloned() {
+                if !model.enabled {
+                    view.health = Some("disabled".to_string());
+                    continue;
                 }
-                view.health = Some(status);
+                let connect_timeout = config.budget.connect_timeout_seconds;
+                tasks.spawn(async move {
+                    let (status, ok) = probe_model(&model, connect_timeout).await;
+                    (idx, status, ok)
+                });
+            }
+        }
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((idx, status, ok)) => {
+                    if !ok {
+                        all_healthy = false;
+                    }
+                    views[idx].health = Some(status);
+                }
+                Err(err) => {
+                    all_healthy = false;
+                    tracing::warn!("model probe task panicked: {err}");
+                }
             }
         }
     }
@@ -157,6 +176,110 @@ pub async fn run(config_path: &Path, args: ModelsArgs) -> Result<ExitCode, Conve
     }
 }
 
+#[must_use]
+pub fn format_table(report: &ModelsReport, show_health: bool) -> String {
+    struct RowCells<'a> {
+        id: &'a str,
+        status: &'static str,
+        provider: &'a str,
+        family: &'a str,
+        context: String,
+        key: String,
+        model: &'a str,
+        health: &'a str,
+        endpoint: &'a str,
+    }
+
+    let rows: Vec<RowCells<'_>> = report
+        .models
+        .iter()
+        .map(|model| {
+            let status = if model.enabled { "enabled" } else { "disabled" };
+            let context = if model.exceeds_context_window {
+                format!("{} [clamped]", model.context_window)
+            } else {
+                model.context_window.to_string()
+            };
+            let key = match (&model.api_key_env, model.api_key_set) {
+                (Some(var), Some(true)) => format!("{var} (set)"),
+                (Some(var), _) => format!("{var} (missing)"),
+                (None, _) => "-".to_string(),
+            };
+            RowCells {
+                id: &model.id,
+                status,
+                provider: &model.provider,
+                family: &model.family,
+                context,
+                key,
+                model: &model.model,
+                health: model.health.as_deref().unwrap_or("-"),
+                endpoint: &model.endpoint,
+            }
+        })
+        .collect();
+
+    let max_w = |header: &str, f: fn(&RowCells<'_>) -> usize| -> usize {
+        rows.iter().map(f).fold(header.len(), usize::max)
+    };
+    let id_w = max_w("ID", |r| r.id.len());
+    let status_w = max_w("STATUS", |r| r.status.len());
+    let prov_w = max_w("PROVIDER", |r| r.provider.len());
+    let fam_w = max_w("FAMILY", |r| r.family.len());
+    let ctx_w = max_w("CONTEXT", |r| r.context.len());
+    let key_w = max_w("KEY", |r| r.key.len());
+    let model_w = max_w("MODEL", |r| r.model.len());
+    let health_w = max_w("HEALTH", |r| r.health.len());
+
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    lines.push(format!(
+        "models: {} ({} shown, max_output_tokens={})",
+        report.config_path,
+        report.models.len(),
+        report.max_output_tokens
+    ));
+    if show_health {
+        lines.push(format!(
+            "  {:<id_w$}  {:<status_w$}  {:<prov_w$}  {:<fam_w$}  {:<ctx_w$}  {:<key_w$}  {:<model_w$}  {:<health_w$}  ENDPOINT",
+            "ID", "STATUS", "PROVIDER", "FAMILY", "CONTEXT", "KEY", "MODEL", "HEALTH"
+        ));
+    } else {
+        lines.push(format!(
+            "  {:<id_w$}  {:<status_w$}  {:<prov_w$}  {:<fam_w$}  {:<ctx_w$}  {:<key_w$}  {:<model_w$}  ENDPOINT",
+            "ID", "STATUS", "PROVIDER", "FAMILY", "CONTEXT", "KEY", "MODEL"
+        ));
+    }
+    for row in &rows {
+        if show_health {
+            lines.push(format!(
+                "  {:<id_w$}  {:<status_w$}  {:<prov_w$}  {:<fam_w$}  {:<ctx_w$}  {:<key_w$}  {:<model_w$}  {:<health_w$}  {}",
+                row.id,
+                row.status,
+                row.provider,
+                row.family,
+                row.context,
+                row.key,
+                row.model,
+                row.health,
+                row.endpoint
+            ));
+        } else {
+            lines.push(format!(
+                "  {:<id_w$}  {:<status_w$}  {:<prov_w$}  {:<fam_w$}  {:<ctx_w$}  {:<key_w$}  {:<model_w$}  {}",
+                row.id,
+                row.status,
+                row.provider,
+                row.family,
+                row.context,
+                row.key,
+                row.model,
+                row.endpoint
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
 fn render(report: &ModelsReport, as_json: bool, show_health: bool) -> Result<(), ConvergeError> {
     if as_json {
         let json = serde_json::to_string_pretty(report)
@@ -164,63 +287,7 @@ fn render(report: &ModelsReport, as_json: bool, show_health: bool) -> Result<(),
         println!("{json}");
         return Ok(());
     }
-    println!(
-        "models: {} ({} shown, max_output_tokens={})",
-        report.config_path,
-        report.models.len(),
-        report.max_output_tokens
-    );
-    if show_health {
-        println!(
-            "  {:<12} {:<8} {:<17} {:<10} {:<18} {:<18} {:<24} {:<18} ENDPOINT",
-            "ID", "STATUS", "PROVIDER", "FAMILY", "CONTEXT", "KEY", "MODEL", "HEALTH"
-        );
-    } else {
-        println!(
-            "  {:<12} {:<8} {:<17} {:<10} {:<18} {:<18} {:<24} ENDPOINT",
-            "ID", "STATUS", "PROVIDER", "FAMILY", "CONTEXT", "KEY", "MODEL"
-        );
-    }
-    for model in &report.models {
-        let status = if model.enabled { "enabled" } else { "disabled" };
-        let context = if model.exceeds_context_window {
-            format!("{} [clamped]", model.context_window)
-        } else {
-            model.context_window.to_string()
-        };
-        let key = match (&model.api_key_env, model.api_key_set) {
-            (Some(var), Some(true)) => format!("{var} (set)"),
-            (Some(var), _) => format!("{var} (missing)"),
-            (None, _) => "-".to_string(),
-        };
-        if show_health {
-            let health = model.health.as_deref().unwrap_or("-");
-            println!(
-                "  {:<12} {:<8} {:<17} {:<10} {:<18} {:<18} {:<24} {:<18} {}",
-                model.id,
-                status,
-                model.provider,
-                model.family,
-                context,
-                key,
-                model.model,
-                health,
-                model.endpoint
-            );
-        } else {
-            println!(
-                "  {:<12} {:<8} {:<17} {:<10} {:<18} {:<18} {:<24} {}",
-                model.id,
-                status,
-                model.provider,
-                model.family,
-                context,
-                key,
-                model.model,
-                model.endpoint
-            );
-        }
-    }
+    println!("{}", format_table(report, show_health));
     Ok(())
 }
 
@@ -300,5 +367,42 @@ enabled = false
         let enabled = build_views(&cfg, true);
         assert_eq!(enabled.len(), 3);
         assert!(enabled.iter().all(|m| m.enabled));
+    }
+
+    #[test]
+    fn format_table_dynamically_aligns_columns_with_long_keys() {
+        let cfg = sample_config(512);
+        let report = ModelsReport {
+            config_path: "converge.toml".to_string(),
+            max_output_tokens: cfg.budget.max_output_tokens,
+            models: build_views(&cfg, false),
+        };
+        let table = format_table(&report, false);
+        let lines: Vec<&str> = table.lines().skip(1).collect();
+        assert_eq!(lines.len(), 5);
+        // Header and all rows align their ENDPOINT column cleanly at the exact same offset.
+        let endpoint_col = lines[0].find("ENDPOINT").expect("ENDPOINT header");
+        for row in &lines[1..] {
+            assert!(
+                row.len() > endpoint_col && &row[endpoint_col - 2..endpoint_col] == "  ",
+                "misaligned row at col {endpoint_col}: {row}"
+            );
+            assert!(
+                row[endpoint_col..].starts_with("http"),
+                "expected endpoint at col {endpoint_col}: {row}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_model_marks_missing_key_unhealthy_and_skips_disabled() {
+        let cfg = sample_config(512);
+        let (msg_missing, ok_missing) = probe_model(&cfg.models[1], 2).await;
+        assert!(!ok_missing);
+        assert!(msg_missing.contains("missing CONVERGE_TEST_MODELS_MISSING_KEY"));
+
+        let (msg_disabled, ok_disabled) = probe_model(&cfg.models[3], 2).await;
+        assert!(ok_disabled);
+        assert_eq!(msg_disabled, "disabled");
     }
 }
