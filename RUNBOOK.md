@@ -1,21 +1,18 @@
-# Phase 0 koşu adımları (§15.1.9, görev `P0-10`)
+# Phase 0 Run Steps (§15.1.9, task `P0-10`)
 
-DESIGN §15.1.9 tablosunun bu repoda çalıştırılabilir hâli. Tablo *ne* koşulacağını,
-bu dosya *hangi sırayla, hangi dosyalara* koşulacağını ve **dondurma anını** söyler.
-Bağlayıcı karar kaydı `TASKS.md` §"Phase 0 — bağlayıcı karar kaydı"ndadır.
+An executable companion to DESIGN §15.1.9 for this repository: the table states *what* runs; this document specifies *in what order, against which files*, and the **freeze point**. The binding decision record lives in `TASKS.md` §"Phase 0 — binding decision record".
 
-## Ön koşullar
+## Prerequisites
 
-| Ne | Neden | Durum |
+| Requirement | Rationale | Status |
 |---|---|---|
-| `datasets/phase0.jsonl` | Adım 1–2 aynı dosyayı okur; aile başına ≥ `min_tasks_effective` görev | `PR-01` hazır: 50 `code` + 50 `generation`; `converge benchmark import` ile MultiPL-E (`humaneval-rs`, `mbpp-rs`) veya genel Rust JSONL kaynaklarından `360+` görevlik `code` kümesine büyütülebilir |
-| Gerçek provider + scorer | `--provider mock` yalnız akışı doğrular; mock koşu kural [4] ile geçersizdir (§15.1.11/4) | `--provider openai-compatible` + `--portfolio` bağlı (`phase0.portfolio.toml`); kör hakem (`PR-02`) ve container `code` skorlayıcısı (`PR-03`, `rust:1.85-slim@sha256:9f841bbe…`) hazır. Canlı 360 `code` görevi × 3 seed Ollama+Docker koşusu (`scripts/phase0-run-360.sh`, çıktı `results/phase0-code-360/`) tamamlandı ve bağlayıcı `gate.json` (`decision = remove_review_layer`, exit 10) üretildi. |
-| `phase0.gate.toml` | Eşikler koşudan **önce** commit'li olmalı; hash `gate_config_hash` olur | donduruldu ve commit'lendi (`task_families = ["code"]`, `target_delta_pp = 5.0`, `min_tasks = 360`, `sha256:96b56a33…`); `blind_judge_model` gerçek modele bağlı (`qwen2.5:14b-instruct`). |
+| `datasets/phase0.jsonl` | Steps 1–2 read the same dataset; requires >= `min_tasks_effective` tasks per family | `PR-01` ready: 50 `code` + 50 `generation` tasks; extendable to `360+` `code` tasks via `converge benchmark import` from MultiPL-E (`humaneval-rs`, `mbpp-rs`) or Rust JSONL sources |
+| Real provider + scorer | `--provider mock` only verifies flow; mock runs are invalidated by rule [4] (§15.1.11/4) | `--provider openai-compatible` + `--portfolio` wired (`phase0.portfolio.toml`); blind judge (`PR-02`) and container `code` scorer (`PR-03`, `rust:1.85-slim@sha256:9f841bbe…`) active. The live 360 `code` task x 3 seed Ollama+Docker run (`scripts/phase0-run-360.sh`, output `results/phase0-code-360/`) completed and produced binding `gate.json` (`decision = remove_review_layer`, exit 10). |
+| `phase0.gate.toml` | Thresholds must be committed **before** the run; hash becomes `gate_config_hash` | Frozen and committed (`task_families = ["code"]`, `target_delta_pp = 5.0`, `min_tasks = 360`, `sha256:96b56a33…`); `blind_judge_model` bound to real judge model (`qwen2.5:14b-instruct`). |
 
-Komutlar kurulu bir ikili varsaymaz: `converge benchmark …` yerine
-`cargo run -q -p converge-cli -- benchmark …` yazılır (repo kökünden).
+Commands below invoke Cargo directly from the repository root rather than assuming an installed binary (`cargo run -q -p converge-cli -- benchmark …`).
 
-## 0. Pilot — N'i boyutlandır
+## 0. Pilot — Sizing `N`
 
 ```bash
 cargo run -q -p converge-cli -- benchmark run \
@@ -24,11 +21,9 @@ cargo run -q -p converge-cli -- benchmark run \
   --output ./results/phase0-pilot/
 ```
 
-İki aile koşulduğu için iki pilot yazılır: `pilot-code.json`, `pilot-generation.json`
-(`σ̂_d`, `π̂_d`; karar alanı yok). Tek aile koşulursa adı `pilot.json`'dır.
-`--gate ./phase0.gate.toml` eklenebilir: pilot `summary.json`'ı eşik hash'ini de kaydeder.
+Because two families run, two pilots are emitted: `pilot-code.json` and `pilot-generation.json` (`σ̂_d`, `π̂_d`; no decision field). Single-family runs emit `pilot.json`. Pass `--gate ./phase0.gate.toml` to record the gate threshold hash inside `summary.json`.
 
-## 0b. `min_tasks`'ı hesapla — karar vermez
+## 0b. Compute `min_tasks` — Does Not Decide
 
 ```bash
 cargo run -q -p converge-cli -- benchmark gate --dry-run \
@@ -37,26 +32,20 @@ cargo run -q -p converge-cli -- benchmark gate --dry-run \
   --pilot ./results/phase0-pilot/pilot-generation.json --gate ./phase0.gate.toml
 ```
 
-`min_tasks: computed 442 → rounded 450 → floor 150 → effective 450` ve `gate_config_hash`
-basılır. `min_tasks` **tek** sayıdır (§15.1.5), ama `σ̂_d` aile başına farklıdır: iki
-`effective` değerinden **büyüğü** dondurulur (güç hedefi iki ailenin en zayıfında tutar).
-`effective`'i büyüten pilot dosyası adım 4'te `--pilot` olarak verilen dosyadır — yoksa
-[7] yeniden hesaplaması dondurulan değeri tutmaz ve kapı geçersiz sayılır.
+Prints `min_tasks: computed 442 -> rounded 450 -> floor 150 -> effective 450` and `gate_config_hash`. `min_tasks` is a **single** number (§15.1.5), while `σ̂_d` varies per family: freeze the **larger** `effective` value so statistical power holds on the weaker family. Whichever pilot produces the winning `effective` is passed as `--pilot` in step 4; otherwise invalidation [7] fails recomputation and leaves the gate open.
 
-## 0c. Dondur ve commit et — bağlayıcı hash buradan sonra
+## 0c. Freeze and Commit — Binding Hash From Here
 
-1. `phase0.gate.toml`'a tek satır: `min_tasks = <effective>` (yorumdaki örnek satırın yerine).
-2. `git add phase0.gate.toml && git commit` — eşikler + `min_tasks` **birlikte** commit'lenir.
-3. `sha256sum phase0.gate.toml` (macOS: `shasum -a 256 phase0.gate.toml`) → çıkan değer
-   `gate.json.provenance.gate_config_hash` ile birebir aynı olmalı; `TASKS.md` karar kaydına yazılır.
+1. Set one line in `phase0.gate.toml`: `min_tasks = <effective>` (replacing any commented placeholder).
+2. `git add phase0.gate.toml && git commit` — commit thresholds and `min_tasks` **together**.
+3. `sha256sum phase0.gate.toml` (macOS: `shasum -a 256 phase0.gate.toml`) — must match `gate.json.provenance.gate_config_hash` byte-for-byte; record it in `TASKS.md`.
 
-Bu commit'ten sonra dosyada **hiçbir** değişiklik yapılmaz: eşik değişikliği ölçümü
-geçersiz kılar (§15.1.11/3), tek çıkış tüm adımların yeniden koşulmasıdır.
+Make **no** edits to `phase0.gate.toml` after this commit: any change invalidates the measurement (§15.1.11/3) and requires re-running all steps from scratch.
 
-## 1–2. Kollar
+## 1–2. Benchmark Arms
 
 ```bash
-# 1. eşit-üretim (equal-generations): A, B, C, D
+# 1. equal-generations: A, B, C, D
 cargo run -q -p converge-cli -- benchmark run \
   --dataset ./datasets/phase0.jsonl \
   --arms single-best-of-n,single-self-consistency,panel-verify-only,panel-rank \
@@ -64,7 +53,7 @@ cargo run -q -p converge-cli -- benchmark run \
   --gate ./phase0.gate.toml \
   --output ./results/phase0/
 
-# 2. eşit-toplam-istek (equal-requests): yalnız A, D — Δ_multi buradan
+# 2. equal-requests: A and D only — source of Δ_multi
 cargo run -q -p converge-cli -- benchmark run \
   --dataset ./datasets/phase0.jsonl \
   --arms single-best-of-n,panel-rank \
@@ -73,33 +62,19 @@ cargo run -q -p converge-cli -- benchmark run \
   --output ./results/phase0-eq/
 ```
 
-`<effective>` **0b çıktısıdır**, elle yazılmaz; iki adım aynı N'i kullanmak zorundadır
-(aksi halde Δ'lar karşılaştırılamaz, [4]). `--gate` §15.1.9 tablosunda yazmıyor ama
-zorunludur: kural [3] her `summary.json`'daki `gate_config_hash`'in dosyanınkiyle aynı
-olmasını ister (§15.1.11/3); `--gate` verilmezse hash `null` kalır ve kapı kapanır.
-`--seeds 3` de config'teki `seeds = 3` ile aynı olmalı (G1); biri değişirse ikisi birlikte değişir.
+`<effective>` is the **0b output**, never chosen manually; both steps must run identical `N` (otherwise Δ values are incomparable, invalidation [4]). Passing `--gate` is required by rule [3] so `summary.json` records `gate_config_hash`. `--seeds 3` must match `seeds = 3` in `phase0.gate.toml` (G1).
 
-## 3–5. Matris, karar ve rapor — tek komut
+## 3–5. Matrix, Gate, and Report — Single Command
 
 ```bash
 PILOT=./results/phase0-pilot-v2-eq/pilot-code.json bash scripts/phase0-gate.sh
 ```
 
-Script `matrix` (adım 3), `gate` (adım 4) ve `--report`'u (adım 5) sırayla koşar;
-göreli yollar repo köküne göredir (script kendi dizininden köke geçer), `RESULTS`/
-`EQ_RESULTS`/`GATE_CONFIG`/`FAMILIES` ile değiştirilebilir (varsayılan aileler
-`$GATE_CONFIG` içindeki `task_families` alanından okunur; mevcut dondurulmuş kapıda
-`["code"]`, `target_delta_pp = 5.0`, `min_tasks = 360`). `PILOT` **zorunludur**:
-`--pilot` §15.1.9 tablosunda yazmıyor ama `gate.json.power` bloğunu (`σ̂_d`, `π̂_d`)
-ve [7]'nin yeniden hesabını besler — dondurulan N'i üreten dosya verilmezse kapı
-geçersiz sayılır. Adım 4 ve 5 aynı koşudur: `gate` `gate.json` **ve**
-`phase0-report.md`'yi birlikte yazar.
+The script runs `matrix` (step 3), `gate` (step 4), and `--report` (step 5) in sequence from the repository root; paths/filters override via `RESULTS`, `EQ_RESULTS`, `GATE_CONFIG`, and `FAMILIES` (defaults come from `task_families` in `$GATE_CONFIG`, currently `["code"]`, `target_delta_pp = 5.0`, `min_tasks = 360`). `PILOT` is **required** to populate `gate.json.power` and verify [7].
 
-## Dış benchmark içe aktarma (`converge benchmark import`)
+## External Benchmark Import (`converge benchmark import`)
 
-`phase0.gate.toml` güncel hâliyle `code` ailesine odaklanır (`target_delta_pp = 5.0`,
-`min_tasks = 360`). Mevcut 50 `code` görevini MultiPL-E (`humaneval-rs`, `mbpp-rs`) veya
-genel Rust JSONL kaynaklarından 360+ göreve tamamlamak için:
+`phase0.gate.toml` targets the `code` family (`target_delta_pp = 5.0`, `min_tasks = 360`). To expand the initial 50 `code` tasks to 360+ using MultiPL-E (`humaneval-rs`, `mbpp-rs`) or general Rust JSONL sources:
 
 ```bash
 cargo run -q -p converge-cli -- benchmark import \
@@ -111,15 +86,11 @@ cargo run -q -p converge-cli -- benchmark import \
   --emit-mutants ./bench/phase0/tests/mutants.json
 ```
 
-`import` çıktıyı diske yazmadan önce §15.1.12 (`dataset::validate`) kurallarından
-geçirir; `--append` yinelenen `task_id`'leri atlar. `--emit-mutants` yeni eklenen
-görevler için başlangıç `todo!()` mutant girdileri üretir (bunların gerçek `off`/`edge`
-mutantlarıyla doldurulup `python3 scripts/check-phase0-mutants.py` ile doğrulanması
-gerekir).
+`import` validates every row against §15.1.12 (`dataset::validate`) before writing; `--append` skips duplicate `task_id` entries; `--emit-mutants` emits starter mutant stubs to populate and verify via `python3 scripts/check-phase0-mutants.py`.
 
-## Gerçek koşu — portföy dosyası
+## Live Run — Portfolio File
 
-Adım 1–2'nin gerçek hâli iki bayrak daha ister:
+Steps 1–2 require two extra flags for live execution:
 
 ```bash
 cargo run -q -p converge-cli -- benchmark run \
@@ -132,19 +103,11 @@ cargo run -q -p converge-cli -- benchmark run \
   --output ./results/phase0-eq/
 ```
 
-`phase0.portfolio.toml` üç bölümdür: `[[models]]` tam olarak `ModelConfig`
-anahtarlarını taşır (§7.3), `[generation_quality]` A kolunun sıralamasını verir
-(her enabled model için zorunlu), `[judge]` portföy dışındaki hakem modelidir ve
-`id` alanı `phase0.gate.toml`'daki `blind_judge_model` ile **aynı** olmalıdır
-(§15.1.13). Örnek iskelet `bench/phase0/src/portfolio.rs` başlığındadır.
+`phase0.portfolio.toml` has three parts: `[[models]]` using `ModelConfig` keys (§7.3), `[generation_quality]` ranking for arm A (required for every enabled model), and `[judge]` naming the out-of-portfolio blind judge matching `blind_judge_model` in `phase0.gate.toml` (§15.1.13). See the header of `bench/phase0/src/portfolio.rs` for an example skeleton.
 
-Koşu başlamadan provider bir kez `GET {endpoint}/models` ile yoklanır: sağlıklı
-değilse hiçbir kol koşmaz, hiçbir artefakt yazılmaz (exit 1). `code` ailesi
-koşulacaksa `--code-scorer container` zorunludur; mock skorlayıcı gerçek koşuda
-reddedilir (exit 2), çünkü mock `code` doğruluğu ölçüm sayılamaz (§15.1.12).
-İstemci `reqwest` + `rustls` üzerinden `http://` ve `https://` konuşur; bu portföydeki yerel Ollama uç noktaları `http://` üzerindedir.
+Before any arm starts, the provider probes `GET {endpoint}/models` once; an unhealthy endpoint aborts with exit 1 before writing any artifacts. `--code-scorer container` is mandatory whenever `code` tasks run with real providers (mock scoring is rejected with exit 2 per §15.1.12). HTTP transport uses `reqwest` + `rustls` over `http://` and `https://`.
 
-## 6. CI duman testi — ölçüm değil
+## 6. CI Smoke Test — Not a Measurement
 
 ```bash
 cargo run -q -p converge-cli -- benchmark run --provider mock --tasks 5 \
@@ -152,29 +115,21 @@ cargo run -q -p converge-cli -- benchmark run --provider mock --tasks 5 \
   --arms panel-rank,panel-verify-only
 ```
 
-`--dataset` §15.1.9 tablosunda yazmıyor ama §15.1.12/6 gereği zorunludur: mock koşu da
-aynı yükleyiciyi kullanır, `--tasks 5` ilk 5 görevdir. Yalnız akışın çalıştığını gösterir;
-çıktısı hiçbir zaman ölçüm sayılmaz (§15.1.11/4).
+Validates end-to-end pipeline wiring only; mock output never constitutes gate evidence (§15.1.11/4).
 
-## Karar nerede okunur
+## Reading the Gate Decision
 
-`converge benchmark gate` çıkış kodları bu alt komuta özgüdür (§15.1.9):
+`converge benchmark gate` exit codes are specific to this subcommand (§15.1.9):
 
-| Kod | Anlam |
+| Code | Meaning |
 |---|---|
-| 0 | `keep` veya `keep_provisional` — katman kalır |
-| 10 | `remove_review_layer` / `remove_multi_model` — §15.1.8 kaldırma kapsamı uygulanır |
-| 11 | `insufficient_evidence` — kapı kapanmadı |
-| 2 | Veri veya yapılandırma ihlali; karar üretilmedi (§9) |
+| 0 | `keep` or `keep_provisional` — layer retained |
+| 10 | `remove_review_layer` / `remove_multi_model` — apply §15.1.8 removal scope |
+| 11 | `insufficient_evidence` — gate did not settle |
+| 2 | Data or config violation; no decision produced (§9) |
 
-Makine-okur kaynak **`results/phase0/gate.json` → `decision`**'dır; exit kodu onun
-kısayoludur. `make` kullanılırsa 10 ve 11 kendi çıkış kodunu 2'ye indirger — CI'da
-ayrım gerekiyorsa komut (veya `scripts/phase0-gate.sh`) doğrudan çağrılır.
+The machine-readable source of truth is **`results/phase0/gate.json` → `decision`**; the exit code mirrors it (`make` collapses 10 and 11 to 2, so CI calls the binary or `scripts/phase0-gate.sh` directly).
 
-## CI hedefi
+## CI Target
 
-Bugün CI (`lint` + `test` işleri) kapının **sözleşmelerini** zorunlu kılar: `fmt`,
-`clippy -D warnings`, `anyhow` yasağı, `cargo test --workspace` (§14 testleri 51–54 ve
-`P0-09` oracle eşdeğerliği dahil), `deny`, `audit`. Kapının kendisi gerçek ölçüm
-artefaktlarını gerektirdiği için koşu sonrası tek komuttur: `bash scripts/phase0-gate.sh`;
-0/10/11 kodunu koruduğu için CI'da doğrudan zorunlu kılınabilir.
+CI (`lint` + `test` jobs) enforces the gate's contracts (`fmt`, `clippy -D warnings`, no `anyhow` on the library surface, `cargo test --workspace` including §14 tests 51–54 and `P0-09` oracle parity, `deny`, and symbol/term checks). Running the gate itself post-benchmark is a single command: `bash scripts/phase0-gate.sh`.

@@ -1,151 +1,91 @@
-# Algoritmalar
+# Algorithms
 
-Bu belge tur döngüsünün karar adımlarını özetler. Tanımlar ve formüller
-[`DESIGN.md`](../DESIGN.md) §3–§5'tedir; çelişki olursa DESIGN geçerlidir.
+This document summarizes the decision steps of the round loop. Normative definitions and formulas live in [`DESIGN.md`](../DESIGN.md) §3–§5; in any discrepancy, `DESIGN.md` governs.
 
-## 1. Tur döngüsü
+## 1. Round Loop
 
-Bir tur sırayla şunları yapar (`converge-core` → `api::Engine::drive`):
+Each round executes in sequence (`converge-core` → `api::Engine::drive`):
 
-1. **Durma denetimi** — iptal, iptal edilmiş satır, run timeout.
-2. **Generation** — aktif üretici sayısı kadar istek paralel; `min_successful_generations`
-   sağlanınca quorum kapanır, kalan istekler iptal edilir (`LLMPhase::Generation`).
-3. **Doğrulama** — etkin doğrulayıcılar (`code-compile`, `code-test`, `command`,
-   `json-schema` ve `Converge::register_validator` ile kaydedilen özel doğrulayıcılar)
-   her adaya `passed`/`failed`/`skipped`/`not_configured` yazar; `code-compile` +
-   `code-test` birlikteyken tek `cargo test --offline` derlemesi paylaşılır.
-4. **Review** — `VerifyOnly` (etkin doğrulayıcılı `Code` varsayılanı), `SingleBest` ya da
-   doğrulanmış tek-kod kısa devresinde hakem adımı atlanır. Diğer turlarda her hakem yalnız
-   kendi görünür kümesini sıralar ve dört kriterde puan verir (0–10). Yanıt okunamazsa
-   tek `format_repair` isteği harcanır; yine okunamazsa hakem düşer. Re-eval istekleri
-   `job = reeval`, sentez hakemleri (§4.7.1) istekleri `synthesis` fazında ve onarımları
-   `format_repair` fazında `job = judge` ile yazılır, yani aynı modelin tur onarımıyla
-   çakışmaz (§8.3).
-5. **Karar** — skorlar, uzlaşı, kalite kapısı; kritik anlaşmazlıkta (ve `VerifyOnly`
-   başarısız doğrulama turlarında `VALIDATION_FEEDBACK` ile) revizyon ve gerektiğinde
-   `Job::Reeval` re-eval.
-6. **Convergence** — tur run'ı bitiriyor mu (`Converged`, `MaxRoundsReached`,
-   `BudgetExhausted`).
+1. **Stop check** — SIGINT interruption, cancelled status row, or run timeout.
+2. **Generation** — concurrent requests up to active producers; quorum closes once `min_successful_generations` answers succeed and remaining in-flight requests are cancelled (`LlmPhase::Generation`).
+3. **Validation** — enabled validators (`code-compile`, `code-test`, `command`, `json-schema`, plus custom validators registered via `Converge::register_validator`) assign `passed`/`failed`/`skipped`/`not_configured`; enabling both `code-compile` and `code-test` shares a single `cargo test --offline` build.
+4. **Review** — skipped in `VerifyOnly` (default for validator-enabled `Code`), `SingleBest`, and verified single-code short-circuits. Otherwise each reviewer ranks its visible set and scores four rubric criteria (`0–10`). Unreadable replies trigger one `format_repair` attempt before dropping the reviewer. Post-revision re-evaluations record under `job = reeval`, and synthesis judges (§4.7.1) record under `synthesis` with `format_repair` under `job = judge`, avoiding `llm_requests` key collisions (§8.3).
+5. **Decision** — scores, agreement, quality gate; revision and `Job::Reeval` re-evaluation under critical disagreement (or direct `VALIDATION_FEEDBACK` repair in `VerifyOnly`).
+6. **Convergence** — checks whether the run stops (`Converged`, `MaxRoundsReached`, `BudgetExhausted`).
 
-Tur bittikten sonra **sentez** bir kez denenir ve **fallback zinciri** gerekirse final adayı
-seçer.
+Once the loop stops, **synthesis** is attempted once under `Hybrid`, followed by the **fallback chain** if synthesis is skipped or rejected.
 
-## 2. Modlar ve portföy
+## 2. Modes and Portfolio
 
-- **compact** (en çok 3 aday) ve **full** (4+ aday) değerlendirme modu aday sayısından türer; mod
-  `rater_agreement` hesabını ve convergence koşullarını etkiler.
-- `Adaptive` strateji `initial_models` ile başlar ve `§3.3` büyümesiyle model ekleyebilir;
-  büyüme `max_models`, `max_requests`, `max_total_tokens` ve `run_timeout_seconds` içinde
-  kalır; büyüme kararı `utility::growth` (ε-greedy) ile verilir. `AllModels` tüm enabled
-  modelleri kullanır; `SingleBest` yalnız en yüksek `selection_utility` modelini koşar.
-- Görev türüne göre varsayılan yönlendirme: etkin doğrulayıcı tanımlıyken `TaskType::Code`
-  `Config::default_consensus_for` ile varsayılan olarak `VerifyOnly` kipine geçer (`P0-10`);
-  doğrulayıcısız `TaskType::Generation` görevleri ise `Adaptive` altında
-  `Config::default_strategy_for` ile varsayılan olarak `SingleBest` yolunu izler (açık
-  `--strategy` / `--consensus` veya task dosyası seçimleri korunur).
+- Evaluation switches between **compact** (up to 3 candidates) and **full** (4+ candidates) modes based on active candidate count, governing `rater_agreement` computation and convergence rules.
+- `Adaptive` starts with `initial_models` and may add models (§3.3) within `max_models`, `max_requests`, `max_total_tokens`, and `run_timeout_seconds` using `utility::growth` (ε-greedy). `AllModels` enables the full portfolio; `SingleBest` selects only the top `selection_utility` model.
+- Task-type defaults: `TaskType::Code` with enabled validators defaults to `VerifyOnly` via `Config::default_consensus_for` (`P0-10`); validator-less `TaskType::Generation` tasks default to `SingleBest` under `Adaptive` via `Config::default_strategy_for` (explicit `--strategy`/`--consensus` flags or task files override these defaults).
 
-## 3. Hakem paneli ve görünür küme
+## 3. Reviewer Panel and Visible Set
 
-- Bir adayın havuzu enabled modeller eksi kendi üreticisidir (`reviewers::Pool`).
-- Seçim deterministiktir: `U` sırası, aile tercihi, yenileme kuralları (§3.4).
-- Hakem kendi adayını görmez; görünür kümenin sırası `1.0` soğuk önselden ya da önceki turun
-  `consensus_score`undan gelir ve hakem başına `run_id`/tur/`reviewer_id` ile tohumlanır.
-- Panel gerçekten kaç bağımsız oy taşıdığı `effective_votes` (`n_eff`) ile raporlanır.
+- A candidate's eligible reviewer pool is all enabled models except its own producer (`reviewers::Pool`).
+- Selection is deterministic: descending utility `U`, family diversity preference, and renewal rules (§3.4).
+- Reviewers never see their own candidate; visible ordering uses `1.0` cold prior in Round 1 or prior `consensus_score` afterward, permuted deterministically from `run_id`, round, and `reviewer_id`.
+- Effective independent panel votes are reported via `effective_votes` (`n_eff`).
 
-## 4. Skorlar
+## 4. Scores
 
-| Değer | Anlam |
+| Metric | Meaning |
 |---|---|
-| `S_i` | Adayın bir hakemdeki ağırlıklı kriter skoru (rubric ağırlıkları; profil bazlı) |
-| `W_j` | Hakem ağırlığı = `review_quality_j` (MVP'de kalibrasyon çarpanı 1.0), normalize |
-| `r̄_i` | Adayın hakemler arası birleşik rank'i (0–1, düşük iyi) |
+| `S_i` | Reviewer's weighted rubric score for candidate `i` (profile rubric weights) |
+| `W_j` | Reviewer weight `= review_quality_j` (calibration factor `1.0` in MVP), normalized |
+| `r̄_i` | Aggregated normalized rank of candidate `i` across reviewers (`0–1`, lower is better) |
 | `consensus_score_i` | `10 · (1 − r̄_i)` |
-| `quality_score_i` | `S_i` değerlerinin aynı birleştirmesi; truncated aday `min(score, 5.0)` |
-| `rater_agreement` | Hakemlerin birbiriyle uyumu (pairwise konkordans; compact'ta alternatif) |
-| `answer_agreement` | En kalabalık benzer cevap kümesinin payı |
+| `quality_score_i` | Same weighted aggregation over `S_i`; truncated candidates are capped at `min(score, 5.0)` |
+| `rater_agreement` | Inter-reviewer concordance (pairwise correlation; compact score spread fallback) |
+| `answer_agreement` | Largest cluster share of equivalent answers |
 | `confidence_signal` | `0.4·consensus/10 + 0.3·rater_agreement + 0.3·answer_agreement` |
 
-Birleştirme hakem sayısına göre değişir: 1 hakemde değer aynen (`insufficient_reviewers`),
-2'de ağırlıklı ortalama, 3'te ağırlıklı medyan, 4+ hakemde uçlar atıldıktan sonra ağırlıklı
-ortalama. `family_weight_cap` tanımlıysa aile ağırlıkları tavana çekilir ve pay
-diğer ailelere dağıtılır.
+Aggregation adapts to reviewer count: 1 reviewer passes through (`insufficient_reviewers`), 2 takes weighted mean, 3 takes weighted median, and 4+ takes a trimmed weighted mean dropping the highest and lowest extremes. When `family_weight_cap` is set, excess family weight is capped and renormalized across other families.
 
-Güven bandı: `confidence_signal < low_confidence_below` → `Low`, `>
-high_confidence_above` → `High`, aksi halde `Medium`. Yapılandırılmışsa
-`consensus.effective_votes_ratio` eşik altına düştüğünde güven bandı bir basamak düşürülür
-(`High` → `Medium` → `Low`).
+Confidence bands map `confidence_signal < low_confidence_below` → `Low`, `> high_confidence_above` → `High`, else `Medium`. When `consensus.effective_votes_ratio` is configured and `n_eff / n` falls below threshold, the confidence band steps down once (`High` → `Medium` → `Low`).
 
-## 5. Sıralama ve final seçim
+## 5. Ranking and Final Selection
 
-- Hakem sırası normalize rank'lere çevrilir; aynı rank'i paylaşan adaylar tek `RankGroup`
-  olur, üretici bazında birleştirilir.
-- §4.2.7 sırası: doğrulama kanıtı varsa `ValidationFirst`, yoksa `RankFirst`.
-- Final seçim sırasıyla kapıdan ve validator'dan geçen adayı alır (`Fallback`), hiçbiri
-  geçmezse en yüksek `quality_score`lu aday `BestCandidate` olur.
+- Reviewer orderings map to normalized ranks; tied ranks form a `RankGroup` aggregated per producer.
+- §4.2.7 ordering uses `ValidationFirst` when validation evidence exists, otherwise `RankFirst`.
+- Fallback walks candidates in order, selecting the first passing both quality gate and validation (`Fallback`), or otherwise the highest `quality_score` (`BestCandidate`).
 
-## 6. Kalite kapısı
+## 6. Quality Gate
 
-`quality_score_final >= minimum_quality_score` mutlak kapıdır ve eşiği içerir. Vetoda run
-başarısız sayılmaz: `final_source = BestCandidate`, `Low` band, `quality_gate_failed` bayrağı
-ve `QualityGateFailed` termination (exit 4).
+`quality_score_final >= minimum_quality_score` is a hard inclusive gate. A gate veto still returns a completed result with `final_source = BestCandidate`, `Low` confidence band, `quality_gate_failed` flag, and `QualityGateFailed` termination (exit 4).
 
-## 7. Revizyon ve re-eval
+## 7. Revision and Re-eval
 
-`rater_agreement < critical_disagreement_below` olan (ve eklenecek hakem kalmayan) turda
-her aktif aday için tek revizyon geçişi açılır (`§4.5`); yeni aday `parent_id` ile
-bağlanır. Kısmi revizyonda yalnız revize edilen adayları görmüş hakemler `Job::Reeval` ile
-yeniden sorulur, değişmeyen adayların tur içi değerlendirme puanları korunur. `VerifyOnly`
-kipinde ise tüm adaylar doğrulamadan kalıp `round < max_rounds` sağlandığında hakem
-puanı olmadan yalnız `VALIDATION_FEEDBACK` ile doğrudan onarım revizyonu çalışır.
-Revizyon başarısız olursa `revision_failed` bayrağı atılır.
+When `rater_agreement < critical_disagreement_below` and no reviewer can be added, one revision pass runs (§4.5), linking revisions via `parent_id`. In partial revisions, only reviewers who saw revised candidates re-evaluate under `Job::Reeval`, preserving existing round evaluations for unchanged survivors. In `VerifyOnly`, when all candidates fail validation and `round < max_rounds`, direct repair revision runs using `VALIDATION_FEEDBACK` without rubric scores (`RUBRIC_FEEDBACK` omitted). Failed revision attempts emit `revision_failed`.
 
 ## 8. Convergence
 
-Tur sonunda (`convergence::stop`), sırayla:
+At round end (`convergence::stop`), checked in order:
 
-1. **Converged** — üretici `RankGroup` zinciri önceki turla birebir aynı (compact modda ek
-   olarak en iyi adayın `quality_score` farkı `min_score_gap`ten küçük ve
-   `rater_agreement ≥ reviewer_add_below`); ayrıca `consensus.early_stop_agreement`
-   tanımlıysa Tur 1'de kalite, fark ve uyum eşikleri sağlandığında erken yakınsama uygulanır.
-   `VerifyOnly` kipinde geçerli aday çıktığında veya doğrulama gerekmediğinde `Converged` döner.
-2. **MaxRoundsReached** — `max_rounds` doldu (başarısız `VerifyOnly` onarımları dahil).
-3. **BudgetExhausted** — `max_requests` ya da `max_total_tokens` doldu.
+1. **Converged** — producer `RankGroup` ordering matches the prior round exactly (in compact mode, also requires top candidate `|Δquality_score| < min_score_gap` and `rater_agreement ≥ reviewer_add_below`); additionally, when `consensus.early_stop_agreement` is configured, Round 1 converges early if quality, margin, and agreement thresholds are all met. `VerifyOnly` converges as soon as a valid candidate exists or validation does not require repair.
+2. **MaxRoundsReached** — `max_rounds` reached (including unrepaired `VerifyOnly` runs).
+3. **BudgetExhausted** — `max_requests` or `max_total_tokens` reached.
 
-`CriticalDisagreement`, `Timeout` ve `QualityGateFailed` kendi kurallarından gelir.
+`CriticalDisagreement`, `Timeout`, and `QualityGateFailed` follow their dedicated termination rules.
 
-## 9. Sentez (§4.7.1)
+## 9. Synthesis (§4.7.1)
 
-Yalnız `Hybrid` modda ve durma kararından sonra **tam bir kez** (`consensus.synthesis_max_quality_gap`
-ile #1 aday kalite eşiğini aşıp #2'yi bu farktan fazla geçtiğinde ya da doğrulamalı kodda
-tek geçen aday bulunduğunda sentez atlanır):
+Executed once after stopping in `Hybrid` mode only (skipped when `consensus.synthesis_max_quality_gap` is exceeded by a gate-passing #1 lead over #2, or when verifiable code has a sole passing candidate):
 
-- Sentezleyici, `C1`/`C2`'nin sahibi olmayan en yüksek `U`'lu üreticidir; hakemler `min(3,
-  a−1)` tanedir ve `C1`/`C2` sahipleri zorunlu seçilir (çift kapsama).
-- Her hakem yalnız gördüğü çiftleri kıyaslar: `win_rate(S, C1)` ve `win_rate(S, C2)`.
-  `v < 2` olan çiftte eşik 1.0'a çıkar ve `synthesis_single_vote` atılır.
-- Kabul: iki çiftte de eşik sağlanır → final `S`, `final_source = Synthesis`,
-  `consensus_score = 10·(win_rate(S,C1) + win_rate(S,C2))/2`. Red: `synthesis_rejected` (ya
-  da `insufficient_synthesis_pairs`) ve fallback zinciri.
-- `RankOnly` hiç sentez isteği harcamaz.
+- Synthesizer is the highest-`U` producer owning neither `C1` nor `C2`; judges number `min(3, a−1)` and include both owners for pair coverage.
+- Judges compare `win_rate(S, C1)` and `win_rate(S, C2)`. Pairs with `< 2` votes tighten the required threshold to `1.0` and raise `synthesis_single_vote`.
+- Acceptance requires both pairs passing threshold → `final_source = Synthesis`, `consensus_score = 10·(win_rate(S,C1) + win_rate(S,C2))/2`. Rejection raises `synthesis_rejected` (or `insufficient_synthesis_pairs`) and falls back to the selection chain.
+- `RankOnly` spends zero synthesis requests.
 
-## 10. Bütçe ve süre
+## 10. Budget and Timeouts
 
-- İstek tabanı: `4·m_eff·max_rounds + 1 + min(3, m_eff−1)`; önerilen değer taban + 20 rezerv.
-  Sentez hakemleri için taban `min(3, m_eff−1)`, fiili sayı `min(3, a−1)`.
-- Retry, format-repair ve ek hakem istekleri de `max_requests`'ten düşer; rezerv tükendiğinde
-  adaptive büyüme durur ve `budget_exhausted` bayrağı atılır (termination değişmez).
-- Token tahmini: varsayılan `ConservativeByteEstimator`
-  (`est_tokens(text) = ceil(utf8_byte_len / 3) + 8`, mesaj başına; prompt'a 16 eklenir)
-  veya `Converge::set_token_estimator` ile bağlanabilen `SubwordHeuristicEstimator`
-  kullanılır. `est_prompt + max_output_tokens > context_window` ise `max_output_tokens`
-  düşürülür, `< 256` kalırsa `context_overflow`.
-- `max_total_tokens` aşımı ancak yanıttan sonra kesinleşir; run `BudgetExhausted` ile biter.
-- `run_timeout_seconds` tüm run içindir ve faz geçişlerinde okunur; aşılırsa `Timeout`
-  (exit 5). 600 s varsayılanı ölçülen profilde ~9 dalga demektir (bkz. DESIGN §3.6 `P6-03`
-  notu); istek gecikmesi ~65 s'yi aşarsa 3 turluk bir run süreye takılır.
+- Request floor: `4·m_eff·max_rounds + 1 + min(3, m_eff−1)` (recommended default: floor + 20 reserve).
+- Retries, format repairs, and added reviewers consume from `max_requests`; exhausting the reserve halts portfolio growth and sets `budget_exhausted` without overriding normal termination.
+- Token estimation uses `ConservativeByteEstimator` (`est_tokens(text) = ceil(utf8_byte_len / 3) + 8` per message plus 16 prompt overhead) or `SubwordHeuristicEstimator` when configured via `Converge::set_token_estimator`. If `est_prompt + max_output_tokens > context_window`, `max_output_tokens` is lowered; below `256` raises `context_overflow`.
+- `max_total_tokens` is checked on completion and yields `BudgetExhausted` if exceeded.
+- `run_timeout_seconds` bounds the entire run across phase transitions (`Timeout`, exit 5).
 
-## 11. Determinizm
+## 11. Determinism
 
-`seed` ve `temperature` config'ten gelir; hakem permütasyonu, nonce ve ε-greedy seçim
-`StdRng::seed_from_u64` ile türetilir, yani aynı girdi aynı kararı verir. `replay` bu yüzden
-kayıtlı yanıtlarla aynı sonucu üretmek zorundadır; üretmiyorsa hata exit 8'dir.
+`seed` and `temperature` come from configuration (or CLI/run overrides); visible permutations, nonces, and ε-greedy picks derive from `StdRng::seed_from_u64`, ensuring identical inputs reproduce identical decisions during `replay` (any divergence exits 8).

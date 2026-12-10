@@ -1,78 +1,51 @@
-# Profil tohumlama prosedürü (§3.1, görev `PR-05`)
+# Profile Seeding Procedure (§3.1, task `PR-05`)
 
-Bu dosya, model yetenek profillerinin (`generation_quality`, `review_quality`) altın görev
-kümesinden **nasıl** tohumlandığını yazılı hâle getirir. Tanım `DESIGN.md` §3.1'dir; burada
-yalnız prosedür, girdiler ve kayıt kuralı vardır. Kod `converge-core` içindedir (profil tipi `converge-models`'ta, tohumlama `seeding`
-modülünde; `P2-09`); komut `converge profile --runs <runs.jsonl> --output <dizin>
---arm single-best-of-n`. Bu dosya kodun sözleşmesidir.
+This document specifies **how** model capability profiles (`generation_quality`, `review_quality`) are seeded from the golden task dataset. Normative definitions live in `DESIGN.md` §3.1; this file records the procedure, inputs, and persistence rules. Implementation resides in `converge-core` (profile types in `converge-models`, seeding in `seeding`, task `P2-09`), invoked via `converge profile --runs <runs.jsonl> --output <dir> --arm single-best-of-n`.
 
-## 1. Kaynak
+## 1. Source
 
-- Tek kaynak **proje içi yazılmış altın görev kümesidir** (§15.1.12, `PR-01`); dış veri kümesi,
-  türev veya çeviri set kullanılmaz.
-- Güncelleme yalnız **harici doğrulama** sonucu ya da altın görev puanı varsa yapılır:
-  `code` görevlerinde container doğrulaması (`PR-03`), `generation` görevlerinde kör hakemin
-  referans cevabına verdiği puan (`PR-02`).
-- Konsensüse uyum tek başına ödüllendirilmez (herd etkisi, §3.1).
-- `review_quality` yalnız altın görevlerden güncellenir; doğrulamasız canlı görevlerden asla.
+- The sole source is the **in-repo golden task set** (§15.1.12, `PR-01`); external, derived, or translated datasets are disallowed.
+- Updates require **external validation** or a golden reference score: container validation (`PR-03`) for `code` tasks, blind-judge scoring against reference answers (`PR-02`) for `generation` tasks.
+- Agreement with consensus alone is never rewarded (prevents herd reinforcement, §3.1).
+- `review_quality` updates from golden tasks only; never from unverified live tasks.
 
-## 2. Girdiler
+## 2. Inputs
 
-| Girdi | Neden |
+| Input | Purpose |
 |---|---|
-| Donmuş görev kümesi + SHA-256'sı | Aynı görev, aynı gözlem; tohumlama tekrar üretilebilir olmalı |
-| Portföy listesi (`ModelConfig.id`/`model_name`) | Gözlem model başına yazılır; id ile upstream adı karışmaz (§8.1) |
-| Koşu artefaktları (`runs.jsonl`, `summary.json`) | Görev başına puan ve `label_source` buradan gelir |
-| `phase0.gate.toml` hash'i | Tohumlama aynı eşik/protokol sürümüne bağlanır |
+| Frozen task set + SHA-256 | Same tasks produce identical observations; seeding must stay reproducible |
+| Portfolio list (`ModelConfig.id`/`model_name`) | Observations key on portfolio `id` without conflating upstream names (§8.1) |
+| Run artifacts (`runs.jsonl`, `summary.json`) | Source of per-task scores and `label_source` |
+| `phase0.gate.toml` hash | Binds seeded profiles to the active threshold/protocol version |
 
-## 3. Formül
+## 3. Formula
 
-Sayaç alanı bazlıdır: `ProfileObservations.generation` ve `.review` (§3.1).
+Counters are per capability field: `ProfileObservations.generation` and `.review` (§3.1).
 
 ```
 Q_n = (profile_prior_weight · profile_prior + Σ x_i) / (profile_prior_weight + n)
 ```
 
-- `profile_prior = 0.5`, `profile_prior_weight = 3` (soğuk başlangıç).
-- `x_i ∈ [0, 1]`: `code` görevinde `score == 1.0` → `1.0`, aksi hâlde `0.0` (§15.1.4 ikil tanıma);
-  `generation` görevinde kör hakem puanı.
-- İlk gerçek gözlem öncülden uzaklığın `1/4`'ü kadar hareket ettirir: `p0 = 0.5`, `x_1 = 1.0` →
-  `Q_1 = 0.625`.
+- `profile_prior = 0.5`, `profile_prior_weight = 3` (cold start).
+- `x_i ∈ [0, 1]`: for `code` tasks `score == 1.0` → `1.0`, else `0.0` (§15.1.4 binary endpoint); for `generation` tasks the blind judge score.
+- The first real observation moves one quarter of the distance from the prior: `p0 = 0.5`, `x_1 = 1.0` → `Q_1 = 0.625`.
 
-## 4. Adımlar
+## 4. Steps
 
-1. Görev kümesini dondur ve SHA-256'sını kaydet (§15.1.12); dondurulmuş küme değişirse tohumlama
-   yeniden başlar.
-2. Altın görevleri A kolu (`single-best-of-n`) ile koş: `max_tokens`, `temperature`,
-   `prompt_template_id` ve `budget` koşu protokolüyle aynı olmalı (§15.1.10 eşitleme).
-3. Puanları üret: `code` → container skoru (`PR-03`), `generation` → kör hakem referans puanı
-   (`PR-02`). `label_source` aileye göre `validation_passed` / `blind_judge_reference` kalır.
-4. Model başına **görev başına tek gözlem** yaz; aynı görev+seed ikinci kez sayılmaz.
-5. `generation_quality` için `generation` sayacını, `review_quality` için `review` sayacını
-   artır ve §3'teki formülü uygula.
-6. `profile_snapshot` yaz (§11.1): kalite alanları, sayaçlar, `weak_signal_bonus`,
-   `task_specialties`. `latency`/`cost` **yazılmaz** — run-içi gözlemlerden yeniden hesaplanır.
-7. Doğrula: `0 ≤ Q_n ≤ 1`, sayaç artışı gözlem sayısına eşit, snapshot önceki değerleri ve
-   `n`'i taşıyor (denetim için).
+1. Freeze the task dataset and record its SHA-256 (§15.1.12); changes to the frozen dataset restart seeding.
+2. Execute the golden tasks under arm A (`single-best-of-n`) with matching `max_tokens`, `temperature`, `prompt_template_id`, and `budget` (§15.1.10 equalization).
+3. Produce scores: container score (`PR-03`) for `code`, blind-judge reference score (`PR-02`) for `generation`. Preserve `label_source` (`validation_passed` or `blind_judge_reference`).
+4. Record **one observation per model per task**; duplicate task+seed pairs are skipped.
+5. Increment the `generation` counter for `generation_quality` (or `review` for `review_quality`) and apply the §3 formula.
+6. Write `profile_snapshot` (§11.1): quality fields, counters, `weak_signal_bonus`, `task_specialties`. Omit `latency`/`cost` — these are recomputed from in-run observations.
+7. Verify: `0 ≤ Q_n ≤ 1`, counter increments match accepted observation counts, and the snapshot preserves prior counts `n` for auditability.
 
-## 5. Sınırlar
+## 5. Boundaries
 
-- `weak_signal_bonus` tohumlamada değişmez: yalnız rank serisinden gelir (üst üste ≥ 5 gözlem,
-  gözlem başına `+0.02`, tavan `0.1`) ve kalibrasyona hiç girmez.
-- Kalibrasyon verisi yoksa tüm hakem ağırlıkları eşittir ve sonuç `uncalibrated_reviewers`
-  bayrağıyla raporlanır.
-- Aynı görev kümesi sürümüyle ikinci tohumlama yapılmaz; yeni görev = yeni hash = yeni tohumlama.
-- Tohumlama girdileri (küme hash'i, gate hash'i, koşu artefaktları) snapshot ile birlikte
-  saklanır; tekrar üretilemeyen bir tohumlama geçersizdir.
-- Tohumlama yalnız `generation_quality`'yi besler: artefaktlar review puanı taşımadığı için
-  `review_quality` tohumlanmaz.
-- Koşuya bağlantı `[general] profile_file`'dır (`Config::parse` içinde `~` genişletilir):
-  dosya `Engine::with_provider`'da bir kez okunur, seçilen her modelin profili
-  `runs.profile_snapshot`'a yazılır; dosyada olmayan model soğuk başlangıçla girer.
-  Dosyadaki `latency`/`cost` taşınmaz, `profile_prior`'a çekilir (koşu-içi gözlemlerden
-  yeniden hesaplanır, §3.1); bozuk dosya veya `[0, 1]` dışı kalite `Config` hatasıdır (exit 2).
-- Koşu sonrası çevrimiçi güncelleme (`update_profiles_after_run`): yalnız harici doğrulama
-  (`ValidationStatus`) veya `expected_output` kanıtı varsa `generation_quality` güncellenir
-  ve `general.profile_file` ayarlıysa `save_profiles` ile atomik olarak diske yazılır; sonuç
-  persist edildikten sonra çalıştığı için `replay` ve `resume` run başındaki
-  `runs.profile_snapshot`'ı kullanmayı sürdürür.
+- `weak_signal_bonus` never changes during seeding: it comes strictly from rank streaks (`>= 5` consecutive observations, `+0.02` per observation, capped at `0.1`) and never enters reviewer calibration.
+- When calibration data is absent, all reviewer weights stay equal and `uncalibrated_reviewers` is emitted.
+- A given dataset version is seeded once; new tasks require a new dataset hash and fresh seeding.
+- Seed inputs (dataset hash, gate hash, run artifacts) are persisted alongside the snapshot; non-reproducible seeds are invalid.
+- Offline seeding populates `generation_quality` only, as gate artifacts carry no peer-review calibration scores.
+- Wiring into live runs goes through `[general] profile_file` (`~` expanded in `Config::parse`): the file is read once in `Engine::with_provider`, each selected model's profile enters `runs.profile_snapshot`, and unlisted models start cold. Any `latency`/`cost` in the file resets to `profile_prior` (§3.1); malformed JSON or out-of-`[0, 1]` quality values fail as a `Config` error (exit 2).
+- Post-run online updates (`update_profiles_after_run`): when external validation (`ValidationStatus`) or `expected_output` evidence is available, `generation_quality` is updated and atomically written back via `save_profiles` if `general.profile_file` is set; because this runs after `results` are persisted, `replay` and `resume` continue reading the run-start `runs.profile_snapshot`.

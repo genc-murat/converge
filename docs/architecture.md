@@ -1,143 +1,99 @@
-# Mimari
+# Architecture
 
-Bu belge `converge` v0.4.1'in katmanlarını, bir run'ın akışını ve kayıt modelini
-anlatır. Normatif kurallar [`DESIGN.md`](../DESIGN.md) §6–§13'tedir; burada yalnız kodun
-bugünkü yapısı özetlenir.
+This document summarizes the crate layers, run lifecycle, and persistence model of `converge` v0.4.1. Normative rules live in [`DESIGN.md`](../DESIGN.md) §6–§13; only the current implementation structure is outlined here.
 
-## 1. Katmanlar
+## 1. Layers
 
-Bağımlılık yönü tek taraflıdır: bir katman yalnız kendinden aşağıdakini bilir
-(DESIGN §6.3). Provider katmanı consensus algoritmasını, storage karar mantığını bilmez.
+Dependency direction is strictly unidirectional: a layer knows only the layers below it (DESIGN §6.3). The provider layer has no knowledge of consensus algorithms, and storage has no knowledge of decision logic.
 
 ```
-converge-cli          komut ağacı, JSON raporları, canlı ilerleme (--progress), SIGINT
+converge-cli          command tree, JSON reports, live stream (--progress), SIGINT
      │
-converge-core         public API + motor, tur döngüsü, karar/replay, modüler storage, validator'lar
-     ├──────────► converge-consensus   saf konsensüs algoritmaları (ranking, ağırlık, gate, sentez, uyum)
-     ├──────────► converge-providers   openai-compatible / anthropic / gemini istemcileri, PortfolioProvider, mock provider, endpoint kuralları
-     └──────────► converge-models      ortak veri modelleri, hata tipleri, exit kodları
+converge-core         public API + engine, round loop, decision/replay, modular storage, validators
+     ├──────────► converge-consensus   pure consensus algorithms (ranking, weights, gate, synthesis, agreement)
+     ├──────────► converge-providers   openai-compatible / anthropic / gemini clients, PortfolioProvider, MockProvider, endpoint rules
+     └──────────► converge-models      shared data models, error types, exit codes
 ```
 
-`bench/phase0` ayrı bir crate'tir: Phase 0 karar kapısını (`converge benchmark`) koşar;
-`converge-models` ve `converge-providers`a bağlıdır, `converge-core`a bağlanmaz ve karar
-mantığını kendi gate koduyla yürütür.
+`bench/phase0` is a separate crate running the Phase 0 decision gate (`converge benchmark`); it depends on `converge-models` and `converge-providers`, never on `converge-core`.
 
-v0.2.0 ile saf konsensüs algoritmaları `converge-consensus` crate'ine ayrılmış,
-`converge-core` ise bunları dışa aktarmaya devam etmiştir; canlı ilerleme (`RunStream`),
-haricî `Validator` kaydı (`register_validator`) ve takılabilir `TokenEstimator` (`set_token_estimator`)
-public API'dedir.
+In v0.2.0, pure consensus algorithms were extracted into `converge-consensus` and re-exported by `converge-core`; streaming (`RunStream`), custom `Validator` registration (`register_validator`), and pluggable `TokenEstimator` (`set_token_estimator`) are part of the public API.
 
-## 2. `converge-core` modülleri
+## 2. `converge-core` Modules
 
-| Modül | Sorumluluk |
+| Module | Responsibility |
 |---|---|
-| `api` | `Converge`/`Engine`, `execute`/`drive`/`resume`, `replay`, faz geçişlerinde durma |
-| `config` | TOML şeması ve §10 doğrulaması, bütçe çözümleme (CLI > `Task.budget` > TOML) |
-| `orchestration` | Üretim fazı: paralel istekler, quorum ve quorum iptali, aday kaydı |
-| `reviewers` | Hakem havuzu ve deterministik hakem seçimi |
-| `visible` | Hakemin görünür kümesi ve sırası |
-| `review` | `review` şablonu ve yanıtın sıkı JSON okuması |
-| `ranking` | Hakem sırasından normalize rank'ler, `RankGroup` |
-| `weights` | Hakem ağırlıkları ve `r̄`/`consensus_score` birleştirmesi |
-| `quality` | `quality_score`, truncated tavanı ve kalite kapısı |
+| `api` | `Converge`/`Engine`, `execute`/`drive`/`resume`, `replay`/`replay_at`, transition stops |
+| `config` | TOML schema and §10 validation, budget resolution (`CLI > Task.budget > TOML`) |
+| `orchestration` | Generation phase: parallel requests, quorum and cancellation, candidate capture |
+| `reviewers` | Reviewer pool and deterministic panel selection |
+| `visible` | Per-reviewer visible candidate set and permutation |
+| `review` | `review` prompt template and strict JSON parsing |
+| `ranking` | Normalized ranks from reviewer orderings, `RankGroup` |
+| `weights` | Reviewer weights and aggregation of `r̄`/`consensus_score` |
+| `quality` | `quality_score`, truncated cap, and quality gate |
 | `agreement` | `rater_agreement`, `answer_agreement` |
-| `effective_votes` | Panelin gerçekten taşıdığı bağımsız oy sayısı (`n_eff`) |
-| `revision` | Kritik anlaşmazlık yolunda revizyon ve re-eval |
-| `convergence` | Turun run'ı bitirip bitirmediği |
-| `synthesis` | Pairwise sentez kabulü ve fallback zinciri |
-| `rubric` | Rubric çözümlemesi ve ağırlık normalizasyonu |
-| `templates` | Prompt şablonu sürümü ve snapshot doğrulaması |
-| `dataset` | JSONL veri kümesi koşusu, `runs.jsonl`/`report.md` |
-| `seeding` | `profiles.json` tohumlama (§3.1) |
-| `selection` | §4.2.7 final seçimi (validation-first / rank-first) |
-| `budget` | İstek/token muhasebesi, `request_floor`, rezerv |
-| `concurrency` | Endpoint başına semaphore |
-| `request` | Tek mantıksal istek: retry, idempotency anahtarı, `llm_requests` satırı |
-| `storage` | SQLite açılışı, migration'lar, task/run/candidate/oturum deposu |
-| `validators` | `code-compile`, `code-test`, `command` ve `json-schema` doğrulayıcıları ile §4.6 doğrulama skoru |
-| `data` | Güvenilmeyen veri bloğu: nonce, kaçışlama, `max_data_chars` |
-| `utility` | Seçim faydası `U` ve ε-greedy seçim |
-| `text` | Enum ↔ şemadaki `snake_case` ad |
+| `effective_votes` | Effective independent panel vote count (`n_eff`) |
+| `revision` | Revision and re-eval under critical disagreement |
+| `convergence` | Round stopping condition |
+| `synthesis` | Pairwise synthesis verdict and fallback chain |
+| `rubric` | Rubric resolution and weight normalization |
+| `templates` | Prompt template versioning and snapshot verification |
+| `dataset` | JSONL dataset batch runner, `runs.jsonl`/`report.md` |
+| `seeding` | `profiles.json` seeding (§3.1) |
+| `selection` | §4.2.7 final ordering (`ValidationFirst` / `RankFirst`) |
+| `budget` | Request/token accounting, `request_floor`, growth reserve |
+| `concurrency` | Per-endpoint semaphore limits |
+| `request` | Logical LLM request: retries, idempotency key, `llm_requests` persistence |
+| `storage` | SQLite setup, migrations, task/run/candidate/session persistence |
+| `validators` | `code-compile`, `code-test`, `command`, and `json-schema` validators + §4.6 score |
+| `data` | Untrusted data blocks: nonces, delimiter escaping, `max_data_chars` |
+| `utility` | Selection utility `U` and ε-greedy choice |
+| `text` | Snake-case enum/schema names |
 
-## 3. Bir run'ın akışı
+## 3. Run Lifecycle
 
-`Converge::execute(task)` → `Engine::execute` (run/task satırlarını yazar) →
-`Engine::drive`. `Converge::resume(run_id)` aynı `drive`'a kayıtlı satırlarla girer; tur
-döngüsü, sentez, karar ve kayıt tek yerde kalır.
+`Converge::execute(task)` → `Engine::execute` (persists run/task rows) → `Engine::drive`. `Converge::resume(run_id)` enters the same `drive` loop from recorded rows so round loop, synthesis, decision, and persistence remain unified.
 
 ```
-run aç ─► tur döngüsü:
-           1. stop_if_done      iptal / iptal edilmiş satır / run timeout
-           2. generation        candidates, llm_requests
-           3. doğrulama         candidates.validation
-           4. review            review_sessions, evaluations (VerifyOnly / doğrulanmış tek-kod / SingleBest'te atlanır)
-           5. karar             r̄, quality, agreement, revision/re-eval
-           6. convergence       durma nedeni (yoksa sonraki tur)
-durma ──► sentez (Hybrid, tam bir kez) ─► fallback ─► results + runs checkpoint
+open run ─► round loop:
+             1. stop_if_done      interrupted / cancelled row / run timeout
+             2. generation        candidates, llm_requests
+             3. validation        candidates.validation
+             4. review            review_sessions, evaluations (skipped in VerifyOnly / verified single-code / SingleBest)
+             5. decision          r̄, quality, agreement, revision/re-eval
+             6. convergence       stopping reason (or advance round)
+stop ────► synthesis (Hybrid, once) ─► fallback ─► results + runs checkpoint
 ```
 
-- **Görev türüne göre varsayılan yönlendirme (`P0-10` & non-verifiable ölçüm kuralı):** Etkin doğrulayıcı tanımlıyken `TaskType::Code` görevleri `Config::default_consensus_for` üzerinden varsayılan olarak `VerifyOnly` kipinde çalışır; tüm adaylar doğrulamadan kalırsa ve `round < max_rounds` ise sonraki turda `VALIDATION_FEEDBACK` ile doğrudan hakemsiz onarım (`revise`) çalıştırılır. Doğrulayıcısı olmayan `TaskType::Generation` görevleri ise `Config::default_strategy_for` üzerinden varsayılan `Adaptive` altında `Strategy::SingleBest` yoluna yönlenir; `Analysis` görevleri `Adaptive` + `Hybrid` kipini korur (`--strategy`, `--consensus` veya task dosyası açıkça override edebilir). `ConsensusConfig.synthesis_max_quality_gap` ile kararlı liderde gereksiz sentez atlanabilir, `early_stop_agreement` ile Tur 1 yüksek uyumda erken yakınsayabilir.
+- **Task-type default routing (`P0-10` & non-verifiable policy):** With enabled validators, `TaskType::Code` tasks default to `VerifyOnly` via `Config::default_consensus_for`; when all candidates fail validation and `round < max_rounds`, subsequent rounds run direct repair (`revise` with `VALIDATION_FEEDBACK`) skipping peer review. Validator-less `TaskType::Generation` tasks default to `Strategy::SingleBest` under `Adaptive` via `Config::default_strategy_for`; `Analysis` tasks keep `Adaptive` + `Hybrid` (CLI flags `--strategy`/`--consensus` or task files override explicitly). `ConsensusConfig.synthesis_max_quality_gap` skips synthesis on decisive leads, and `early_stop_agreement` enables Round-1 convergence.
+- **Transition stops:** `stop_if_done` checks SIGINT (`interrupted`), `runs.status = cancelled`, and run deadline between phases. Active phases complete cleanly; cancellation returns `Cancelled` (exit 7) and run timeouts persist `failed`/`timeout` (`Timeout`, exit 5). Both leave checkpoints resumable via `runs resume`.
+- **Resume:** Loads `runs.current_round`, `profile_snapshot`, candidates, sessions, `llm_requests.response_json`, and `model_added` events, recomputes the prior `RoundState`, and discards any partial state for `current_round`. Completed runs return the stored result; cancelled runs fail with `Cancelled`.
+- **Replay:** The decision layer runs as a pure function over recorded config, task, candidates, sessions, and `profile_snapshot` (`Converge::replay_at` opens SQLite directly without building providers or reading API keys). Replies are read from `llm_requests` (`round`, `reeval`, `judge`); any field divergence returns `ReplayMismatch` (exit 8, printed with `--diff`). Matching replay exits 0.
 
-- **Faz geçişlerinde durma:** `stop_if_done` sırayla iptal bayrağını (SIGINT), `runs.status =
-  cancelled` satırını ve run deadline'ını okur. Bir faz başladıysa kesilmez; durma bir
-  sonraki geçişte olur. İptal `Cancelled` (exit 7), süre aşımı `failed`/`timeout` satırı ve
-  `Timeout` (exit 5) üretir; ikisi de run'ı `runs resume` ile sürdürülebilir bırakır
-  (checkpoint son tamamlanan turdadır).
-- **Resume:** `runs.current_round`, kayıtlı adaylar, oturumlar, `llm_requests.response_json`
-  yanıtları ve `model_added` olayları okunur; bir önceki turun `RoundState`'i yeniden
-  hesaplanır. Bitmiş run kayıtlı sonuçla yanıtlanır, `cancelled` run reddedilir; hiçbiri
-  istek harcamaz.
-- **Replay:** karar katmanı (config, task, modeller, adaylar, oturumlar, `profile_snapshot`) saf bir fonksiyon
-  olarak yeniden koşar (`Converge::replay_at` CLI yolunda API anahtarı veya sağlayıcı kurulumu
-  yapmaz). Yanıtlar `llm_requests`'ten (`round`, `reeval`, `judge`) okunur, hiçbir LLM
-  çağrısı yapılmaz; sonuç kayıttan farklıysa `ReplayMismatch` (exit 8), `--diff` ile farklı
-  alanların adları basılır. Eşleşen replay exit 0 döner.
+## 4. Concurrency
 
-## 4. Eşzamanlılık
+- Requests within a phase execute concurrently (generation, reviewers, synthesis judges); permits are bounded per endpoint and globally by `max_parallel_requests`: effective concurrency is `min(endpoint_limit, global)`. Models sharing an endpoint share its semaphore with `endpoint_limit = min(max_concurrency of enabled models on endpoint)`.
+- Storage row ordering is deterministic and independent of response arrival order: jobs are dispatched in fixed round/panel order and results are committed in that order.
+- `max_requests` is enforced before dispatching requests (including retries and format repairs). Token accounting closes once the response is stored or estimated on unreported successes.
 
-- Bir fazın istekleri birlikte uçar (tur hakemleri, sentez hakemleri, üretim); izin
-  endpoint başına semaphore ile ve global `max_parallel_requests` ile sınırlıdır: etkin izin
-  `min(endpoint_limit, global)`. Aynı endpoint'i paylaşan modeller aynı semaphore'u kullanır;
-  endpoint limiti o endpoint'teki enabled modellerin `max_concurrency` değerlerinin en
-  küçüğüdür.
-- Satır sırası yanıt sırasına bağlı değildir: işler panel/tur sırasıyla kurulur, sonuçlar
-  aynı sırayla yazılır.
-- `max_requests` istek gönderilmeden önce denetlenir; retry ve format-repair de bu tavandan
-  düşer. Token muhasebesi yanıt geldikten sonra gerçek değerle ya da tahminle kapanır.
+## 5. Persistence
 
-## 5. Kayıt
+The SQLite schema lives in `migrations/20260101000000_init.sql` across DESIGN §11.1's eight tables: `tasks`, `runs`, `candidates`, `review_sessions`, `evaluations`, `llm_requests`, `run_events`, and `results`. Until v1, the schema remains in a single initial migration; schema edits reject mismatched databases by checksum. Post-v1 schema changes will add incremental migrations.
 
-SQLite şeması `migrations/20260101000000_init.sql` içindedir ve DESIGN §11.1'in sekiz
-tablosudur: `tasks`, `runs`, `candidates`, `review_sessions`, `evaluations`, `llm_requests`,
-`run_events`, `results`. v1'e kadar şema tek init migration dosyasındadır: alan eklenince o
-dosya düzenlenir ve önceki veritabanları checksum uyuşmazlığıyla reddedilir (yeniden
-üretilir). v1'den sonra her şema değişikliği ayrı migration dosyasıdır.
+- Without `general.database`, runs use an in-memory SQLite database and persist nothing to disk (§10 rule 20); `runs list/show` and `replay` require `general.database`.
+- Connections run in WAL mode; graceful shutdown and timeouts run `PRAGMA wal_checkpoint(TRUNCATE)`.
+- `runs.status` values: `pending`, `running`, `completed`, `failed`, `cancelled`. `runs.termination` captures §7.7 outcomes; `results` rows exist for completed runs only.
 
-- `general.database` yoksa kayıt bellek içi SQLite'tadır ve diske hiçbir şey yazılmaz
-  (§10 kural 20); `runs list/show` ve `replay` bu yüzden `general.database` ayarını zorunlu
-  sayar.
-- Bağlantı WAL kipinde açılır; graceful shutdown ve run timeout yolunda
-  `PRAGMA wal_checkpoint(TRUNCATE)` çalışır.
-- `runs.status` değerleri: `pending`, `running`, `completed`, `failed`, `cancelled`. `runs.termination`
-  §7.7 nedenlerinden biridir; `results` yalnız sonuç üretmiş run'da vardır.
+## 6. Validation Sandbox
 
-## 6. Doğrulama (sandbox)
+`code-compile` provides compilation evidence, not execution evidence; `code-test` runs `cargo test --offline`. `sandbox = "none"` runs validators on the host (development/testing); `sandbox = "container"` runs `code-compile`, `code-test`, and `command` inside hardened Docker containers (with `[validators].command_image` or the pinned Rust image, `/work/candidate.txt`, and concurrent `stdin` streaming): `--network none`, `--read-only` + `--tmpfs /tmp`, `--cap-drop ALL --security-opt no-new-privileges:true`, mount owner `--user` (mapping root UID `0` to `65534:65534`), `--cpus 1 --memory 256m --pids-limit 128`, and forced container cleanup on timeout. `timeout_seconds` applies in both modes.
 
-`code-compile` derleme kanıtıdır, çalıştırma kanıtı değildir. `sandbox = "none"` doğrulayıcıyı
-host'ta koşar (geliştirme/test); `sandbox = "container"` Docker ile `code-compile`, `code-test`
-ve `command` doğrulayıcılarını konteyner içinde çalıştırır (`command` için `[validators].command_image`
-belirlenebilir, aksi hâlde pinli Rust imajı ve `/work/candidate.txt` + `stdin` akışı kullanılır):
-`--network none`, `--read-only` + `--tmpfs /tmp`, `--cap-drop ALL --security-opt no-new-privileges:true`,
-mount sahibi kullanıcı (`--user`, root sahipleri `65534:65534`), `--cpus 1 --memory 256m --pids-limit 128`,
-zaman aşımında konteyner silinir. `timeout_seconds` her iki kipte de geçerlidir.
+## 7. Observability
 
-## 7. Gözlemlenebilirlik
+JSON `tracing` output filtered by `RUST_LOG` writes to `stderr` (`converge-cli`, `observability::init_tracing`) to keep `stdout` clean for JSON results; `run_events` records lifecycle events (`run_id`, `round`, `kind`, `payload`) including phase latency/token/agreement metrics, `reviewer_replaced`, `reviewer_pool_exhausted`, and `injection_detected`.
 
-`RUST_LOG` ile filtrelenen JSON `tracing` çıktısı (`converge-cli`, `observability::init_tracing`, stdout JSON çıktısını bozmamak için `stderr`'e yazar), run
-olayları `run_events` tablosunda (`run_id`, tur, tür, yük). §11.2'nin tam metrik seti
-`P6-05` ile yazılıyor: faz ve karar olayları, latency/token/agreement metrikleri payload'da; `reviewer_replaced`, `reviewer_pool_exhausted` ve `injection_detected` da yazılıyor (hakem yenileme/havuz tükenmesi ve `<<<` taklidi yollarında).
+## 8. Boundaries
 
-## 8. Sınırlar
-
-- `openai-compatible`, `anthropic`, `gemini` ve `ollama` (`/v1` üzerinden `openai-compatible`) sağlayıcıları `reqwest` + `rustls` ile `http://` ve `https://` konuşur (bağlantı havuzu, yönlendirmesiz `RedirectPolicy::none()`, OpenSSL yok).
-- Tek süreç, tek SQLite dosyası; dağıtık koordinasyon ve semantik/embedding kümeleme gelecek sürümlerin kapsamındadır.
+- `openai-compatible`, `anthropic`, `gemini`, and `ollama` (`openai-compatible` over `/v1`) providers use `reqwest` + `rustls` over `http://` and `https://` (connection-pooled, `RedirectPolicy::none()`, no OpenSSL).
+- Single-process, single-SQLite-file execution; distributed coordination and semantic/embedding clustering belong to future releases.
