@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-linux
+          - os: macos-14
+            target: aarch64-macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release -p converge-cli --locked
+      - name: Package tarball and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="converge-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/${pkg}"
+          cp target/release/converge README.md LICENSE config/converge.example.toml "dist/${pkg}/"
+          tar -czf "${pkg}.tar.gz" -C dist "${pkg}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+          else
+            shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            converge-*.tar.gz
+            converge-*.tar.gz.sha256
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Extract changelog notes
+        id: notes
+        shell: bash
+        run: |
+          python3 - "${GITHUB_REF_NAME}" <<'PY'
+          import re, sys
+          tag = sys.argv[1]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## {re.escape(tag)}\b.*?(?=^## |\Z)", text, re.M | re.S)
+          if m:
+              open("release-notes.md", "w", encoding="utf-8").write(m.group(0).strip() + "\n")
+          PY
+      - name: Combine checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
+          if [[ -s release-notes.md ]]; then
+            gh release create "${GITHUB_REF_NAME}" artifacts/* \
+              --title "Converge ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" artifacts/* \
+              --title "Converge ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
