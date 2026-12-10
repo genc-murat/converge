@@ -7,7 +7,6 @@
 //! The client uses `reqwest` with `rustls` (no OpenSSL), supporting both `http://`
 //! and `https://` endpoints with connection pooling.
 
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -17,7 +16,8 @@ use serde_json::{Value, json};
 
 pub use crate::http::HttpTimeouts;
 use crate::http::{
-    EndpointRegistry, REQUEST_TIMEOUT, accept_status, build_client, send_http, snippet,
+    AuthHeader, EndpointRegistry, REQUEST_TIMEOUT, accept_status, build_client, probe_endpoints,
+    send_http,
 };
 use crate::provider::{GenerationRequest, GenerationResponse, ModelProvider};
 
@@ -133,44 +133,14 @@ impl ModelProvider for OpenAiCompatibleProvider {
     }
 
     async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
-        // One `GET /models` per distinct endpoint; the message names the failures.
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut failures = Vec::new();
-        let started = Instant::now();
-        for endpoint in self.registry.values() {
-            if !seen.insert(endpoint.base_url.as_str()) {
-                continue;
-            }
-            match self
-                .send_request(
-                    &endpoint.base_url,
-                    endpoint.api_key.as_deref(),
-                    Method::GET,
-                    "/models",
-                    None,
-                    Some(self.health_timeout),
-                )
-                .await
-            {
-                Ok(reply) if (200..300).contains(&reply.status) => {}
-                Ok(reply) => failures.push(format!(
-                    "{}: HTTP {} {}",
-                    endpoint.base_url,
-                    reply.status,
-                    snippet(&String::from_utf8_lossy(&reply.body))
-                )),
-                Err(err) => failures.push(format!("{}: {err}", endpoint.base_url)),
-            }
-        }
-        Ok(ProviderHealth {
-            healthy: failures.is_empty(),
-            latency_ms: Some(started.elapsed().as_millis() as u64),
-            message: Some(if failures.is_empty() {
-                format!("{} endpoint(s) answered", seen.len())
-            } else {
-                failures.join("; ")
-            }),
-        })
+        probe_endpoints(
+            &self.client,
+            &self.registry,
+            &[],
+            AuthHeader::Bearer,
+            self.health_timeout,
+        )
+        .await
     }
 }
 

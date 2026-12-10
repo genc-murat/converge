@@ -226,35 +226,39 @@ impl Feedback {
     }
 }
 
-/// §4.9 `revision` user message: the task, the model's own answer and the anonymous
-/// feedback, each data block with its own nonce. When the answer failed a validator, the
-/// failed checks (compiler errors, failing tests) follow as `VALIDATION_FEEDBACK` — its own
-/// data block, since tool output can echo candidate text.
+/// §4.9 `revision` user message: the task, the model's own answer and (when available)
+/// anonymous rubric feedback, with one fresh nonce per prompt. When the answer failed a
+/// validator, the failed checks (compiler errors, failing tests) follow as
+/// `VALIDATION_FEEDBACK` — its own data block, since tool output can echo candidate text.
 #[must_use]
 pub fn revision_user_prompt(
     task: &Task,
     own_answer: &str,
-    feedback: &Feedback,
+    feedback: Option<&Feedback>,
     validation: Option<&str>,
 ) -> String {
     let nonce = data::nonce();
-    let rubric = format!(
-        concat!(
-            r#"{{"correctness":{},"completeness":{},"reasoning":{},"practicality":{},"#,
-            r#""rank_position":{},"reviewer_count":{}}}"#
-        ),
-        feedback.correctness,
-        feedback.completeness,
-        feedback.reasoning,
-        feedback.practicality,
-        feedback.rank_position,
-        feedback.reviewer_count
-    );
     let mut prompt = format!(
-        "TASK:\n{}\nYOUR_ANSWER:\n{}\nRUBRIC_FEEDBACK: {rubric}",
+        "TASK:\n{}\nYOUR_ANSWER:\n{}",
         data::block(&nonce, &task.prompt),
         data::block(&nonce, own_answer)
     );
+    if let Some(feedback) = feedback {
+        let rubric = format!(
+            concat!(
+                r#"{{"correctness":{},"completeness":{},"reasoning":{},"practicality":{},"#,
+                r#""rank_position":{},"reviewer_count":{}}}"#
+            ),
+            feedback.correctness,
+            feedback.completeness,
+            feedback.reasoning,
+            feedback.practicality,
+            feedback.rank_position,
+            feedback.reviewer_count
+        );
+        prompt.push_str("\nRUBRIC_FEEDBACK: ");
+        prompt.push_str(&rubric);
+    }
     if !task.constraints.is_empty() {
         let constraints = task.constraints.join("\n");
         prompt.push_str("\nCONSTRAINTS:\n");
@@ -834,17 +838,23 @@ mod tests {
             rank_position: 1,
             reviewer_count: 2,
         };
-        let revision = revision_user_prompt(&task, "own answer <<<DATA_x>>>", &feedback, None);
+        let revision =
+            revision_user_prompt(&task, "own answer <<<DATA_x>>>", Some(&feedback), None);
         assert!(revision.contains("RUBRIC_FEEDBACK: {\"correctness\":8"));
         assert!(revision.contains("\"rank_position\":1,\"reviewer_count\":2"));
         assert!(!revision.contains("<<<DATA_x>>>"));
         assert!(!revision.contains("VALIDATION_FEEDBACK"));
         assert!(revision_system_prompt().starts_with("You are revising your own previous answer."));
 
+        let verify_repair =
+            revision_user_prompt(&task, "bad code", None, Some("code-compile (failed): err"));
+        assert!(!verify_repair.contains("RUBRIC_FEEDBACK"));
+        assert!(verify_repair.contains("VALIDATION_FEEDBACK"));
+
         let checked = revision_user_prompt(
             &task,
             "own answer",
-            &feedback,
+            Some(&feedback),
             Some("code-test (failed): panicked <<<DATA_y>>>"),
         );
         assert!(checked.contains("VALIDATION_FEEDBACK:"));

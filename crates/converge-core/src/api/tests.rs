@@ -3367,3 +3367,236 @@ async fn early_stop_agreement_converges_at_round_one_and_replays() {
     assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
     close_databases(&[&converge.engine.pool], &path).await;
 }
+
+#[tokio::test]
+async fn partial_revision_uses_reeval_job_preserves_fallback_scores_and_keyless_replay_at() {
+    struct PartialRevisionProvider {
+        inner: Scripted,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for PartialRevisionProvider {
+        async fn generate(
+            &self,
+            request: GenerationRequest,
+        ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+            if request
+                .system_prompt
+                .starts_with("You are revising your own previous answer")
+                && !request.model.contains("Qwen")
+            {
+                return Err(ProviderError::Network("simulated revision failure".into()));
+            }
+            let mut response = self.inner.generate(request.clone()).await?;
+            if request.model == "Gemma-3-4B"
+                && request
+                    .system_prompt
+                    .starts_with("You are an anonymous reviewer")
+            {
+                let mut value: serde_json::Value = serde_json::from_str(&response.content).unwrap();
+                let ranking = value["ranking"].as_array_mut().unwrap();
+                ranking.reverse();
+                for (position, group) in ranking.iter_mut().enumerate() {
+                    group["rank"] = serde_json::json!(position);
+                }
+                let scores = value["scores"].as_array_mut().unwrap();
+                scores.reverse();
+                for (position, score) in scores.iter_mut().enumerate() {
+                    let low = 9 - 3 * position as u64;
+                    for rubric in ["correctness", "completeness", "reasoning", "practicality"] {
+                        score[rubric] = serde_json::json!(low);
+                    }
+                }
+                response.content = value.to_string();
+            }
+            Ok(response)
+        }
+
+        async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+            self.inner.health_check().await
+        }
+    }
+
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.orchestration.critical_disagreement_below = 1.0;
+    cfg.budget.max_rounds = 1;
+    let converge = Converge::with_provider(
+        cfg.clone(),
+        Arc::new(PartialRevisionProvider {
+            inner: Scripted {
+                calls: Mutex::new(0),
+            },
+        }),
+    )
+    .await
+    .unwrap();
+
+    let result = converge
+        .execute(Task::new("Compare caching strategies"))
+        .await
+        .unwrap();
+
+    let revisions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM candidates WHERE kind = 'revision'")
+            .fetch_one(&converge.engine.pool)
+            .await
+            .unwrap();
+    assert_eq!(revisions, 1, "only Qwen succeeded in revising");
+    let reeval_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM llm_requests WHERE job = 'reeval'")
+            .fetch_one(&converge.engine.pool)
+            .await
+            .unwrap();
+    assert!(reeval_rows >= 1, "partial revision must record reeval job");
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+
+    converge.engine.pool.close().await;
+
+    // Replay without constructing a provider or resolving API keys.
+    for model in &mut cfg.models {
+        model.api_key_env = Some("CONVERGE_TEST_UNSET_API_KEY_ENV".to_string());
+    }
+    let replayed = Converge::replay_at(cfg, result.run_id).await.unwrap();
+    assert_eq!(replayed, result);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+}
+
+#[tokio::test]
+async fn verify_only_repair_failure_on_all_revision_errors_does_not_return_converged() {
+    struct FailRepairRequests;
+
+    #[async_trait::async_trait]
+    impl ModelProvider for FailRepairRequests {
+        async fn generate(
+            &self,
+            request: GenerationRequest,
+        ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+            if request
+                .system_prompt
+                .starts_with("You are revising your own previous answer")
+            {
+                return Err(ProviderError::Network("repair request failed".into()));
+            }
+            Ok(converge_providers::GenerationResponse {
+                content: "pub fn broken_code( {".to_string(),
+                finish_reason: FinishReason::Stop,
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                latency_ms: 1,
+            })
+        }
+
+        async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+            Ok(ProviderHealth {
+                healthy: true,
+                latency_ms: Some(0),
+                message: None,
+            })
+        }
+    }
+
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec![crate::validators::CodeCompile::NAME.to_string()];
+    cfg.validators.sandbox = crate::config::SandboxMode::None;
+    cfg.budget.max_rounds = 2;
+
+    let converge = Converge::with_provider(cfg, Arc::new(FailRepairRequests))
+        .await
+        .unwrap();
+
+    let mut task = Task::new("Return 42");
+    task.task_type = TaskType::Code;
+    task.consensus_mode = ConsensusMode::VerifyOnly;
+
+    let result = converge.execute(task).await.unwrap();
+    assert_ne!(result.termination, TerminationReason::Converged);
+    assert_eq!(result.termination, TerminationReason::MaxRoundsReached);
+    assert_eq!(result.validation.status, ValidationState::Failed);
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[test]
+fn validate_for_run_enforces_non_verify_budget_and_parse_expands_profile_tilde() {
+    let path = temp_path();
+    let cfg = config(&path);
+    let mut underfunded = cfg.resolve_budget(None, None).unwrap();
+    underfunded.max_requests = 5;
+    let err = cfg
+        .validate_for_run(Strategy::Adaptive, ConsensusMode::Hybrid, &underfunded)
+        .unwrap_err();
+    assert!(err.to_string().contains("rule 9"), "{err}");
+
+    let raw = format!(
+        r#"
+[general]
+default_strategy = "adaptive"
+default_consensus = "hybrid"
+seed = 42
+temperature = 0.2
+profile_file = "~/profiles.json"
+
+[orchestration]
+initial_models = 3
+min_successful_generations = 3
+minimum_reviewers = 2
+max_reviewers = 5
+reviewer_add_below = 0.75
+critical_disagreement_below = 0.40
+reviewer_add_confidence_below = 0.5
+minimum_model_diversity = 2
+exploration_epsilon = 0.15
+profile_prior = 0.5
+profile_prior_weight = 3
+
+[consensus]
+minimum_quality_score = 7.0
+min_score_gap = 0.5
+low_confidence_below = 0.45
+high_confidence_above = 0.70
+
+[budget]
+max_rounds = 3
+max_models = 3
+max_parallel_requests = 5
+max_requests = 59
+max_total_tokens = 200000
+max_output_tokens = 4096
+run_timeout_seconds = 600
+request_timeout_seconds = 120
+connect_timeout_seconds = 10
+
+[network]
+max_retries = 3
+
+[security]
+allow_public_endpoints = false
+
+[validators]
+enabled = ["code-compile"]
+timeout_seconds = 30
+sandbox = "container"
+
+{}
+"#,
+        cfg.models
+            .iter()
+            .map(|m| format!(
+                "[[models]]\nid = {:?}\nprovider = \"openai-compatible\"\nendpoint = {:?}\nmodel = {:?}\nfamily = {:?}\ncontext_window = {}\nmax_concurrency = {}\ncost_per_1k_input_tokens = 0.0\ncost_per_1k_output_tokens = 0.0\nenabled = true",
+                m.id, m.endpoint, m.model_name, m.family, m.context_window, m.max_concurrency
+            ))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+    let parsed = Config::parse(&raw).unwrap();
+    if let Some(home) = std::env::var_os("HOME") {
+        assert_eq!(
+            parsed.general.profile_file,
+            Some(Path::new(&home).join("profiles.json"))
+        );
+    }
+}

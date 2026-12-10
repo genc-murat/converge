@@ -1,6 +1,6 @@
 //! §5 round loop (`Engine::drive`) decomposed into per-phase helpers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ pub(super) struct DriveInput<'a> {
     pub(super) run_id: Uuid,
     pub(super) task: &'a Task,
     pub(super) models: Vec<ModelConfig>,
+    pub(super) profiles: BTreeMap<String, ModelProfile>,
     pub(super) candidates: Vec<Candidate>,
     pub(super) sessions: Vec<ReviewSession>,
     pub(super) previous: Option<RoundState>,
@@ -53,6 +54,7 @@ struct RevisionState<'a> {
     round_sessions: &'a [ReviewSession],
     sessions: &'a mut Vec<ReviewSession>,
     previous: Option<&'a RoundState>,
+    profiles: &'a BTreeMap<String, ModelProfile>,
     state: &'a mut RoundState,
 }
 
@@ -67,6 +69,7 @@ impl Engine {
             run_id,
             task,
             mut models,
+            profiles,
             mut candidates,
             mut sessions,
             mut previous,
@@ -80,9 +83,8 @@ impl Engine {
         // §3.6: one wall clock for the whole run, read between the phases.
         let deadline = Instant::now() + Duration::from_secs(budget.run_timeout_seconds);
         let rubric = Rubric::resolve(task.task_type, &self.config.consensus)?;
-        let profiles = self.profiles_snapshot();
         let mut stopped = false;
-        while !stopped {
+        while !stopped && round <= budget.max_rounds {
             self.stop_if_done(run_id, round, deadline).await?;
             // §7.2: the ceiling stops the run before another phase is sent.
             let ceiling = self.ledger(run_id, &budget).await?;
@@ -181,7 +183,7 @@ impl Engine {
                 let state = round_state(
                     &self.config,
                     task,
-                    &models,
+                    &self.config.models,
                     &active,
                     &sessions,
                     round,
@@ -200,18 +202,20 @@ impl Engine {
                     }),
                 )
                 .await?;
+                let repair_continues =
+                    needs_verify_repair(&self.config, task, &active) && round < budget.max_rounds;
                 storage::save_round(
                     &self.pool,
                     &RunState {
                         run_id,
                         status: RunStatus::Running,
                         termination: None,
-                        current_round: round + 1,
+                        current_round: if repair_continues { round + 1 } else { round },
                     },
                     &[],
                 )
                 .await?;
-                if needs_verify_repair(&self.config, task, &active) && round < budget.max_rounds {
+                if repair_continues {
                     previous = Some(state);
                     round += 1;
                     continue;
@@ -229,7 +233,7 @@ impl Engine {
             let mut state = round_state(
                 &self.config,
                 task,
-                &models,
+                &self.config.models,
                 &active,
                 &sessions,
                 round,
@@ -258,6 +262,7 @@ impl Engine {
                         round_sessions: &round_sessions,
                         sessions: &mut sessions,
                         previous: previous.as_ref(),
+                        profiles: &profiles,
                         state: &mut state,
                     },
                 )
@@ -294,7 +299,7 @@ impl Engine {
                 state.rater,
                 self.config.orchestration.critical_disagreement_below,
                 growth.is_some(),
-                revised,
+                !revised,
             );
             stopped = termination.is_some() || critical.is_some();
             if let Some(model) = growth {
@@ -313,7 +318,11 @@ impl Engine {
                     run_id,
                     status: RunStatus::Running,
                     termination: None,
-                    current_round: round + 1,
+                    current_round: if !stopped && round < budget.max_rounds {
+                        round + 1
+                    } else {
+                        round
+                    },
                 },
                 &[],
             )
@@ -331,7 +340,9 @@ impl Engine {
                 round,
                 task,
                 models: &models,
+                profiles: &profiles,
                 budget: &budget,
+                deadline,
                 seed,
                 temperature,
             },
@@ -350,7 +361,7 @@ impl Engine {
             spent,
             &profiles,
         )?;
-        self.decision_events(run_id, round, &result).await?;
+        self.decision_events(run_id, result.rounds, &result).await?;
         storage::save_result(&self.pool, &result).await?;
         // §7.7: the checkpoint names the round that would run next.
         storage::save_round(
@@ -359,7 +370,7 @@ impl Engine {
                 run_id,
                 status: result.termination.run_status(),
                 termination: Some(result.termination),
-                current_round: round + 1,
+                current_round: result.rounds.saturating_add(1),
             },
             &[],
         )
@@ -583,6 +594,7 @@ impl Engine {
             round_sessions,
             sessions,
             previous,
+            profiles,
             state,
         } = rev;
         if !revision::required(
@@ -665,11 +677,11 @@ impl Engine {
         *state = round_state(
             &self.config,
             task,
-            models,
+            &self.config.models,
             active,
             sessions,
             round,
-            &self.profiles_snapshot(),
+            profiles,
         );
         Ok(placed)
     }

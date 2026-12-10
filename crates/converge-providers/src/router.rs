@@ -60,6 +60,16 @@ impl PortfolioProvider {
                     openai_models.push(model.clone());
                     Route::OpenAi
                 }
+                ProviderType::OllamaNative => {
+                    let mut normalized = model.clone();
+                    normalized.provider = ProviderType::OpenAiCompatible;
+                    let trimmed = normalized.endpoint.trim_end_matches('/');
+                    if !trimmed.ends_with("/v1") {
+                        normalized.endpoint = format!("{trimmed}/v1");
+                    }
+                    openai_models.push(normalized);
+                    Route::OpenAi
+                }
                 ProviderType::Anthropic => {
                     anthropic_models.push(model.clone());
                     Route::Anthropic
@@ -68,7 +78,7 @@ impl PortfolioProvider {
                     gemini_models.push(model.clone());
                     Route::Gemini
                 }
-                ProviderType::OllamaNative | ProviderType::HuggingFace => {
+                ProviderType::HuggingFace => {
                     return Err(ProviderError::Unsupported(format!(
                         "model '{}': unsupported provider wire format {:?}",
                         model.id, model.provider
@@ -282,5 +292,32 @@ mod tests {
         assert_eq!(oai_seen.await.unwrap().len(), 2);
         assert_eq!(ant_seen.await.unwrap().len(), 2);
         assert_eq!(gem_seen.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn routes_ollama_native_alias_through_openai_compatible_v1() {
+        let (url, seen) = serve_with_prefix(
+            "",
+            vec![ok_reply(
+                r#"{"choices":[{"message":{"content":"from-ollama"},"finish_reason":"stop"}]}"#,
+                false,
+            )],
+        )
+        .await;
+        let provider = PortfolioProvider::from_models(&[test_model(
+            "ol",
+            "qwen2.5:3b",
+            ProviderType::OllamaNative,
+            &url,
+            false,
+        )])
+        .unwrap();
+        let res = provider.generate(test_request("qwen2.5:3b")).await.unwrap();
+        assert_eq!(res.content, "from-ollama");
+        let raw = &seen.await.unwrap()[0];
+        assert!(
+            raw.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"),
+            "{raw}"
+        );
     }
 }

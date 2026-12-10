@@ -6,10 +6,11 @@ use converge_models::{
     Candidate, CandidateKind, ConsensusResult, ConvergeError, ModelProfile, ReviewSession,
 };
 use converge_providers::GenerationResponse;
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use super::Engine;
 use super::decide::decide;
+use super::{Engine, TokenEstimator};
 use crate::config::Config;
 use crate::rubric::Rubric;
 use crate::storage::{self, Job, LlmPhase};
@@ -19,71 +20,76 @@ impl Engine {
     /// §11.5: the decision recomputed over the run's snapshots and recorded replies — no
     /// request is made, and the config on disk is never consulted (rule 3).
     pub async fn replay(&self, run_id: Uuid) -> Result<ConsensusResult, ConvergeError> {
-        let inputs = storage::load_replay_inputs(&self.pool, run_id)
-            .await?
-            .ok_or_else(|| ConvergeError::Storage(format!("run {run_id} not found")))?;
-        if let Some(missing) = inputs.missing() {
-            return Err(ConvergeError::ReplayUnavailable(format!(
-                "run {run_id} has no {missing}"
-            )));
-        }
-        // Rule 4's prerequisite: the decision layer is only reproducible on the code that
-        // made it.
-        if inputs.code_version != crate::CODE_VERSION {
-            return Err(ConvergeError::ReplayUnavailable(format!(
-                "run {run_id} was recorded by code version {}, this binary is {}",
-                inputs.code_version,
-                crate::CODE_VERSION
-            )));
-        }
-        let config = Config::parse(&inputs.config_snapshot).map_err(|err| {
-            ConvergeError::ReplayUnavailable(format!("the config snapshot does not parse: {err}"))
-        })?;
-        // §11.5 rule 2: the recorded template text has to be the one this build renders.
-        templates::verify(&inputs.prompt_template_snapshot)?;
-        let rubric: Rubric = serde_json::from_str(&inputs.rubric_snapshot).map_err(|err| {
-            ConvergeError::ReplayUnavailable(format!("the rubric snapshot does not parse: {err}"))
-        })?;
-        let profiles: BTreeMap<String, ModelProfile> =
-            serde_json::from_str(&inputs.profile_snapshot).map_err(|err| {
-                ConvergeError::ReplayUnavailable(format!(
-                    "the profile snapshot does not parse: {err}"
-                ))
-            })?;
-        let task = storage::load_task(&self.pool, inputs.task_id)
-            .await?
-            .ok_or_else(|| ConvergeError::Storage(format!("task {} not found", inputs.task_id)))?;
-        let original = storage::load_result(&self.pool, run_id)
-            .await?
-            .ok_or_else(|| {
-                ConvergeError::ReplayUnavailable(format!("run {run_id} has no result"))
-            })?;
-        let candidates = storage::load_candidates(&self.pool, run_id).await?;
-        let sessions = self
-            .recorded_sessions(&config, &rubric, run_id, &candidates)
-            .await?;
-
         let estimator = self.token_estimator();
-        let spent = storage::spent_with_estimator(&self.pool, run_id, &*estimator).await?;
-        let replay = decide(
-            &config,
-            &task,
-            &candidates,
-            &sessions,
-            run_id,
-            spent,
-            &profiles,
-        )?;
-
-        let differing = differences(&original, &replay);
-        if !differing.is_empty() {
-            return Err(ConvergeError::ReplayMismatch(format!(
-                "run {run_id} differs in {}",
-                differing.join(", ")
-            )));
-        }
-        Ok(replay)
+        replay_pool(&self.pool, &*estimator, run_id).await
     }
+}
+
+/// Keyless/provider-free replay shared between [`Engine::replay`] and [`super::Converge::replay_at`].
+pub(super) async fn replay_pool(
+    pool: &SqlitePool,
+    estimator: &dyn TokenEstimator,
+    run_id: Uuid,
+) -> Result<ConsensusResult, ConvergeError> {
+    let inputs = storage::load_replay_inputs(pool, run_id)
+        .await?
+        .ok_or_else(|| ConvergeError::Storage(format!("run {run_id} not found")))?;
+    if let Some(missing) = inputs.missing() {
+        return Err(ConvergeError::ReplayUnavailable(format!(
+            "run {run_id} has no {missing}"
+        )));
+    }
+    // Rule 4's prerequisite: the decision layer is only reproducible on the code that
+    // made it.
+    if inputs.code_version != crate::CODE_VERSION {
+        return Err(ConvergeError::ReplayUnavailable(format!(
+            "run {run_id} was recorded by code version {}, this binary is {}",
+            inputs.code_version,
+            crate::CODE_VERSION
+        )));
+    }
+    let config = Config::parse(&inputs.config_snapshot).map_err(|err| {
+        ConvergeError::ReplayUnavailable(format!("the config snapshot does not parse: {err}"))
+    })?;
+    // §11.5 rule 2: the recorded template text has to be the one this build renders.
+    templates::verify(&inputs.prompt_template_snapshot)?;
+    let rubric: Rubric = serde_json::from_str(&inputs.rubric_snapshot).map_err(|err| {
+        ConvergeError::ReplayUnavailable(format!("the rubric snapshot does not parse: {err}"))
+    })?;
+    let profiles: BTreeMap<String, ModelProfile> = serde_json::from_str(&inputs.profile_snapshot)
+        .map_err(|err| {
+        ConvergeError::ReplayUnavailable(format!("the profile snapshot does not parse: {err}"))
+    })?;
+    let task = storage::load_task(pool, inputs.task_id)
+        .await?
+        .ok_or_else(|| ConvergeError::Storage(format!("task {} not found", inputs.task_id)))?;
+    let original = storage::load_result(pool, run_id)
+        .await?
+        .ok_or_else(|| ConvergeError::ReplayUnavailable(format!("run {run_id} has no result")))?;
+    let candidates = storage::load_candidates(pool, run_id).await?;
+    let recorded = storage::load_review_sessions(pool, run_id).await?;
+    let replies = storage::load_replies(pool, run_id).await?;
+    let sessions = reparse(&config, &rubric, run_id, &recorded, &replies, &candidates)?;
+
+    let spent = storage::spent_with_estimator(pool, run_id, estimator).await?;
+    let replay = decide(
+        &config,
+        &task,
+        &candidates,
+        &sessions,
+        run_id,
+        spent,
+        &profiles,
+    )?;
+
+    let differing = differences(&original, &replay);
+    if !differing.is_empty() {
+        return Err(ConvergeError::ReplayMismatch(format!(
+            "run {run_id} differs in {}",
+            differing.join(", ")
+        )));
+    }
+    Ok(replay)
 }
 
 /// §11.5 rule 1: the panel is read back from `llm_requests.response_json`, so a replay redoes
@@ -97,22 +103,16 @@ pub(super) fn reparse(
     replies: &[storage::RecordedReply],
     candidates: &[Candidate],
 ) -> Result<Vec<ReviewSession>, ConvergeError> {
-    // §4.5: a reply is recorded once per reviewer, round and phase (§8.3), so an answer the
-    // decision layer no longer counts — its set held a superseded candidate — is not re-read
-    // against the re-eval's reply.
+    // §4.5: a reply is recorded once per reviewer, round and job (§8.3). Pre-revision
+    // `Job::Round` sessions whose entire visible set was superseded have no active
+    // survivors and are skipped; sessions containing unrevised survivors are retained so
+    // `round_state` has fallback scores for partial revisions.
     let superseded: BTreeSet<Uuid> = candidates
         .iter()
         .filter_map(|candidate| candidate.parent_id)
         .collect();
     let mut sessions = Vec::with_capacity(recorded.len());
     for session in recorded {
-        if session
-            .visible_candidates
-            .iter()
-            .any(|candidate| superseded.contains(candidate))
-        {
-            continue;
-        }
         let Some(model) = config
             .models
             .iter()
@@ -125,19 +125,65 @@ pub(super) fn reparse(
         };
         let visible = &session.visible_candidates;
         // §4.9: a synthesis judge answers under the `review` template but on its own request,
-        // so its reply is recorded under `synthesis`; the visible set says which one it was.
+        // so its reply is recorded under `synthesis`; a re-eval judge sees a `Revision`
+        // candidate produced in `session.round` and is recorded under `reeval`.
         let synthesis = visible.iter().any(|id| {
             candidates
                 .iter()
                 .any(|candidate| candidate.id == *id && candidate.kind == CandidateKind::Synthesis)
         });
-        let job = if synthesis { Job::Judge } else { Job::Round };
-        let reply = recorded_reply(replies, model, session.round, job, job.phase())?;
+        let reeval = !synthesis
+            && visible.iter().any(|id| {
+                candidates.iter().any(|candidate| {
+                    candidate.id == *id
+                        && candidate.round == session.round
+                        && candidate.kind == CandidateKind::Revision
+                })
+            });
+        if !synthesis
+            && !reeval
+            && !visible.is_empty()
+            && visible
+                .iter()
+                .all(|candidate| superseded.contains(candidate))
+        {
+            continue;
+        }
+        let job = if synthesis {
+            Job::Judge
+        } else if reeval {
+            Job::Reeval
+        } else {
+            Job::Round
+        };
+        let (reply_job, reply) =
+            match recorded_reply(replies, model, session.round, job, job.phase()) {
+                Ok(reply) => (job, reply),
+                // Backwards compatibility for runs recorded before `Job::Reeval` split.
+                Err(err) if reeval => {
+                    match recorded_reply(
+                        replies,
+                        model,
+                        session.round,
+                        Job::Round,
+                        LlmPhase::Review,
+                    ) {
+                        Ok(reply) => (Job::Round, reply),
+                        Err(_) => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            };
         let answer = match review::read(&reply, visible, &model.capabilities, false) {
             review::Reply::Parsed(parsed) => parsed,
             review::Reply::Repair => {
-                let repair =
-                    recorded_reply(replies, model, session.round, job, LlmPhase::FormatRepair)?;
+                let repair = recorded_reply(
+                    replies,
+                    model,
+                    session.round,
+                    reply_job,
+                    LlmPhase::FormatRepair,
+                )?;
                 match review::read(&repair, visible, &model.capabilities, true) {
                     review::Reply::Parsed(parsed) => parsed,
                     _ => continue,
@@ -145,14 +191,32 @@ pub(super) fn reparse(
             }
             review::Reply::Drop => continue,
         };
-        sessions.push(review::session(
-            &answer,
-            visible,
-            run_id,
-            session.round,
-            &model.id,
-            rubric,
-        ));
+        let mut parsed =
+            review::session(&answer, visible, run_id, session.round, &model.id, rubric);
+        if synthesis {
+            let synthesis_ids: BTreeSet<Uuid> = candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.round == session.round && candidate.kind == CandidateKind::Synthesis
+                })
+                .map(|candidate| candidate.id)
+                .collect();
+            parsed
+                .evaluations
+                .retain(|evaluation| synthesis_ids.contains(&evaluation.candidate_id));
+        } else if reeval {
+            let revised_ids: BTreeSet<Uuid> = candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.round == session.round && candidate.kind == CandidateKind::Revision
+                })
+                .map(|candidate| candidate.id)
+                .collect();
+            parsed
+                .evaluations
+                .retain(|evaluation| revised_ids.contains(&evaluation.candidate_id));
+        }
+        sessions.push(parsed);
     }
     Ok(sessions)
 }

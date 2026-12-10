@@ -3,7 +3,6 @@
 //! Uses `POST {base_url}/messages` and `GET {base_url}/models` with the
 //! `anthropic-version: 2023-06-01` header and `x-api-key` authentication.
 
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -12,8 +11,8 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::http::{
-    EndpointRegistry, HttpTimeouts, REQUEST_TIMEOUT, accept_status, build_client, send_http,
-    snippet,
+    AuthHeader, EndpointRegistry, HttpTimeouts, REQUEST_TIMEOUT, accept_status, build_client,
+    probe_endpoints, send_http,
 };
 use crate::provider::{GenerationRequest, GenerationResponse, ModelProvider};
 
@@ -81,7 +80,7 @@ impl ModelProvider for AnthropicProvider {
         let mut body = json!({
             "model": request.model,
             "max_tokens": request.max_output_tokens,
-            "temperature": request.temperature,
+            "temperature": request.temperature.clamp(0.0, 1.0),
             "messages": [
                 {"role": "user", "content": request.user_prompt},
             ],
@@ -98,7 +97,7 @@ impl ModelProvider for AnthropicProvider {
                 body["output_config"] = json!({
                     "format": {
                         "type": "json_schema",
-                        "schema": schema,
+                        "schema": sanitize_anthropic_schema(schema),
                     }
                 });
             }
@@ -130,43 +129,44 @@ impl ModelProvider for AnthropicProvider {
     }
 
     async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut failures = Vec::new();
-        let started = Instant::now();
-        for endpoint in self.registry.values() {
-            if !seen.insert(endpoint.base_url.as_str()) {
-                continue;
+        probe_endpoints(
+            &self.client,
+            &self.registry,
+            &[("anthropic-version", ANTHROPIC_VERSION)],
+            AuthHeader::XApiKey,
+            self.health_timeout,
+        )
+        .await
+    }
+}
+
+/// Strips JSON Schema validation keywords unsupported by Anthropic's native structured output API
+/// (numeric bounds and string/array length limits are still enforced locally by `review::read`).
+fn sanitize_anthropic_schema(value: &Value) -> Value {
+    const UNSUPPORTED: [&str; 9] = [
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+    ];
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if UNSUPPORTED.contains(&k.as_str()) {
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_anthropic_schema(v));
             }
-            match self
-                .send_request(
-                    &endpoint.base_url,
-                    endpoint.api_key.as_deref(),
-                    Method::GET,
-                    "/models",
-                    None,
-                    Some(self.health_timeout),
-                )
-                .await
-            {
-                Ok(reply) if (200..300).contains(&reply.status) => {}
-                Ok(reply) => failures.push(format!(
-                    "{}: HTTP {} {}",
-                    endpoint.base_url,
-                    reply.status,
-                    snippet(&String::from_utf8_lossy(&reply.body))
-                )),
-                Err(err) => failures.push(format!("{}: {err}", endpoint.base_url)),
-            }
+            Value::Object(out)
         }
-        Ok(ProviderHealth {
-            healthy: failures.is_empty(),
-            latency_ms: Some(started.elapsed().as_millis() as u64),
-            message: Some(if failures.is_empty() {
-                format!("{} endpoint(s) answered", seen.len())
-            } else {
-                failures.join("; ")
-            }),
-        })
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_anthropic_schema).collect()),
+        other => other.clone(),
     }
 }
 
@@ -306,5 +306,39 @@ mod tests {
             AnthropicProvider::from_models(&[oai]),
             Err(ProviderError::Unsupported(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn clamps_temperature_and_strips_unsupported_schema_keywords() {
+        let reply = r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#;
+        let (endpoint, seen) = serve_all(vec![ok_reply(reply, false)]).await;
+        let mut cfg = model("claude", "claude-sonnet-4-5", &endpoint);
+        cfg.capabilities.structured_output = true;
+        let provider = AnthropicProvider::from_models(&[cfg]).unwrap();
+
+        let mut req = test_request("claude-sonnet-4-5");
+        req.temperature = 1.8;
+        req.response_format = Some(json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "review",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "required": ["score"],
+                    "properties": {
+                        "score": { "type": "integer", "minimum": 0, "maximum": 10 }
+                    }
+                }
+            }
+        }));
+        provider.generate(req).await.unwrap();
+
+        let raw = &seen.await.unwrap()[0];
+        let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["temperature"], 1.0);
+        let schema_str = body["output_config"]["format"]["schema"].to_string();
+        assert!(!schema_str.contains("minimum"), "{schema_str}");
+        assert!(!schema_str.contains("maximum"), "{schema_str}");
     }
 }

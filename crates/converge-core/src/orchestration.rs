@@ -115,9 +115,6 @@ impl GenerationRound<'_> {
             };
             let model_id = model.id.clone();
             outstanding.insert(model_id.clone());
-            // §8.3: the permits are held until this request ends, so a round never has
-            // more of them in flight than the endpoint or the global cap allows.
-            let permits = limiter.acquire(&model.endpoint).await?;
             // §8.3: the request's row exists before it starts, so the round can mark
             // an aborted request `cancelled` without depending on the scheduler.
             request::prepare(
@@ -132,11 +129,18 @@ impl GenerationRound<'_> {
                 &request,
             )
             .await?;
+            let endpoint = model.endpoint.clone();
+            let limiter = Arc::clone(&limiter);
             let provider = Arc::clone(&provider);
             let pool = pool.clone();
             let (run_id, round) = (self.run_id, self.round);
             tasks.spawn(async move {
-                let _permits = permits;
+                // §8.3: the permits are held until this request ends, so a round never has
+                // more of them in flight than the endpoint or the global cap allows.
+                let _permits = match limiter.acquire(&endpoint).await {
+                    Ok(permits) => permits,
+                    Err(err) => return (model_id, Err(err)),
+                };
                 let record = request::Record {
                     run_id,
                     phase: LlmPhase::Generation,
@@ -197,7 +201,9 @@ impl GenerationRound<'_> {
                     }
                 }
                 cancelled = outstanding.into_iter().collect();
-                self.cancel_requests(pool, &cancelled).await?;
+                if !cancelled.is_empty() {
+                    self.cancel_requests(pool, &cancelled).await?;
+                }
                 break;
             }
         }
@@ -468,7 +474,7 @@ mod tests {
     /// §14.1 test 2: three models answer concurrently and the round records them.
     #[tokio::test]
     async fn test2_three_models_generate_concurrently_and_are_recorded() {
-        let latency = Duration::from_millis(50);
+        let latency = Duration::from_millis(120);
         let (_, typed) = provider(vec![
             ("Qwen2.5-3B", latency, Some(FinishReason::Stop)),
             ("Gemma-3-4B", latency, Some(FinishReason::Stop)),

@@ -107,12 +107,10 @@ pub(super) fn decide(
                 continue;
             }
             let reason = if needs_verify_repair(config, task, &active) {
-                if round >= budget.max_rounds {
-                    TerminationReason::MaxRoundsReached
-                } else if ledger.exhausted() || !ledger.can_request() {
+                if ledger.exhausted() || !ledger.can_request() {
                     TerminationReason::BudgetExhausted
                 } else {
-                    TerminationReason::Converged
+                    TerminationReason::MaxRoundsReached
                 }
             } else {
                 TerminationReason::Converged
@@ -134,7 +132,7 @@ pub(super) fn decide(
                     rater_agreement: state.rater,
                 },
                 &limits(config, &budget),
-                ledger.exhausted(),
+                round == last_round && ledger.exhausted(),
             )
         };
         if stopped.is_some() || round == last_round {
@@ -185,21 +183,23 @@ pub(super) fn decide(
                 band_val,
             )
         } else {
-            // §5: the critical-disagreement stop — no reviewer to add, and no revision left.
-            let revised = candidates.iter().any(|candidate| {
-                candidate.round == last_round && candidate.kind == CandidateKind::Revision
-            });
-            forced_band = revision::stop(
-                state.rater,
-                config.orchestration.critical_disagreement_below,
-                false,
-                revised,
-            )
-            .map(|stopped| {
-                termination = stopped.termination;
-                push(&mut flags, stopped.flag);
-                stopped.confidence_band
-            });
+            // §5: the critical-disagreement stop — no reviewer to add, and revision already spent.
+            if termination != TerminationReason::Converged {
+                let revised = candidates.iter().any(|candidate| {
+                    candidate.round == last_round && candidate.kind == CandidateKind::Revision
+                });
+                forced_band = revision::stop(
+                    state.rater,
+                    config.orchestration.critical_disagreement_below,
+                    false,
+                    !revised,
+                )
+                .map(|stopped| {
+                    termination = stopped.termination;
+                    push(&mut flags, stopped.flag);
+                    stopped.confidence_band
+                });
+            }
 
             // §4.7.1 then §4.7.2: an accepted synthesis is the final answer; otherwise the chain.
             let outcome = synthesis_outcome(config, task, &state, candidates, sessions, last_round);
@@ -428,17 +428,19 @@ pub(super) fn synthesis_pair_for<'a>(
 
 /// Optional Round-1 unanimous/high-agreement early convergence shared by `drive` and `replay`.
 pub(super) fn round1_early_converged(config: &Config, round: u8, state: &RoundState) -> bool {
+    if state.flags.contains(&Flag::InsufficientAgreementData) {
+        return false;
+    }
     let ranked = by_consensus(state);
-    let Some(first) = ranked.first() else {
+    let (Some(first), Some(second)) = (ranked.first(), ranked.get(1)) else {
         return false;
     };
-    let second_score = ranked.get(1).map_or(0.0, |ruled| ruled.consensus_score);
     convergence::early_stop_round1(
         round,
         state.rater,
         first.quality_score,
         config.consensus.minimum_quality_score,
-        first.consensus_score - second_score,
+        first.consensus_score - second.consensus_score,
         config.consensus.min_score_gap,
         config.consensus.early_stop_agreement,
     )
@@ -547,11 +549,22 @@ pub(super) fn round_state(
     task: &Task,
     models: &[ModelConfig],
     candidates: &[Candidate],
-    sessions: &[ReviewSession],
+    all_sessions: &[ReviewSession],
     round: u8,
     profiles: &BTreeMap<String, ModelProfile>,
 ) -> RoundState {
-    let sessions = round_sessions(sessions, round, candidates);
+    let sessions = round_sessions(all_sessions, round, candidates);
+    let active_ids: BTreeSet<Uuid> = candidates.iter().map(|candidate| candidate.id).collect();
+    let mut prior_scores: BTreeMap<(&str, Uuid), f64> = BTreeMap::new();
+    for session in all_sessions.iter().filter(|session| session.round == round) {
+        for evaluation in &session.evaluations {
+            if active_ids.contains(&evaluation.candidate_id) {
+                prior_scores
+                    .entry((session.reviewer_id.as_str(), evaluation.candidate_id))
+                    .or_insert(evaluation.weighted_score);
+            }
+        }
+    }
     let validators_enabled = validators_enabled(config);
     let mut flags = Vec::new();
     // §4.9 rule 3: a candidate too long for a data block is never shown to a reviewer.
@@ -675,22 +688,35 @@ pub(super) fn round_state(
     let mode = ranking::Mode::of(candidates.len());
     let mut ranks: BTreeMap<Uuid, Vec<(f64, f64)>> = BTreeMap::new();
     let mut scores: BTreeMap<Uuid, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut resolved_sessions: Vec<(&ReviewSession, BTreeMap<Uuid, f64>)> =
+        Vec::with_capacity(sessions.len());
     for session in &sessions {
-        let Some(weight) = panel_weights.weights.get(&session.reviewer_id) else {
-            continue;
-        };
-        let absolute: BTreeMap<Uuid, f64> = session
+        let mut absolute: BTreeMap<Uuid, f64> = session
             .evaluations
             .iter()
             .map(|evaluation| (evaluation.candidate_id, evaluation.weighted_score))
             .collect();
+        for cid in &session.visible_candidates {
+            absolute.entry(*cid).or_insert_with(|| {
+                prior_scores
+                    .get(&(session.reviewer_id.as_str(), *cid))
+                    .copied()
+                    .unwrap_or(0.0)
+            });
+        }
+        resolved_sessions.push((session, absolute));
+    }
+    for (session, absolute) in &resolved_sessions {
+        let Some(weight) = panel_weights.weights.get(&session.reviewer_id) else {
+            continue;
+        };
         let normalized = ranking::normalized(&session.ranking, mode, |id| {
             absolute.get(&id).copied().unwrap_or(0.0)
         });
         for (id, rank) in normalized {
             ranks.entry(id).or_default().push((rank, *weight));
         }
-        for (id, score) in absolute {
+        for (&id, &score) in absolute {
             scores.entry(id).or_default().push((score, *weight));
         }
     }
@@ -743,15 +769,11 @@ pub(super) fn round_state(
     );
 
     // §4.3.1/§4.3.2: the panel's and the answers' agreement over the same round.
-    let votes: Vec<agreement::ReviewVote> = sessions
-        .iter()
-        .map(|session| agreement::ReviewVote {
+    let votes: Vec<agreement::ReviewVote> = resolved_sessions
+        .into_iter()
+        .map(|(session, absolute)| agreement::ReviewVote {
             ranking: session.ranking.clone(),
-            scores: session
-                .evaluations
-                .iter()
-                .map(|evaluation| (evaluation.candidate_id, evaluation.weighted_score))
-                .collect(),
+            scores: absolute.into_iter().collect(),
         })
         .collect();
     let rater = agreement::rater_agreement(&votes, mode);

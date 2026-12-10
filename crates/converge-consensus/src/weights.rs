@@ -38,10 +38,14 @@ pub struct Panel {
 /// §4.2.3: the panel's `W_j` for `cap = family_weight_cap` (the cap is off when `None`).
 #[must_use]
 pub fn reviewer_weights(reviewers: &[Reviewer], cap: Option<f64>) -> Panel {
-    let quality = |reviewer: &Reviewer| reviewer.review_quality.unwrap_or(1.0);
+    let quality = |reviewer: &Reviewer| match reviewer.review_quality {
+        Some(q) if q.is_finite() && q >= 0.0 => q,
+        Some(_) => 0.0,
+        None => 1.0,
+    };
     let total: f64 = reviewers.iter().map(quality).sum();
-    if total <= 0.0 {
-        // Nothing to normalize: a panel of zero quality carries no weight.
+    if !total.is_finite() || total <= 0.0 {
+        // Nothing to normalize: a panel of zero or non-finite quality carries no weight.
         return Panel::default();
     }
     let mut weights: BTreeMap<&str, f64> = reviewers

@@ -86,6 +86,18 @@ impl Converge {
         Ok(cancelled)
     }
 
+    /// §11.5 replay without constructing a provider (needs no API keys).
+    pub async fn replay_at(config: Config, run_id: Uuid) -> Result<ConsensusResult, ConvergeError> {
+        let Some(path) = &config.general.database else {
+            return Err(ConvergeError::Storage(
+                "`replay` needs a database; without one there is no recorded run to replay"
+                    .to_string(),
+            ));
+        };
+        let pool = storage::open(path).await?;
+        replay::replay_pool(&pool, &ConservativeByteEstimator, run_id).await
+    }
+
     pub async fn from_config(config: Config) -> Result<Self, ConvergeError> {
         let engine = Engine::new(config).await?;
         Ok(Self {
@@ -187,10 +199,21 @@ impl Converge {
     /// against this engine's defaults ([`Self::default_strategy_for`],
     /// [`Self::default_consensus_for`]).
     pub fn load_task_file(&self, path: impl AsRef<Path>) -> Result<Task, ConvergeError> {
+        self.load_task_file_with_type(path, None)
+    }
+
+    /// Parses a TOML task file (§9) with an optional CLI `--task-type` override applied
+    /// *before* resolving omitted `strategy` and `consensus_mode` defaults.
+    pub fn load_task_file_with_type(
+        &self,
+        path: impl AsRef<Path>,
+        task_type: Option<TaskType>,
+    ) -> Result<Task, ConvergeError> {
         task_file::task_from_file_with_defaults(
             path,
-            |task_type| self.default_strategy_for(task_type),
-            |task_type| self.default_consensus_for(task_type),
+            task_type,
+            |resolved| self.default_strategy_for(resolved),
+            |resolved| self.default_consensus_for(resolved),
         )
     }
 
@@ -265,7 +288,8 @@ impl Converge {
             .collect()
     }
 
-    pub(crate) fn enabled_validators(&self) -> &[String] {
+    #[must_use]
+    pub fn enabled_validators(&self) -> &[String] {
         &self.engine.config.validators.enabled
     }
 
@@ -529,6 +553,7 @@ impl Engine {
                 run_id,
                 task: &task,
                 models,
+                profiles,
                 candidates: Vec::new(),
                 sessions: Vec::new(),
                 previous: None,
@@ -573,14 +598,25 @@ impl Engine {
             .await?
             .ok_or_else(|| ConvergeError::Storage(format!("task {} not found", summary.task_id)))?;
         let round = summary.current_round;
-        let (seed, temperature) = match storage::load_replay_inputs(&self.pool, run_id).await? {
-            Some(inputs) => match Config::parse(&inputs.config_snapshot) {
-                Ok(snapshot) => (snapshot.general.seed, snapshot.general.temperature),
-                Err(_) => (self.config.general.seed, self.config.general.temperature),
-            },
-            None => (self.config.general.seed, self.config.general.temperature),
+        let inputs = storage::load_replay_inputs(&self.pool, run_id).await?;
+        let (seed, temperature, profiles) = match inputs {
+            Some(inputs) => {
+                let (seed, temperature) = match Config::parse(&inputs.config_snapshot) {
+                    Ok(snapshot) => (snapshot.general.seed, snapshot.general.temperature),
+                    Err(_) => (self.config.general.seed, self.config.general.temperature),
+                };
+                let profiles = serde_json::from_str::<BTreeMap<String, ModelProfile>>(
+                    &inputs.profile_snapshot,
+                )
+                .unwrap_or_else(|_| self.profiles_snapshot());
+                (seed, temperature, profiles)
+            }
+            None => (
+                self.config.general.seed,
+                self.config.general.temperature,
+                self.profiles_snapshot(),
+            ),
         };
-        let profiles = self.profiles_snapshot();
         let models = self.grown_models(&task, run_id, seed, &profiles).await?;
         let rubric = Rubric::resolve(task.task_type, &self.config.consensus)?;
         // §7.7/§11.4: the resumed loop re-runs the round the checkpoint names, so anything a
@@ -600,7 +636,7 @@ impl Engine {
             round_state(
                 &self.config,
                 &task,
-                &models,
+                &self.config.models,
                 &before,
                 &sessions,
                 round - 1,
@@ -612,6 +648,7 @@ impl Engine {
                 run_id,
                 task: &task,
                 models,
+                profiles,
                 candidates,
                 sessions,
                 previous,

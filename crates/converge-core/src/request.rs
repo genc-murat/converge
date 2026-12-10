@@ -75,8 +75,8 @@ fn idempotency_key(run_id: Uuid, phase: LlmPhase, job: Job, round: u8, model_id:
 fn backoff(attempt: u32, err: &ProviderError) -> Duration {
     let wait = match err {
         ProviderError::RateLimited { retry_after_ms } => Duration::from_millis(*retry_after_ms),
-        // `attempt` is the retry being scheduled, so the first pause is the base.
-        _ => BACKOFF_BASE * 2u32.pow(attempt.saturating_sub(1)),
+        // `attempt` is the retry being scheduled (1-based), so the first pause is the base.
+        _ => BACKOFF_BASE.saturating_mul(1u32 << attempt.saturating_sub(1).min(10)),
     };
     wait.min(MAX_BACKOFF)
 }
@@ -171,7 +171,7 @@ pub(crate) async fn generate(
                     },
                 )
                 .await?;
-                tokio::time::sleep(backoff(next, &err)).await;
+                tokio::time::sleep(backoff(attempt, &err)).await;
                 attempt = next;
             }
             Err(err) => {

@@ -69,6 +69,13 @@ pub fn load(path: impl AsRef<Path>) -> Result<Vec<DatasetTask>, ConvergeError> {
                 index + 1
             ))
         })?;
+        if task.task_id.trim().is_empty() {
+            return Err(ConvergeError::Config(format!(
+                "dataset `{}` line {}: empty task_id",
+                path.display(),
+                index + 1
+            )));
+        }
         if task.prompt.trim().is_empty() {
             return Err(ConvergeError::Config(format!(
                 "dataset `{}` line {}: empty prompt",
@@ -76,6 +83,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<Vec<DatasetTask>, ConvergeError> {
                 index + 1
             )));
         }
+        let _ = task.to_task()?;
         if !seen.insert(task.task_id.clone()) {
             return Err(ConvergeError::Config(format!(
                 "dataset `{}` line {}: repeated task id `{}`",
@@ -277,7 +285,7 @@ impl DatasetRecord {
             output_tokens: 0,
             latency_ms,
             expected_output: task.expected_output.clone(),
-            expected_match: None,
+            expected_match: task.expected_output.as_ref().map(|_| false),
             confidence_signal: None,
             error: Some(err.to_string()),
         }
@@ -462,11 +470,34 @@ impl Converge {
             let arm_path = dir.join(format!("{}-runs.jsonl", arm.label()));
             let mut cached: HashMap<(u32, String), DatasetRecord> = HashMap::new();
             if options.resume && arm_path.exists() {
+                let mut ordered_cached: Vec<(u32, String)> = Vec::new();
                 for entry in load_jsonl::<ComparisonRecord>(&arm_path)? {
+                    let key = (entry.run_idx, entry.record.task_id.clone());
                     if entry.record.error.is_none() {
-                        cached.insert((entry.run_idx, entry.record.task_id.clone()), entry.record);
+                        if !cached.contains_key(&key) {
+                            ordered_cached.push(key.clone());
+                        }
+                        cached.insert(key, entry.record);
                     }
                 }
+                let mut rewritten = String::new();
+                for key in ordered_cached {
+                    if let Some(record) = cached.get(&key) {
+                        let entry = ComparisonRecord {
+                            arm,
+                            run_idx: key.0,
+                            record: record.clone(),
+                        };
+                        let line = serde_json::to_string(&entry).map_err(|err| {
+                            ConvergeError::Config(format!("record `{}`: {err}", key.1))
+                        })?;
+                        rewritten.push_str(&line);
+                        rewritten.push('\n');
+                    }
+                }
+                fs::write(&arm_path, rewritten).map_err(|err| {
+                    ConvergeError::Config(format!("output `{}`: {err}", dir.display()))
+                })?;
             } else {
                 fs::write(&arm_path, "").map_err(|err| {
                     ConvergeError::Config(format!("output `{}`: {err}", dir.display()))
@@ -499,7 +530,12 @@ impl Converge {
                             let latency_ms =
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                             if arm == ComparisonArm::MajorityVote {
-                                let candidates = self.run_candidates(result.run_id).await?;
+                                let candidates: Vec<_> = self
+                                    .run_candidates(result.run_id)
+                                    .await?
+                                    .into_iter()
+                                    .filter(|candidate| candidate.round == result.rounds)
+                                    .collect();
                                 let families = self.model_families();
                                 let validators = self.enabled_validators();
                                 if let Some((winner, _, _)) =

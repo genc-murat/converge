@@ -1,14 +1,14 @@
 //! Phase execution helpers for `Engine`: validation, peer review, revision, and synthesis.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use converge_models::{
     Candidate, CandidateKind, CheckStatus, ConsensusMode, ConvergeError, ExecutionBudget,
-    FinishReason, ModelConfig, ProviderError, ReviewSession, Strategy, Task, TokenUsage,
-    ValidationCheck, ValidationStatus,
+    FinishReason, ModelConfig, ModelProfile, ProviderError, ReviewSession, Strategy, Task,
+    TokenUsage, ValidationCheck, ValidationStatus,
 };
 use converge_providers::{GenerationRequest, ModelProvider};
 use sqlx::SqlitePool;
@@ -248,7 +248,9 @@ pub(super) struct SynthesisRound<'a> {
     pub(super) round: u8,
     pub(super) task: &'a Task,
     pub(super) models: &'a [ModelConfig],
+    pub(super) profiles: &'a BTreeMap<String, ModelProfile>,
     pub(super) budget: &'a ExecutionBudget,
+    pub(super) deadline: Instant,
     pub(super) seed: u64,
     pub(super) temperature: f32,
 }
@@ -466,7 +468,11 @@ impl Engine {
             policy,
             rubric: *round.rubric,
             keep: round.keep.cloned(),
-            job: Job::Round,
+            job: if round.keep.is_some() {
+                Job::Reeval
+            } else {
+                Job::Round
+            },
         }))
     }
 
@@ -520,6 +526,7 @@ impl Engine {
                 .collect(),
         );
         let mut jobs = Vec::new();
+        let mut queued: BTreeSet<String> = BTreeSet::new();
         for candidate in round.candidates {
             let assigned: Vec<String> = attempted
                 .iter()
@@ -535,7 +542,13 @@ impl Engine {
             if answered {
                 continue;
             }
-            let Ok(next) = pool.renew(&candidate.model_id, &assigned) else {
+            let mut blocked = assigned.clone();
+            for model_id in &queued {
+                if !blocked.contains(model_id) {
+                    blocked.push(model_id.clone());
+                }
+            }
+            let Ok(next) = pool.renew(&candidate.model_id, &blocked) else {
                 self.event(
                     round.run_id,
                     Some(round.round),
@@ -548,6 +561,7 @@ impl Engine {
             let Some(model) = enabled.iter().copied().find(|model| model.id == next) else {
                 continue;
             };
+            queued.insert(next.to_string());
             self.event(
                 round.run_id,
                 Some(round.round),
@@ -585,13 +599,17 @@ impl Engine {
         ));
         let mut tasks = JoinSet::new();
         for (position, job) in jobs.into_iter().enumerate() {
-            // §8.3: the endpoint's permit and the global one are held for the request.
-            let permits = limiter.acquire(&job.model.endpoint).await?;
+            let endpoint = job.model.endpoint.clone();
+            let limiter = Arc::clone(&limiter);
             let provider = Arc::clone(&self.provider);
             let pool = self.pool.clone();
             let sinks = Arc::clone(&self.event_sinks);
             tasks.spawn(async move {
-                let _permits = permits;
+                // §8.3: the endpoint's permit and the global one are held for the request.
+                let _permits = match limiter.acquire(&endpoint).await {
+                    Ok(permits) => permits,
+                    Err(err) => return (position, Err(err)),
+                };
                 let session =
                     reviewer_session(&pool, &sinks, &*provider, seed, temperature, job).await;
                 (position, session)
@@ -651,20 +669,23 @@ impl Engine {
             if !self.ledger(run_id, budget).await?.can_request() {
                 break;
             }
-            let mut feedback = review::Feedback::of(candidate, &borrowed);
-            feedback.rank_position = state
-                .ordered
-                .iter()
-                .position(|ruled| ruled.candidate.id == candidate.id)
-                .and_then(|position| u8::try_from(position).ok())
-                .unwrap_or(0);
+            let feedback = (!sessions.is_empty()).then(|| {
+                let mut fb = review::Feedback::of(candidate, &borrowed);
+                fb.rank_position = state
+                    .ordered
+                    .iter()
+                    .position(|ruled| ruled.candidate.id == candidate.id)
+                    .and_then(|position| u8::try_from(position).ok())
+                    .unwrap_or(0);
+                fb
+            });
             let request = GenerationRequest {
                 model: model.model_name.clone(),
                 system_prompt: review::revision_system_prompt().to_string(),
                 user_prompt: review::revision_user_prompt(
                     task,
                     &candidate.content,
-                    &feedback,
+                    feedback.as_ref(),
                     review::validation_feedback(candidate).as_deref(),
                 ),
                 temperature,
@@ -734,7 +755,9 @@ impl Engine {
             round,
             task,
             models,
+            profiles,
             budget,
+            deadline,
             seed,
             temperature,
         } = *round;
@@ -745,7 +768,6 @@ impl Engine {
         if active.len() < 2 || zero_review_active(&self.config, task, &active) {
             return Ok(());
         }
-        let profiles = self.profiles_snapshot();
         let state = round_state(
             &self.config,
             task,
@@ -753,7 +775,7 @@ impl Engine {
             &active,
             sessions,
             round,
-            &profiles,
+            profiles,
         );
         let Some((first, second)) = synthesis_pair_for(&state, &self.config.consensus) else {
             return Ok(());
@@ -783,9 +805,11 @@ impl Engine {
         let Some(synthesizer) = models.iter().find(|model| model.id == panel.synthesizer) else {
             return Ok(());
         };
+        self.stop_if_done(run_id, round, deadline).await?;
         let cost = 1 + u32::try_from(panel.reviewers.len()).unwrap_or(u32::MAX);
         // §7.2: synthesis spends from the same ceiling the run's own requests do.
-        if self.ledger(run_id, budget).await?.requests() + cost > budget.max_requests {
+        let ledger = self.ledger(run_id, budget).await?;
+        if ledger.exhausted() || ledger.requests() + cost > budget.max_requests {
             return Ok(());
         }
         let policy = Policy {

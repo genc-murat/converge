@@ -3,7 +3,6 @@
 //! Uses `POST {base_url}/models/{model}:generateContent` and `GET {base_url}/models`
 //! with the `x-goog-api-key` header (keeping API credentials out of URLs/snapshots).
 
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -12,8 +11,8 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::http::{
-    EndpointRegistry, HttpTimeouts, REQUEST_TIMEOUT, accept_status, build_client, send_http,
-    snippet,
+    AuthHeader, EndpointRegistry, HttpTimeouts, REQUEST_TIMEOUT, accept_status, build_client,
+    probe_endpoints, send_http,
 };
 use crate::provider::{GenerationRequest, GenerationResponse, ModelProvider};
 
@@ -68,11 +67,22 @@ impl GeminiProvider {
     }
 }
 
-fn generate_path(model: &str) -> String {
+fn generate_path(model: &str) -> Result<String, ProviderError> {
+    if model.trim().is_empty()
+        || model.contains(['?', '#'])
+        || model.contains("..")
+        || model
+            .chars()
+            .any(|ch| ch.is_ascii_whitespace() || ch.is_control())
+    {
+        return Err(ProviderError::InvalidResponse(format!(
+            "invalid Gemini model name `{model}`"
+        )));
+    }
     if model.starts_with("models/") {
-        format!("/{model}:generateContent")
+        Ok(format!("/{model}:generateContent"))
     } else {
-        format!("/models/{model}:generateContent")
+        Ok(format!("/models/{model}:generateContent"))
     }
 }
 
@@ -116,7 +126,7 @@ impl ModelProvider for GeminiProvider {
 
         let started = Instant::now();
         let payload = body.to_string();
-        let path = generate_path(&request.model);
+        let path = generate_path(&request.model)?;
         let text = self
             .send_request(
                 &endpoint.base_url,
@@ -141,43 +151,14 @@ impl ModelProvider for GeminiProvider {
     }
 
     async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut failures = Vec::new();
-        let started = Instant::now();
-        for endpoint in self.registry.values() {
-            if !seen.insert(endpoint.base_url.as_str()) {
-                continue;
-            }
-            match self
-                .send_request(
-                    &endpoint.base_url,
-                    endpoint.api_key.as_deref(),
-                    Method::GET,
-                    "/models",
-                    None,
-                    Some(self.health_timeout),
-                )
-                .await
-            {
-                Ok(reply) if (200..300).contains(&reply.status) => {}
-                Ok(reply) => failures.push(format!(
-                    "{}: HTTP {} {}",
-                    endpoint.base_url,
-                    reply.status,
-                    snippet(&String::from_utf8_lossy(&reply.body))
-                )),
-                Err(err) => failures.push(format!("{}: {err}", endpoint.base_url)),
-            }
-        }
-        Ok(ProviderHealth {
-            healthy: failures.is_empty(),
-            latency_ms: Some(started.elapsed().as_millis() as u64),
-            message: Some(if failures.is_empty() {
-                format!("{} endpoint(s) answered", seen.len())
-            } else {
-                failures.join("; ")
-            }),
-        })
+        probe_endpoints(
+            &self.client,
+            &self.registry,
+            &[],
+            AuthHeader::XGoogApiKey,
+            self.health_timeout,
+        )
+        .await
     }
 }
 
@@ -200,6 +181,9 @@ fn parse_generate_content(
     let mut text = String::new();
     let mut saw_text = false;
     for part in parts {
+        if part.get("thought").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         if let Some(chunk) = part.get("text").and_then(Value::as_str) {
             saw_text = true;
             text.push_str(chunk);
@@ -332,5 +316,30 @@ mod tests {
             GeminiProvider::from_models(&[oai]),
             Err(ProviderError::Unsupported(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn skips_thought_parts_and_rejects_malformed_model_names() {
+        let thinking_reply = r#"{"candidates":[{"content":{"parts":[{"text":"internal chain","thought":true},{"text":"final answer"}]},"finishReason":"STOP"}]}"#;
+        let (endpoint, _seen) =
+            serve_with_prefix("/v1beta", vec![ok_reply(thinking_reply, false)]).await;
+        let provider =
+            GeminiProvider::from_models(&[model("gem", "gemini-2.5-flash", &endpoint, false)])
+                .unwrap();
+
+        let res = provider
+            .generate(test_request("gemini-2.5-flash"))
+            .await
+            .unwrap();
+        assert_eq!(res.content, "final answer");
+
+        let bad =
+            GeminiProvider::from_models(&[model("gem", "gemini-2.5?key=x", &endpoint, false)])
+                .unwrap();
+        let err = bad
+            .generate(test_request("gemini-2.5?key=x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::InvalidResponse(_)), "{err}");
     }
 }

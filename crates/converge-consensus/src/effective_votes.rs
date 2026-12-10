@@ -68,11 +68,24 @@ pub fn n_eff(labels: &[ProxyLabel], min_shared_tasks: usize) -> Option<f64> {
     if n < 2 {
         return None;
     }
+
+    let models: Vec<&BTreeMap<Uuid, bool>> = by_model.values().collect();
+    let has_shared = (0..models.len()).any(|i| {
+        (i + 1..models.len()).any(|j| {
+            models[i]
+                .keys()
+                .filter(|task| models[j].contains_key(*task))
+                .count()
+                >= min_shared_tasks
+        })
+    });
+    if !has_shared {
+        return None;
+    }
     if labels.iter().all(|label| label.passed) || labels.iter().all(|label| !label.passed) {
         return Some(1.0);
     }
 
-    let models: Vec<&BTreeMap<Uuid, bool>> = by_model.values().collect();
     let mut correlations = Vec::new();
     for (position, left) in models.iter().enumerate() {
         for right in &models[position + 1..] {
@@ -103,7 +116,11 @@ pub fn n_eff(labels: &[ProxyLabel], min_shared_tasks: usize) -> Option<f64> {
 
     let rho = correlations.iter().sum::<f64>() / correlations.len() as f64;
     let count = n as f64;
-    let value = count / (1.0 + (count - 1.0) * rho);
+    let denom = 1.0 + (count - 1.0) * rho;
+    if denom <= 0.0 {
+        return Some(count);
+    }
+    let value = count / denom;
     Some(value.clamp(1.0, count))
 }
 

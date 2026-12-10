@@ -255,6 +255,9 @@ impl Config {
         if let Some(database) = config.general.database.take() {
             config.general.database = Some(expand_tilde(&database));
         }
+        if let Some(profile_file) = config.general.profile_file.take() {
+            config.general.profile_file = Some(expand_tilde(&profile_file));
+        }
         Ok(config)
     }
 
@@ -278,6 +281,7 @@ impl Config {
         self.check_topology(violations);
         self.check_budget(violations);
         self.check_ranges(violations);
+        self.check_validators(violations);
     }
 
     pub fn validate_for(&self, strategy: Strategy) -> Result<(), ConvergeError> {
@@ -302,14 +306,12 @@ impl Config {
         consensus_mode: ConsensusMode,
         budget: &ExecutionBudget,
     ) -> Result<(), ConvergeError> {
-        if consensus_mode != ConsensusMode::VerifyOnly {
-            return self.validate_for(strategy);
-        }
         let mut violations = Vec::new();
         self.check_common(&mut violations);
-        if strategy == Strategy::AllModels {
-            let enabled = self.enabled_models().count() as u64;
-            if u64::from(budget.max_requests) < enabled {
+        check_execution_budget(budget, &mut violations);
+        let enabled = self.enabled_models().count();
+        if consensus_mode == ConsensusMode::VerifyOnly {
+            if strategy == Strategy::AllModels && u64::from(budget.max_requests) < enabled as u64 {
                 push_rule(
                     &mut violations,
                     21,
@@ -318,6 +320,32 @@ impl Config {
                         budget.max_requests
                     ),
                 );
+            }
+        } else {
+            let initial_required =
+                request_floor(self.orchestration.initial_models, budget.max_rounds);
+            if u64::from(budget.max_requests) < initial_required {
+                push_rule(
+                    &mut violations,
+                    9,
+                    format!(
+                        "max_requests ({}) must be >= {initial_required} for initial_models = {}, max_rounds = {} (§3.6)",
+                        budget.max_requests, self.orchestration.initial_models, budget.max_rounds
+                    ),
+                );
+            }
+            if strategy == Strategy::AllModels {
+                let required = request_floor(enabled, budget.max_rounds);
+                if u64::from(budget.max_requests) < required {
+                    push_rule(
+                        &mut violations,
+                        21,
+                        format!(
+                            "strategy all_models needs max_requests >= {required} for {enabled} enabled models, got {}",
+                            budget.max_requests
+                        ),
+                    );
+                }
             }
         }
         if violations.is_empty() {
@@ -633,6 +661,73 @@ impl Config {
                     self.general.temperature
                 ),
             );
+        }
+        if self.network.max_retries > 20 {
+            push_rule(
+                violations,
+                15,
+                format!(
+                    "network.max_retries must be <= 20, got {}",
+                    self.network.max_retries
+                ),
+            );
+        }
+        for (name, value) in [
+            ("reviewer_add_below", self.orchestration.reviewer_add_below),
+            (
+                "critical_disagreement_below",
+                self.orchestration.critical_disagreement_below,
+            ),
+            (
+                "reviewer_add_confidence_below",
+                self.orchestration.reviewer_add_confidence_below,
+            ),
+            ("profile_prior", self.orchestration.profile_prior),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                push_rule(
+                    violations,
+                    12,
+                    format!("{name} must be within 0..=1, got {value}"),
+                );
+            }
+        }
+        if self.orchestration.minimum_model_diversity < 1 {
+            push_rule(violations, 6, "minimum_model_diversity must be >= 1");
+        }
+        if self.orchestration.max_reviewers < self.orchestration.minimum_reviewers {
+            push_rule(
+                violations,
+                6,
+                format!(
+                    "max_reviewers ({}) must be >= minimum_reviewers ({})",
+                    self.orchestration.max_reviewers, self.orchestration.minimum_reviewers
+                ),
+            );
+        }
+    }
+
+    fn check_validators(&self, violations: &mut Vec<String>) {
+        if self.validators.timeout_seconds < 1 {
+            push_rule(violations, 11, "validators.timeout_seconds must be >= 1");
+        }
+        if self.validators.enabled.iter().any(|name| name == "command")
+            && self
+                .validators
+                .command
+                .first()
+                .is_none_or(|arg| arg.trim().is_empty())
+        {
+            push_rule(
+                violations,
+                19,
+                "validators.command must provide a non-empty executable when `command` validator is enabled",
+            );
+        }
+        if let Some(ref image) = self.validators.command_image {
+            if let Err(err) = crate::validators::validate_command_image(image) {
+                push_rule(violations, 19, err);
+            }
         }
     }
 
