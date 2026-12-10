@@ -1,6 +1,10 @@
 # Sürüm notları
 
-## [Unreleased]
+## v0.3.0 — 2026-12-10
+
+`Cargo.toml` sürümü `0.3.0`; workspace crate'leri ve `bench/phase0` `publish = false` ile kalır (`git tag` / yayın adımı ayrı açık onay ister).
+
+### Ne getiriyor
 
 - **HTTP timeout aktarımı (`HttpTimeouts`)**: `OpenAiCompatibleProvider::from_models_with_timeouts` eklendi ve `Engine::new`, yapılandırılan `connect_timeout_seconds` değerini `reqwest` istemcisine geçirip istek timeout'unu `request::generate` katmanındaki çözülmüş bütçeye bırakacak şekilde bağlandı; `health_check` kendi timeout'unu korur.
 - **Paralel, tek derlemeli ve async doğrulama**: `CodeCompile` ve `CodeTest` süreçleri `tokio::process` (`run_with_timeout`) üzerinden asenkron koşar; `Engine::validate` adayları `JoinSet` + `Semaphore` (en fazla 4 eşzamanlı aday) ile doğrular; `code-compile` ve `code-test` birlikte etkin olduğunda `compile_and_test` tek derleme kullanır.
@@ -11,6 +15,8 @@
 
 - **Phase 0 (`P0-10`) 360 görevlik canlı ölçüm sonucu**: `datasets/phase0-code-360.jsonl` (50 küratörlü + 310 derleme-doğrulanmış MultiPL-E görevi) × 3 seed gerçek Ollama + Docker koşusu (4320 eşit-üretim + 2160 eşit-istek = 6480 satır) tamamlandı ve `invalid_reasons: []` ile bağlayıcı `gate.json` (`decision: remove_review_layer`, exit `10`) üretildi: çoklu-model kazancı `Δ_multi = +6.0 pp` (GA95 `[+2.8, +9.4]`, `p = 0.0004`, `p_mcnemar = 0.0079`), `n_eff = 1.6792` (`ρ̄ = 0.3933`), buna karşın doğrulamalı kodda hakem katmanı `Δ_review = 0.0 pp` (`panel-rank = 0.6000` vs `panel-verify-only = 0.6000`, %30 daha az istek ve ~2× daha düşük gecikme ile).
 - **`P0-10` hibrit yönlendirmesi (`default_consensus_for`)**: `Config::default_consensus_for` ve `Converge::default_consensus_for` / `Converge::load_task_file` eklendi; CLI (`converge run`) ve veri kümesi çalıştırıcısı (`run_dataset_with` / `run_dataset_resilient`) etkin doğrulayıcılı `TaskType::Code` görevlerini varsayılan olarak `ConsensusMode::VerifyOnly` yoluna yönlendirirken, doğrulanamayan görev türleri (`Generation`, `Analysis`, `Classification`) ile açık `--consensus` / task dosyası seçimleri `Hybrid` / `RankOnly` katmanını korur.
+- **Genel `command` ve `json-schema` doğrulayıcıları**: `ValidatorConfig.command` (`CommandValidator`, `"command"`: aday içeriğini `stdin` ve `CONVERGE_CANDIDATE_FILE` ile doğrudan alt sürece verir) ve sıfır bağımlılıklı `JsonSchemaValidator` (`"json-schema"`: `task.expected_output` veya sabit şemaya göre doğrular) built-in doğrulayıcı olarak `converge-core`'a eklendi.
+- **`VerifyOnly` onarım döngüsü (verify-and-repair)**: `VerifyOnly` kipinde etkin doğrulayıcılar varken turdaki tüm adaylar başarısız olursa ve `round < max_rounds` ise `Engine::drive` hakem turuna girmeden `VALIDATION_FEEDBACK` ile sonraki turda doğrudan `revise` onarımı çalıştırır; `decide` ve `replay` aynı sonlandırma kuralını (`Converged` / `MaxRoundsReached` / `BudgetExhausted`) uygular.
 
 ## v0.2.0 — 2026-12-07
 

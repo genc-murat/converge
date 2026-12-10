@@ -1,6 +1,6 @@
 # Mimari
 
-Bu belge `converge` v0.2.0'ın katmanlarını, bir run'ın akışını ve kayıt modelini
+Bu belge `converge` v0.3.0'ın katmanlarını, bir run'ın akışını ve kayıt modelini
 anlatır. Normatif kurallar [`DESIGN.md`](../DESIGN.md) §6–§13'tedir; burada yalnız kodun
 bugünkü yapısı özetlenir.
 
@@ -54,7 +54,7 @@ public API'dedir.
 | `concurrency` | Endpoint başına semaphore |
 | `request` | Tek mantıksal istek: retry, idempotency anahtarı, `llm_requests` satırı |
 | `storage` | SQLite açılışı, migration'lar, task/run/candidate/oturum deposu |
-| `validators` | `code-compile` doğrulayıcısı ve §4.6 doğrulama skoru |
+| `validators` | `code-compile`, `code-test`, `command` ve `json-schema` doğrulayıcıları ile §4.6 doğrulama skoru |
 | `data` | Güvenilmeyen veri bloğu: nonce, kaçışlama, `max_data_chars` |
 | `utility` | Seçim faydası `U` ve ε-greedy seçim |
 | `text` | Enum ↔ şemadaki `snake_case` ad |
@@ -76,7 +76,7 @@ run aç ─► tur döngüsü:
 durma ──► sentez (Hybrid, tam bir kez) ─► fallback ─► results + runs checkpoint
 ```
 
-- **Görev türüne göre varsayılan yönlendirme (`P0-10` hibrit kuralı):** Etkin doğrulayıcı tanımlıyken `TaskType::Code` görevleri `Config::default_consensus_for` üzerinden varsayılan olarak `VerifyOnly` kipinde çalışır (hakem/sentez maliyeti olmadan çoklu-model + doğrulayıcı seçimi); `Generation`, `Analysis` ve `Classification` görevleri `general.default_consensus` (`Hybrid`) değerini korur (`--consensus` veya task dosyası açıkça override edebilir).
+- **Görev türüne göre varsayılan yönlendirme (`P0-10` hibrit kuralı):** Etkin doğrulayıcı tanımlıyken `TaskType::Code` görevleri `Config::default_consensus_for` üzerinden varsayılan olarak `VerifyOnly` kipinde çalışır (hakem/sentez maliyeti olmadan çoklu-model + doğrulayıcı seçimi); tüm adaylar doğrulamadan kalırsa ve `round < max_rounds` ise sonraki turda `VALIDATION_FEEDBACK` ile doğrudan hakemsiz onarım (`revise`) çalıştırılır. `Generation`, `Analysis` ve `Classification` görevleri `general.default_consensus` (`Hybrid`) değerini korur (`--consensus` veya task dosyası açıkça override edebilir).
 
 - **Faz geçişlerinde durma:** `stop_if_done` sırayla iptal bayrağını (SIGINT), `runs.status =
   cancelled` satırını ve run deadline'ını okur. Bir faz başladıysa kesilmez; durma bir

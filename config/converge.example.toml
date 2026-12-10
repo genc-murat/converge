@@ -42,3 +42,9 @@ family = "phi"
 context_window = 32768
 enabled = true
 max_concurrency = 2
+
+# [validators]
+# enabled = ["code-compile", "code-test", "json-schema", "command"]
+# timeout_seconds = 30
+# sandbox = "container"
+# command = ["python3", "-m", "pytest", "-q"]   # yalnız "command" etkinse kullanılır

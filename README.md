@@ -9,18 +9,18 @@ Normatif tasarım [`DESIGN.md`](DESIGN.md) (v1.3.26), görev listesi [`TASKS.md`
 işletim adımları [`RUNBOOK.md`](RUNBOOK.md), profil tohumlama
 [`PROFILE-SEEDING.md`](PROFILE-SEEDING.md). Bu README yalnızca giriş ve kullanımdır.
 
-## Durum (v0.2.0)
+## Durum (v0.3.0)
 
 Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 
 | Alan | Durum |
 |---|---|
 | `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır (`--strategy`, `--consensus`, `--progress`, `--config` ile) |
-| Tur döngüsü: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, kalite kapısı, revision/re-eval, sentez, fallback | çalışır (etkin doğrulayıcılı `code` görevleri `P0-10` ölçümü gereği varsayılan olarak `verify_only` yoluna yönlenir; `--consensus hybrid` ile üzerine yazılabilir) |
+| Tur döngüsü: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, kalite kapısı, revision/re-eval, sentez, fallback | çalışır (etkin doğrulayıcılı `code` görevleri `P0-10` ölçümü gereği varsayılan olarak `verify_only` yoluna yönlenir; tüm adaylar kalırsa ve `max_rounds > 1` ise hakemsiz `VALIDATION_FEEDBACK` onarım turu koşar; `--consensus hybrid` ile üzerine yazılabilir) |
 | Public API | `execute`, `execute_with_options`, `execute_stream` (`RunStream` / `ProgressEvent`), `list_runs`, `register_validator`, `set_token_estimator`, `with_provider`, `compare_strategies`, `replay`, `resume`, `cancel` |
 | Kayıt: 8 modüler SQLite tablosu, WAL, checkpoint, `model_id` yönlendirmeli idempotency, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
 | Sağlayıcı | çalışma zamanında `openai-compatible` (`http://` ve `https://`, `reqwest` + `rustls`); `model_id` anahtarlamasıyla aynı upstream `model_name` birden fazla endpoint'te tanımlanabilir; config doğrulaması `"ollama"` adını da tanır (yerel Ollama modelleri `openai-compatible` `/v1` üzerinden bağlanır) |
-| Doğrulama | `Validator` trait'i (`register_validator`), built-in `code-compile` ve `code-test`, `sandbox = "none"` (host) veya `"container"` (Docker) |
+| Doğrulama | `Validator` trait'i (`register_validator`), built-in `code-compile`, `code-test`, `command` ve `json-schema`, `sandbox = "none"` (host) veya `"container"` (Docker) |
 | Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | tamamlandı (`P0-10` done): 360 `code` görevi × 3 seed canlı Ollama+Docker koşusu bağlayıcı `remove_review_layer` (exit 10; `Δ_multi = +6.0 pp`, `p = 0.0004`, `Δ_review = 0.0 pp`, `n_eff = 1.6792`) kararını üretti |
 
 Workspace 5 kütüphane/uygulama crate'inden oluşur: konsensüs algoritmaları `converge-consensus` crate'ine ayrılmıştır; orkestrasyon, değerlendirme, storage, bütçe (`TokenEstimator`) ve validator'lar `converge-core` altındadır.
