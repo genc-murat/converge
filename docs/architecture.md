@@ -1,6 +1,6 @@
 # Architecture
 
-This document summarizes the crate layers, run lifecycle, and persistence model of `converge` v0.5.0. Normative rules live in [`DESIGN.md`](../DESIGN.md) §6–§13; only the current implementation structure is outlined here.
+This document summarizes the crate layers, run lifecycle, and persistence model of `converge` v0.5.1. Normative rules live in [`DESIGN.md`](../DESIGN.md) §6–§13; only the current implementation structure is outlined here.
 
 ## 1. Layers
 

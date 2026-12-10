@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.5.1 — 2026-12-10
+
+`Cargo.toml` workspace version is `0.5.1`; this maintenance release hardens `converge init`, `converge models`, and `converge runs events` following a fresh-eyes review of `v0.5.0`.
+
+### Highlights
+
+- **`converge models --check` & dynamic table alignment**:
+  - Enabled models with missing/empty `api_key_env` variables now report `"missing <VAR>"` and exit `1` under `converge models --check` (matching `converge doctor`), instead of silently skipping with exit `0`.
+  - Enabled model endpoints are probed concurrently via `tokio::task::JoinSet` rather than sequentially.
+  - Table rendering computes dynamic column widths from headers and rows so long env var names (such as `ANTHROPIC_API_KEY (missing)`) and `[clamped]` context indicators remain aligned.
+- **`converge init` guards & hints**:
+  - Refuses directory targets with a clear `Config` error (exit `2`), even when `--force` is passed.
+  - Prints `converge --config <path> doctor --skip-network` in the next-step hint whenever `--output` specifies a non-default path.
+- **`converge runs events` empty-filter output**:
+  - Emits `no matching events` when `--kind` or `--round` filters match zero rows.
+
 ## v0.5.0 — 2026-12-10
 
 `Cargo.toml` workspace version is `0.5.0`; this minor feature release adds DESIGN §3.6 pre-request `context_window` clamping & overflow guards, CLI portfolio scaffolding and inspection commands (`init`, `models`, `runs events`), and full English localization (`migrations/20260101000000_init.sql` schema and `templates::VERSION = "1"` remain unchanged).
