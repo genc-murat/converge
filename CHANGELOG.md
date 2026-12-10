@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.5.0 — 2026-12-10
+
+`Cargo.toml` workspace version is `0.5.0`; this minor feature release adds DESIGN §3.6 pre-request `context_window` clamping & overflow guards, CLI portfolio scaffolding and inspection commands (`init`, `models`, `runs events`), and full English localization (`migrations/20260101000000_init.sql` schema and `templates::VERSION = "1"` remain unchanged).
+
+### Highlights
+
+- **Pre-request `context_window` clamping & overflow guards (DESIGN §3.6)**:
+  - `budget` & `request`: added `PROMPT_FRAMING_OVERHEAD` (16), `CONTEXT_SAFETY_MARGIN` (64), `MIN_OUTPUT_TOKENS` (256), `est_prompt`, `est_prompt_with`, `fit_context_window`, `fit_request_context`, and `request::apply_context_window`; `config` rejects `context_window == 0` under rule 2.
+  - Orchestration & phases: generation, review/judge, revision, and synthesis clamp `max_output_tokens` when `prompt_tokens + max_output_tokens > context_window`, or skip the provider call and `llm_requests` row before execution when headroom drops below `MIN_OUTPUT_TOKENS`, emitting `context_overflow` events (including live `RunStream` delivery for generation) and setting `Flag::ContextOverflow` identically in `drive` and `replay`. Total generation overflow fails cleanly with `ProviderError::ContextOverflow`.
+  - Storage & CLI: `storage::discard_round` clears `context_overflow` rows for the discarded round on resume; `converge doctor` adds a non-fatal `context_windows` warning when any enabled model has `context_window < budget.max_output_tokens`.
+- **CLI ergonomics (`converge init`, `converge models`, `converge runs events`)**:
+  - `converge init`: scaffolds validated `converge.toml` portfolios for `--preset local`, `mixed`, and `cloud` (refuses overwrite without `--force`).
+  - `converge models`: displays configured portfolio models, `api_key_env` readiness, and `[clamped]` `context_window` warnings (`--enabled-only`, `--json`, and optional `--check` live `/models` probing).
+  - `converge runs events <run-id>`: prints chronological `run_events` rows from SQLite (`--kind`, `--round`, `--json`) via `storage::load_event_log`.
+- **Full English localization**:
+  - Localized all CLI output, dataset/benchmark Markdown reports, `config/converge.example.toml`, scripts, `README.md`, `docs/`, `TASKS.md`, and `DESIGN.md` to English while keeping every DESIGN implementation-note symbol and frozen `phase0.gate.toml` hash intact.
+
 ## v0.4.1 — 2026-12-10
 
 `Cargo.toml` workspace version is `0.4.1`; this maintenance release resolves all security, decision/replay parity, provider routing, CLI/`doctor`, and CI/script findings from the post-`v0.4.0` full-codebase audit (`migrations/20260101000000_init.sql` schema and `templates::VERSION = "1"` remain unchanged).

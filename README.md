@@ -4,13 +4,13 @@ A multi-model consensus runner that sends a task to a portfolio of language mode
 
 The normative specification is [`DESIGN.md`](DESIGN.md) (v1.3.26); the implementation checklist is [`TASKS.md`](TASKS.md); the benchmark runbook is [`RUNBOOK.md`](RUNBOOK.md); the profile-seeding specification is [`PROFILE-SEEDING.md`](PROFILE-SEEDING.md). This README covers overview and usage only.
 
-## Status (v0.4.1)
+## Status (v0.5.0)
 
 Release notes: [CHANGELOG.md](CHANGELOG.md).
 
 | Area | Status |
 |---|---|
-| `run`, `replay`, `runs list/show/resume/cancel`, `validate`, `doctor` | Working (`--strategy`, `--consensus`, `--schema`, `--format`, `--progress`, `--config`; `replay` and `runs cancel/list/show` require no API keys) |
+| `init`, `models`, `run`, `replay`, `runs (list/show/events/resume/cancel)`, `validate`, `doctor` | Working (`init --preset local\|mixed\|cloud`, `models --check/--enabled-only`, `runs events --kind/--round`, `--strategy`, `--consensus`, `--schema`, `--format`, `--progress`, `--config`; `replay` and `runs` history require no API keys) |
 | Round loop: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, quality gate, revision/re-eval, synthesis, fallback | Working (`code` tasks with enabled validators default to `VerifyOnly`, validator-less `generation` tasks route to `SingleBest` via `default_strategy_for`, `analysis` and explicit selections run `Hybrid`/`Adaptive`; `synthesis_max_quality_gap` and `early_stop_agreement` are configurable; `Job::Reeval` preserves partial-revision fallback scores and matches `replay`) |
 | Public API | `execute`, `execute_with_options`, `execute_stream` (`RunStream` / `ProgressEvent`), `list_runs`, `register_validator`, `set_token_estimator`, `with_provider`, `compare_strategies`, `replay`, `replay_at`, `resume`, `cancel` |
 | Persistence: 8 modular SQLite tables, WAL, checkpoint, `model_id`-keyed idempotency, graceful shutdown (`Ctrl-C`), run timeout | Working |
@@ -45,11 +45,11 @@ target/release/converge --help
 
 ## Quick Start
 
-1. Copy the example portfolio and configure your endpoints. Sections are specified in full; any omitted section uses its defaults (§7.9/§10):
+1. Generate a starter portfolio with `converge init` or copy the example config, then adjust endpoints as needed. Sections are specified in full; any omitted section uses its defaults (§7.9/§10):
 
 ```bash
-cp config/converge.example.toml converge.toml
-# Edit endpoint, model, and family fields for your portfolio
+converge init --preset local
+# or: cp config/converge.example.toml converge.toml
 ```
 
 Each model carries its own `endpoint` and `family`; `id` is the portfolio key while `model` is the upstream wire name (`api_key_env` reads the secret from the environment when set). Configuration requires at least 3 enabled models (§10); `minimum_model_diversity` targets distinct families and records `reviewer_diversity_limited` when not met.
@@ -80,11 +80,14 @@ converge runs cancel <run-id>        # marks a run cancelled; running process ex
 
 | Command | Description |
 |---|---|
+| `converge init` | Generates a valid starter `converge.toml` (`--preset local\|mixed\|cloud`, `--output`, `--force`) |
+| `converge models` | Lists configured portfolio models, `api_key_env` status, and `context_window` margins (`--enabled-only`, `--json`, `--check`) |
 | `converge run --task T` / `--file F` | Runs one task through the portfolio; `--output`, `--format json\|text`, `--schema <JSON>`, `--task-type`, `--strategy`, `--consensus`, `--max-rounds`, `--progress` |
-| `converge doctor` | Checks config, `api_key_env` vars, endpoint health (`/models`), Docker/host sandbox, validator names, `command` executability (`+x`), `profile_file`, and database path (`--json`, `--skip-network`) |
+| `converge doctor` | Checks config, `api_key_env` vars, endpoint health (`/models`), Docker/host sandbox, validator names, `context_windows`, `command` executability (`+x`), `profile_file`, and database path (`--json`, `--skip-network`) |
 | `converge replay <run-id>` | Keyless (`replay_at`) decision verification; `--output` writes JSON to a file, `--diff` prints mismatching fields |
 | `converge runs list` | Recent runs (id, status, started_at, termination, truncated prompt) |
 | `converge runs show <run-id>` | Prints `run_id`, `status`, `current_round`, `termination`, task, and `result` as JSON (`null` when no result) |
+| `converge runs events <run-id>` | Prints recorded lifecycle events in chronological order (`--kind`, `--round`, `--json`) |
 | `converge runs resume <run-id>` | Continues an interrupted run from its checkpoint |
 | `converge runs cancel <run-id>` | Marks a run `cancelled` |
 | `converge validate [path]` | Validates config against §10 rules (default: `converge.toml`) |

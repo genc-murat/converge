@@ -278,7 +278,7 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "converge-bench-phase0"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "converge-cli"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "clap",
  "converge-bench-phase0",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "converge-consensus"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "converge-models",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "converge-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "converge-models"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "converge-providers"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "converge-models",
