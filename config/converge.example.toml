@@ -43,8 +43,37 @@ context_window = 32768
 enabled = true
 max_concurrency = 2
 
+# Karma bulut + yerel örnek modelleri (`provider = "anthropic"` / `"gemini"` için `allow_public_endpoints = true` gerekir):
+# [security]
+# allow_public_endpoints = true
+#
+# [[models]]
+# id = "claude"
+# provider = "anthropic"
+# endpoint = "https://api.anthropic.com/v1"
+# model = "claude-sonnet-4-5"
+# family = "anthropic"
+# context_window = 200000
+# enabled = true
+# api_key_env = "ANTHROPIC_API_KEY"
+#
+# [[models]]
+# id = "gemini"
+# provider = "gemini"
+# endpoint = "https://generativelanguage.googleapis.com/v1beta"
+# model = "gemini-2.5-flash"
+# family = "gemini"
+# context_window = 1000000
+# enabled = true
+# api_key_env = "GEMINI_API_KEY"
+
 # [validators]
 # enabled = ["code-compile", "code-test", "json-schema", "command"]
 # timeout_seconds = 30
 # sandbox = "container"
 # command = ["python3", "-m", "pytest", "-q"]   # yalnız "command" etkinse kullanılır
+# command_image = "python:3.12-slim"            # sandbox = "container" altında "command" imajı
+
+# İsteğe bağlı Hybrid maliyet/kalite ayarları ([consensus] bölümü bütün olarak verilmelidir):
+# synthesis_max_quality_gap = 1.5  # #1 aday #2'yi bu puandan fazla geçerse sentezi atla
+# early_stop_agreement = 0.85      # Tur 1'de rater_agreement >= 0.85 ise erken yakınsa

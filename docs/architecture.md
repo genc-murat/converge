@@ -1,6 +1,6 @@
 # Mimari
 
-Bu belge `converge` v0.3.0'ın katmanlarını, bir run'ın akışını ve kayıt modelini
+Bu belge `converge` v0.4.0'ın katmanlarını, bir run'ın akışını ve kayıt modelini
 anlatır. Normatif kurallar [`DESIGN.md`](../DESIGN.md) §6–§13'tedir; burada yalnız kodun
 bugünkü yapısı özetlenir.
 
@@ -14,7 +14,7 @@ converge-cli          komut ağacı, JSON raporları, canlı ilerleme (--progres
      │
 converge-core         public API + motor, tur döngüsü, karar/replay, modüler storage, validator'lar
      ├──────────► converge-consensus   saf konsensüs algoritmaları (ranking, ağırlık, gate, sentez, uyum)
-     ├──────────► converge-providers   openai-compatible istemci, mock provider, endpoint kuralları
+     ├──────────► converge-providers   openai-compatible / anthropic / gemini istemcileri, PortfolioProvider, mock provider, endpoint kuralları
      └──────────► converge-models      ortak veri modelleri, hata tipleri, exit kodları
 ```
 
@@ -76,7 +76,7 @@ run aç ─► tur döngüsü:
 durma ──► sentez (Hybrid, tam bir kez) ─► fallback ─► results + runs checkpoint
 ```
 
-- **Görev türüne göre varsayılan yönlendirme (`P0-10` hibrit kuralı):** Etkin doğrulayıcı tanımlıyken `TaskType::Code` görevleri `Config::default_consensus_for` üzerinden varsayılan olarak `VerifyOnly` kipinde çalışır (hakem/sentez maliyeti olmadan çoklu-model + doğrulayıcı seçimi); tüm adaylar doğrulamadan kalırsa ve `round < max_rounds` ise sonraki turda `VALIDATION_FEEDBACK` ile doğrudan hakemsiz onarım (`revise`) çalıştırılır. `Generation`, `Analysis` ve `Classification` görevleri `general.default_consensus` (`Hybrid`) değerini korur (`--consensus` veya task dosyası açıkça override edebilir).
+- **Görev türüne göre varsayılan yönlendirme (`P0-10` & non-verifiable ölçüm kuralı):** Etkin doğrulayıcı tanımlıyken `TaskType::Code` görevleri `Config::default_consensus_for` üzerinden varsayılan olarak `VerifyOnly` kipinde çalışır; tüm adaylar doğrulamadan kalırsa ve `round < max_rounds` ise sonraki turda `VALIDATION_FEEDBACK` ile doğrudan hakemsiz onarım (`revise`) çalıştırılır. Doğrulayıcısı olmayan `TaskType::Generation` görevleri ise `Config::default_strategy_for` üzerinden varsayılan `Adaptive` altında `Strategy::SingleBest` yoluna yönlenir; `Analysis` görevleri `Adaptive` + `Hybrid` kipini korur (`--strategy`, `--consensus` veya task dosyası açıkça override edebilir). `ConsensusConfig.synthesis_max_quality_gap` ile kararlı liderde gereksiz sentez atlanabilir, `early_stop_agreement` ile Tur 1 yüksek uyumda erken yakınsayabilir.
 
 - **Faz geçişlerinde durma:** `stop_if_done` sırayla iptal bayrağını (SIGINT), `runs.status =
   cancelled` satırını ve run deadline'ını okur. Bir faz başladıysa kesilmez; durma bir
@@ -123,18 +123,20 @@ dosya düzenlenir ve önceki veritabanları checksum uyuşmazlığıyla reddedil
 ## 6. Doğrulama (sandbox)
 
 `code-compile` derleme kanıtıdır, çalıştırma kanıtı değildir. `sandbox = "none"` doğrulayıcıyı
-host'ta koşar (geliştirme/test); `sandbox = "container"` Docker ile koşar: `--network none`,
-`--read-only` + `--tmpfs /tmp`, mount sahibi kullanıcı (`--user`), `--cpus 1 --memory 256m
---pids-limit 128`, digest'e pinli imaj, zaman aşımında konteyner silinir. `timeout_seconds`
+host'ta koşar (geliştirme/test); `sandbox = "container"` Docker ile `code-compile`, `code-test`
+ve `command` doğrulayıcılarını konteyner içinde çalıştırır (`command` için `[validators].command_image`
+belirlenebilir, aksi hâlde pinli Rust imajı ve `/work/candidate.txt` + `stdin` akışı kullanılır):
+`--network none`, `--read-only` + `--tmpfs /tmp`, mount sahibi kullanıcı (`--user`),
+`--cpus 1 --memory 256m --pids-limit 128`, zaman aşımında konteyner silinir. `timeout_seconds`
 her iki kipte de geçerlidir.
 
 ## 7. Gözlemlenebilirlik
 
-`RUST_LOG` ile filtrelenen JSON `tracing` çıktısı (`converge-cli`, `observability::init_tracing`), run
+`RUST_LOG` ile filtrelenen JSON `tracing` çıktısı (`converge-cli`, `observability::init_tracing`, stdout JSON çıktısını bozmamak için `stderr`'e yazar), run
 olayları `run_events` tablosunda (`run_id`, tur, tür, yük). §11.2'nin tam metrik seti
 `P6-05` ile yazılıyor: faz ve karar olayları, latency/token/agreement metrikleri payload'da; `reviewer_replaced`, `reviewer_pool_exhausted` ve `injection_detected` da yazılıyor (hakem yenileme/havuz tükenmesi ve `<<<` taklidi yollarında).
 
 ## 8. Sınırlar
 
-- `openai-compatible` sağlayıcı `reqwest` + `rustls` ile `http://` ve `https://` konuşur (bağlantı havuzu, OpenSSL yok).
+- `openai-compatible`, `anthropic` ve `gemini` sağlayıcıları `reqwest` + `rustls` ile `http://` ve `https://` konuşur (bağlantı havuzu, OpenSSL yok).
 - Tek süreç, tek SQLite dosyası; dağıtık koordinasyon ve semantik/embedding kümeleme v0.3+ kapsamındadır.

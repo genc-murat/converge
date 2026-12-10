@@ -1,5 +1,23 @@
 # Sürüm notları
 
+## v0.4.0 — 2026-12-10
+
+`Cargo.toml` sürümü `0.4.0`; çalışma alanı crate'leri `publish = false` ile kalır, ikili yayın artefaktları `.github/workflows/release.yml` ile üretilir.
+
+### Ne getiriyor
+
+- **Native Anthropic ve Gemini sağlayıcıları (`PortfolioProvider`)**: `ProviderType` içine `"anthropic"` (`AnthropicProvider`: `/messages` + `/models`, `anthropic-version: 2023-06-01`, `x-api-key`, `output_config.format`) ve `"gemini"` / `"google-gemini"` (`GeminiProvider`: `/models/{model}:generateContent` + `/models`, `x-goog-api-key`, `systemInstruction`, `generationConfig`) eklendi; ortak HTTP katmanı [http.rs](crates/converge-providers/src/http.rs) altında toplandı ve `Engine::new` artık `openai-compatible`, `anthropic` ve `gemini` modellerini tek portföyde yönlendiren `PortfolioProvider` kullanıyor.
+- **CLI ergonomisi ve `converge doctor`**:
+  - `converge doctor` (`--json`, `--skip-network`): config geçerliliği, `api_key_env` değişkenleri, canlı endpoint `/models` sağlığı, Docker/host sandbox, `command` yürütülebilirliği ve veritabanı yolunu tek komutta denetler.
+  - `converge run`: `--schema <PATH>` (JSON Schema dosyasını `expected_output` olarak geçirir) ve `--format json|text` eklendi; `observability::init_tracing` artık `stderr`'e yazarak `stdout` JSON çıktısını korur. `converge-cli` entegrasyon testi paketi eklendi.
+- **`CommandValidator` Docker sandbox ve canlı `VerifyOnly` onarım ölçümü**: `ValidatorConfig.command_image` ile `command` doğrulayıcısı `sandbox = "container"` altında ağsız, read-only kök, kullanıcı UID/GID ve CPU/RAM/PID limitli konteynerde `/work/candidate.txt` + `stdin` üzerinden çalışır. Yerel Ollama (`gemma2:9b` + `llama3.1:8b` + `mistral:7b`) + Docker (`code-compile`, `code-test`, `max_rounds = 2`) üzerinde 50 görevlik canlı ölçümde (`scripts/measure-verify-repair.sh`) Tur-1 başarısı **30/50 (%60.0)**, Tur-2 `VALIDATION_FEEDBACK` onarım kurtarması **9/20 (%45.0)** ve toplam başarı **39/50 (%78.0, +18.0 pp)** ölçüldü (`0` hata/timeout).
+- **Non-verifiable `Analysis`/`Generation` karşılaştırması ve `compare_strategies --resume`**: `compare_strategies` her kol için artımlı `<arm>-runs.jsonl` (`ComparisonRecord`) ve `--compare --resume` desteği kazandı. `datasets/phase0.jsonl` içinden 15 `analysis` + 15 `generation` görevi üzerinde `qwen2.5:14b-instruct` AB/BA konum-tarafsız kör hakemiyle yapılan canlı ölçümde (`scripts/measure-non-verifiable.sh`): `single_best` genel **8.600** (Generation **8.200**, 245 token/görev), `majority_vote` **8.200** (763 token), `adaptive_hybrid` **8.100** (Analysis'te `single_best`'e karşı **+13.3 pp** [4W/9T/2L] ve `majority_vote`'a karşı **+20.0 pp** net ikili galibiyet, ancak 9629 token ve %100 2-tur maliyeti) elde etti.
+- **Veriye dayalı `default_strategy_for` yönlendirmesi**: `Config::default_strategy_for` ve `Converge::default_strategy_for`, doğrulayıcısı olmayan `TaskType::Generation` görevlerini varsayılan `Adaptive` altında `Strategy::SingleBest` yoluna yönlendirir (biçim/uzunluk uyumu ve ~39× düşük maliyet); `Analysis`, doğrulamalı `Generation` ve açık `--strategy` / task dosyası seçimleri `Adaptive` / belirtilen stratejiyi korur.
+- **`Hybrid` kısıt koruyucu istemler, kararlı-lider sentez kapısı ve Tur-1 erken durma**:
+  - `synthesis_user_prompt` ve `revision_user_prompt` artık `CONSTRAINTS` bloğunu ve öngirişsiz/kısa çıktı kurallarını içerir (`templates::VERSION = "1"` replay uyumu korunur).
+  - `ConsensusConfig.synthesis_max_quality_gap` (lider #2'yi bu puandan fazla geçtiğinde sentezi atlar) ve `ConsensusConfig.early_stop_agreement` + `convergence::early_stop_round1` (Tur 1'de yüksek uyum + kalite + farkta erken yakınsama) eklendi; hem `drive` hem `replay` aynı kuralları uygular.
+- **GitHub Releases otomasyonu**: `.github/workflows/release.yml` eklendi (`v*` etiketlerinde `x86_64-linux` ve `aarch64-macos` tar.gz + `SHA256SUMS.txt` derleyip `CHANGELOG.md` notlarıyla yayınlar).
+
 ## v0.3.0 — 2026-12-10
 
 `Cargo.toml` sürümü `0.3.0`; workspace crate'leri ve `bench/phase0` `publish = false` ile kalır (`git tag` / yayın adımı ayrı açık onay ister).

@@ -9,18 +9,18 @@ Normatif tasarım [`DESIGN.md`](DESIGN.md) (v1.3.26), görev listesi [`TASKS.md`
 işletim adımları [`RUNBOOK.md`](RUNBOOK.md), profil tohumlama
 [`PROFILE-SEEDING.md`](PROFILE-SEEDING.md). Bu README yalnızca giriş ve kullanımdır.
 
-## Durum (v0.3.0)
+## Durum (v0.4.0)
 
 Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 
 | Alan | Durum |
 |---|---|
-| `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır (`--strategy`, `--consensus`, `--progress`, `--config` ile) |
-| Tur döngüsü: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, kalite kapısı, revision/re-eval, sentez, fallback | çalışır (etkin doğrulayıcılı `code` görevleri `P0-10` ölçümü gereği varsayılan olarak `verify_only` yoluna yönlenir; tüm adaylar kalırsa ve `max_rounds > 1` ise hakemsiz `VALIDATION_FEEDBACK` onarım turu koşar; `--consensus hybrid` ile üzerine yazılabilir) |
+| `run`, `replay`, `runs list/show/resume/cancel`, `validate`, `doctor` | çalışır (`--strategy`, `--consensus`, `--schema`, `--format`, `--progress`, `--config` ile) |
+| Tur döngüsü: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, kalite kapısı, revision/re-eval, sentez, fallback | çalışır (etkin doğrulayıcılı `code` görevleri `VerifyOnly`, doğrulayıcısız `generation` görevleri `default_strategy_for` ile `SingleBest`, `analysis` ve açık seçimler `Hybrid`/`Adaptive` koşar; `synthesis_max_quality_gap` ve `early_stop_agreement` yapılandırılabilir) |
 | Public API | `execute`, `execute_with_options`, `execute_stream` (`RunStream` / `ProgressEvent`), `list_runs`, `register_validator`, `set_token_estimator`, `with_provider`, `compare_strategies`, `replay`, `resume`, `cancel` |
 | Kayıt: 8 modüler SQLite tablosu, WAL, checkpoint, `model_id` yönlendirmeli idempotency, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
-| Sağlayıcı | çalışma zamanında `openai-compatible` (`http://` ve `https://`, `reqwest` + `rustls`); `model_id` anahtarlamasıyla aynı upstream `model_name` birden fazla endpoint'te tanımlanabilir; config doğrulaması `"ollama"` adını da tanır (yerel Ollama modelleri `openai-compatible` `/v1` üzerinden bağlanır) |
-| Doğrulama | `Validator` trait'i (`register_validator`), built-in `code-compile`, `code-test`, `command` ve `json-schema`, `sandbox = "none"` (host) veya `"container"` (Docker) |
+| Sağlayıcı | çalışma zamanında `openai-compatible`, native `anthropic` (`Messages API`) ve native `gemini` (`generateContent`) (`PortfolioProvider` üzerinden karma portföy yönlendirmesi; `http://` ve `https://`, `reqwest` + `rustls`); `model_id` anahtarlamasıyla aynı upstream `model_name` birden fazla endpoint'te tanımlanabilir |
+| Doğrulama | `Validator` trait'i (`register_validator`), built-in `code-compile`, `code-test`, `command` ve `json-schema`, `sandbox = "none"` (host) veya `"container"` (Docker; `command` için isteğe bağlı `command_image`) |
 | Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | tamamlandı (`P0-10` done): 360 `code` görevi × 3 seed canlı Ollama+Docker koşusu bağlayıcı `remove_review_layer` (exit 10; `Δ_multi = +6.0 pp`, `p = 0.0004`, `Δ_review = 0.0 pp`, `n_eff = 1.6792`) kararını üretti |
 
 Workspace 5 kütüphane/uygulama crate'inden oluşur: konsensüs algoritmaları `converge-consensus` crate'ine ayrılmıştır; orkestrasyon, değerlendirme, storage, bütçe (`TokenEstimator`) ve validator'lar `converge-core` altındadır.
@@ -29,7 +29,7 @@ Workspace 5 kütüphane/uygulama crate'inden oluşur: konsensüs algoritmaları 
 
 ```
 crates/converge-models/     Ortak veri modelleri, hata tipleri ve exit kodları
-crates/converge-providers/  openai-compatible istemci, mock provider, endpoint kuralları
+crates/converge-providers/  openai-compatible / anthropic / gemini istemcileri, PortfolioProvider, mock provider, endpoint kuralları
 crates/converge-consensus/  Saf konsensüs algoritmaları (ranking, ağırlık, gate, synthesis, agreement)
 crates/converge-core/       Public API, tur döngüsü, karar/replay, storage, TokenEstimator, Validator'lar
 crates/converge-cli/        `converge` binary'si (`--progress` akışı) ve JSON raporları
@@ -69,7 +69,8 @@ model ister (§10); `minimum_model_diversity` farklı `family` hedefidir ve sağ
 
 ```bash
 converge validate converge.toml
-converge run --task "Olay raporunu üç paragrafta özetle." --max-rounds 3
+converge doctor --skip-network
+converge run --task "Olay raporunu üç paragrafta özetle." --max-rounds 3 --format text
 ```
 
 `run` sonucu stdout'a JSON olarak yazar (`answer`, `final_candidate_id`,
@@ -95,7 +96,8 @@ edilir ve run `runs resume` ile sürdürülebilir.
 
 | Komut | Ne yapar |
 |---|---|
-| `converge run --task T` / `--file F` | Bir görevi portföyden geçirir; `--output`, `--task-type`, `--strategy`, `--consensus`, `--max-rounds`, `--progress` |
+| `converge run --task T` / `--file F` | Bir görevi portföyden geçirir; `--output`, `--format json\|text`, `--schema <JSON>`, `--task-type`, `--strategy`, `--consensus`, `--max-rounds`, `--progress` |
+| `converge doctor` | Config, `api_key_env` değişkenleri, endpoint sağlığı (`/models`), Docker/host sandbox, `command` yürütülebilirliği ve DB yolunu denetler (`--json`, `--skip-network`) |
 | `converge replay <run-id>` | `--output` sonucu dosyaya yazar, `--diff` kayıttan farklı alanları basar |
 | `converge runs list` | En yeni run'lar (id, status, başlangıç, termination, kırpılmış görev) |
 | `converge runs show <run-id>` | `run_id`, `status`, `current_round`, `termination`, görev ve `result` tek JSON nesnesinde (`result` yoksa `null`) |
