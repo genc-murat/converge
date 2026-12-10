@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.5.2 — 2026-12-10
+
+`Cargo.toml` workspace version is `0.5.2`; this release adds prebuilt Windows binaries and improves Windows path and CI compatibility alongside the `v0.5.0`/`v0.5.1` release pipeline fixes.
+
+### Highlights
+
+- **Cross-platform GitHub Releases (`x86_64-linux`, `aarch64-macos`, `x86_64-windows`)**:
+  - Updated macOS build runner from retired `macos-14` to `macos-15` and replaced Python 3.11-only `tomllib` in `Cargo.toml` version verification with a Python 3.8+-compatible stdlib parser.
+  - Added `windows-latest` (`x86_64-windows`) release build producing `converge-v*-x86_64-windows.zip` (containing `converge.exe`, `README.md`, `LICENSE`, and `config/converge.example.toml`) plus matching `.sha256` checksum.
+- **Windows path and executable lookup ergonomics**:
+  - `config`: `expand_tilde` falls back to `%USERPROFILE%` when `$HOME` is unset and expands `~\…` as well as `~/…`.
+  - `converge doctor`: `executable_exists` resolves `PATHEXT` extensions (e.g. `.exe`, `.cmd`, `.bat`) on Windows when checking `[validators].command` executables.
+
 ## v0.5.1 — 2026-12-10
 
 `Cargo.toml` workspace version is `0.5.1`; this maintenance release hardens `converge init`, `converge models`, and `converge runs events` following a fresh-eyes review of `v0.5.0`.

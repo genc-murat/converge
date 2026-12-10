@@ -4,7 +4,7 @@ A multi-model consensus runner that sends a task to a portfolio of language mode
 
 The normative specification is [`DESIGN.md`](DESIGN.md) (v1.3.26); the implementation checklist is [`TASKS.md`](TASKS.md); the benchmark runbook is [`RUNBOOK.md`](RUNBOOK.md); the profile-seeding specification is [`PROFILE-SEEDING.md`](PROFILE-SEEDING.md). This README covers overview and usage only.
 
-## Status (v0.5.1)
+## Status (v0.5.2)
 
 Release notes: [CHANGELOG.md](CHANGELOG.md).
 
