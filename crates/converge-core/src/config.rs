@@ -308,6 +308,19 @@ impl Config {
         }
     }
 
+    /// Effective default consensus mode for `task_type` (post-`P0-10` hybrid routing):
+    /// verifiable [`TaskType::Code`] tasks with at least one enabled validator skip peer
+    /// review and default to [`ConsensusMode::VerifyOnly`], while non-verifiable task types
+    /// keep `general.default_consensus`.
+    #[must_use]
+    pub fn default_consensus_for(&self, task_type: TaskType) -> ConsensusMode {
+        if task_type == TaskType::Code && !self.validators.enabled.is_empty() {
+            ConsensusMode::VerifyOnly
+        } else {
+            self.general.default_consensus
+        }
+    }
+
     /// Models that generate candidates (§10 rules 3–7 count these).
     pub fn enabled_models(&self) -> impl Iterator<Item = &ModelConfig> {
         self.models.iter().filter(|model| model.enabled)
@@ -1094,5 +1107,35 @@ enabled = true
             )
             .unwrap_err();
         assert!(err.to_string().contains("rule 11"), "{err}");
+    }
+
+    /// Post-`P0-10` hybrid routing: `Code` with enabled validators defaults to `VerifyOnly`,
+    /// while `Code` without validators and non-verifiable task types keep `general.default_consensus`.
+    #[test]
+    fn default_consensus_for_routes_verifiable_code_to_verify_only() {
+        let mut cfg = Config::parse(&example_config()).unwrap();
+        assert_eq!(cfg.general.default_consensus, ConsensusMode::Hybrid);
+        assert_eq!(
+            cfg.default_consensus_for(TaskType::Code),
+            ConsensusMode::VerifyOnly
+        );
+        assert_eq!(
+            cfg.default_consensus_for(TaskType::Generation),
+            ConsensusMode::Hybrid
+        );
+        assert_eq!(
+            cfg.default_consensus_for(TaskType::Analysis),
+            ConsensusMode::Hybrid
+        );
+        assert_eq!(
+            cfg.default_consensus_for(TaskType::Classification),
+            ConsensusMode::Hybrid
+        );
+
+        cfg.validators.enabled.clear();
+        assert_eq!(
+            cfg.default_consensus_for(TaskType::Code),
+            ConsensusMode::Hybrid
+        );
     }
 }

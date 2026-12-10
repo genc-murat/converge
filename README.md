@@ -15,8 +15,8 @@ Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 
 | Alan | Durum |
 |---|---|
-| `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır (`--strategy`, `--consensus`, `--progress` ile) |
-| Tur döngüsü: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, kalite kapısı, revision/re-eval, sentez, fallback | çalışır |
+| `run`, `replay`, `runs list/show/resume/cancel`, `validate` | çalışır (`--strategy`, `--consensus`, `--progress`, `--config` ile) |
+| Tur döngüsü: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, kalite kapısı, revision/re-eval, sentez, fallback | çalışır (etkin doğrulayıcılı `code` görevleri `P0-10` ölçümü gereği varsayılan olarak `verify_only` yoluna yönlenir; `--consensus hybrid` ile üzerine yazılabilir) |
 | Public API | `execute`, `execute_with_options`, `execute_stream` (`RunStream` / `ProgressEvent`), `list_runs`, `register_validator`, `set_token_estimator`, `with_provider`, `compare_strategies`, `replay`, `resume`, `cancel` |
 | Kayıt: 8 modüler SQLite tablosu, WAL, checkpoint, `model_id` yönlendirmeli idempotency, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
 | Sağlayıcı | çalışma zamanında `openai-compatible` (`http://` ve `https://`, `reqwest` + `rustls`); `model_id` anahtarlamasıyla aynı upstream `model_name` birden fazla endpoint'te tanımlanabilir; config doğrulaması `"ollama"` adını da tanır (yerel Ollama modelleri `openai-compatible` `/v1` üzerinden bağlanır) |

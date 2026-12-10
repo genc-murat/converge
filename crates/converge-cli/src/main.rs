@@ -19,7 +19,7 @@ use converge_bench_phase0::cli::BenchmarkArgs;
 use converge_core::models::{BudgetOverrides, ConvergeError, ExitCode as ConvergeExit, Task};
 use converge_core::{
     Config, Converge, ExecuteOptions, parse_consensus_mode, parse_strategy, parse_task_type,
-    storage, task_from_file,
+    storage,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -233,20 +233,26 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
     let mut task = match (&args.task, &args.file) {
         (Some(prompt), _) => {
             let mut task = Task::new(prompt.clone());
+            if let Some(name) = &args.task_type {
+                task.task_type = parse_task_type(name)?;
+            }
             task.strategy = converge.default_strategy();
-            task.consensus_mode = converge.default_consensus();
+            task.consensus_mode = converge.default_consensus_for(task.task_type);
             task
         }
-        (None, Some(path)) => task_from_file(path)?,
+        (None, Some(path)) => {
+            let mut task = converge.load_task_file(path)?;
+            if let Some(name) = &args.task_type {
+                task.task_type = parse_task_type(name)?;
+            }
+            task
+        }
         (None, None) => {
             return Err(ConvergeError::Config(
                 "one of --task or --file is required".to_string(),
             ));
         }
     };
-    if let Some(name) = &args.task_type {
-        task.task_type = parse_task_type(name)?;
-    }
     if let Some(name) = &args.strategy {
         task.strategy = parse_strategy(name)?;
     }

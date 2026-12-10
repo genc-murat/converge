@@ -2621,6 +2621,8 @@ Yani `min_effective_votes = 2.0`, 3 modelli bir portföyün G2'yi geçmesi için
 
 Karar uygulandığında changelog'a yeni bir sürüm olarak yazılır ve **`§19` ürün tanımı** güncellenir — "consensus" kelimesi ürün adından çıkar.
 
+**Hibrit uygulama (`P0-10` sonrası, 360 `code` görevi ölçümü):** `P0-10` canlı ölçümünde `code` ailesi için `Δ_multi = +6.0 pp` (`p = 0.0004`) ve `Δ_review = 0.0 pp` (`p = 1.0000`, `panel-rank` 0.6000 vs `panel-verify-only` 0.6000) çıktığı için doğrulamalı kod görevlerinde hakem katmanı varsayılan olarak atlanır: `Config::default_consensus_for` ve `Converge::default_consensus_for`, `TaskType::Code` + etkin doğrulayıcı (`validators.enabled` boş değil) durumunda varsayılan konsensüs kipini `ConsensusMode::VerifyOnly` olarak çözer (`--consensus hybrid` veya task dosyasındaki açık `consensus_mode` yine geçerlidir). Doğrulanamayan görev türleri (`Generation`, `Analysis`, `Classification`) ise `general.default_consensus` (`Hybrid`) ve hakem/sentez katmanını korur.
+
 #### 15.1.9 Komutlar (hangi metrik, hangi komut)
 
 | Adım | Komut | Çıktı |

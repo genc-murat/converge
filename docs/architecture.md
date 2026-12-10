@@ -70,11 +70,13 @@ run aç ─► tur döngüsü:
            1. stop_if_done      iptal / iptal edilmiş satır / run timeout
            2. generation        candidates, llm_requests
            3. doğrulama         candidates.validation
-           4. review            review_sessions, evaluations
+           4. review            review_sessions, evaluations (VerifyOnly / doğrulanmış tek-kod / SingleBest'te atlanır)
            5. karar             r̄, quality, agreement, revision/re-eval
            6. convergence       durma nedeni (yoksa sonraki tur)
 durma ──► sentez (Hybrid, tam bir kez) ─► fallback ─► results + runs checkpoint
 ```
+
+- **Görev türüne göre varsayılan yönlendirme (`P0-10` hibrit kuralı):** Etkin doğrulayıcı tanımlıyken `TaskType::Code` görevleri `Config::default_consensus_for` üzerinden varsayılan olarak `VerifyOnly` kipinde çalışır (hakem/sentez maliyeti olmadan çoklu-model + doğrulayıcı seçimi); `Generation`, `Analysis` ve `Classification` görevleri `general.default_consensus` (`Hybrid`) değerini korur (`--consensus` veya task dosyası açıkça override edebilir).
 
 - **Faz geçişlerinde durma:** `stop_if_done` sırayla iptal bayrağını (SIGINT), `runs.status =
   cancelled` satırını ve run deadline'ını okur. Bir faz başladıysa kesilmez; durma bir

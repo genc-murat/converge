@@ -167,6 +167,22 @@ impl Converge {
         self.engine.config.general.default_consensus
     }
 
+    /// Effective default consensus mode for `task_type`: verifiable [`TaskType::Code`] tasks
+    /// with enabled validators default to [`ConsensusMode::VerifyOnly`] (post-`P0-10`), while
+    /// non-verifiable task types keep `general.default_consensus`.
+    #[must_use]
+    pub fn default_consensus_for(&self, task_type: TaskType) -> ConsensusMode {
+        self.engine.config.default_consensus_for(task_type)
+    }
+
+    /// Parses a TOML task file (§9) and resolves omitted `strategy` / `consensus_mode` fields
+    /// against this engine's defaults ([`Self::default_strategy`], [`Self::default_consensus_for`]).
+    pub fn load_task_file(&self, path: impl AsRef<Path>) -> Result<Task, ConvergeError> {
+        task_file::task_from_file_with_defaults(path, self.default_strategy(), |task_type| {
+            self.default_consensus_for(task_type)
+        })
+    }
+
     #[must_use]
     pub fn default_seed(&self) -> u64 {
         self.engine.config.general.seed

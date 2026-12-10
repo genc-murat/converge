@@ -284,7 +284,8 @@ impl Converge {
     }
 
     /// Variant of [`Converge::run_dataset`] that applies optional `strategy` and `consensus`
-    /// overrides (defaulting to the engine config defaults when `None`).
+    /// overrides (defaulting to [`Converge::default_strategy`] and
+    /// [`Converge::default_consensus_for`] per task when `None`).
     pub async fn run_dataset_with(
         &self,
         tasks: &[DatasetTask],
@@ -293,12 +294,12 @@ impl Converge {
         consensus: Option<ConsensusMode>,
     ) -> Result<Vec<DatasetRecord>, ConvergeError> {
         let strategy = strategy.unwrap_or_else(|| self.default_strategy());
-        let consensus = consensus.unwrap_or_else(|| self.default_consensus());
         let mut records = Vec::new();
         for dataset_task in tasks.iter().take(limit.unwrap_or(tasks.len())) {
             let mut task = dataset_task.to_task()?;
             task.strategy = strategy;
-            task.consensus_mode = consensus;
+            task.consensus_mode =
+                consensus.unwrap_or_else(|| self.default_consensus_for(task.task_type));
             let started = Instant::now();
             let result = self.execute(task).await?;
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -327,9 +328,6 @@ impl Converge {
             .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
         let runs_path = dir.join("runs.jsonl");
         let strategy = options.strategy.unwrap_or_else(|| self.default_strategy());
-        let consensus = options
-            .consensus
-            .unwrap_or_else(|| self.default_consensus());
 
         let mut ordered_keys: Vec<String> = Vec::new();
         let mut existing: HashMap<String, DatasetRecord> = HashMap::new();
@@ -362,7 +360,9 @@ impl Converge {
             }
             let mut task = dataset_task.to_task()?;
             task.strategy = strategy;
-            task.consensus_mode = consensus;
+            task.consensus_mode = options
+                .consensus
+                .unwrap_or_else(|| self.default_consensus_for(task.task_type));
             let started = Instant::now();
             let record = match self.execute(task).await {
                 Ok(result) => {

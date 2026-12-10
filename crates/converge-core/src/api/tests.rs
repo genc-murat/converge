@@ -2798,3 +2798,157 @@ async fn p2_10_majority_vote_picks_cluster_and_counts_all_llm_request_tokens_and
     std::fs::remove_dir_all(&dir).unwrap();
     close_databases(&[&converge.engine.pool], &path).await;
 }
+
+struct HybridRoutingProvider;
+
+#[async_trait::async_trait]
+impl ModelProvider for HybridRoutingProvider {
+    async fn generate(
+        &self,
+        request: GenerationRequest,
+    ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+        let content = if request
+            .system_prompt
+            .starts_with("You are an anonymous reviewer")
+        {
+            let ids = candidate_ids(&request.user_prompt);
+            let groups: Vec<String> = ids
+                .iter()
+                .enumerate()
+                .map(|(index, id)| format!(r#"{{"rank":{index},"candidate_ids":["{id}"]}}"#))
+                .collect();
+            let scores: Vec<String> = ids
+                .iter()
+                .map(|id| {
+                    format!(
+                        r#"{{"candidate_id":"{id}","correctness":8,"completeness":8,
+                            "reasoning":8,"practicality":8}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"ranking":[{}],"scores":[{}],"confidence":0.9}}"#,
+                groups.join(","),
+                scores.join(",")
+            )
+        } else if request.user_prompt.contains("Implement Rust") {
+            if request.model.contains("Qwen") {
+                "pub fn ans() -> i32 { 7 }".to_string()
+            } else {
+                "pub fn ans() -> i32 { 3 + 4 }".to_string()
+            }
+        } else {
+            format!("prose summary from {}", request.model)
+        };
+        Ok(converge_providers::GenerationResponse {
+            content,
+            finish_reason: FinishReason::Stop,
+            input_tokens: Some(12),
+            output_tokens: Some(6),
+            latency_ms: 1,
+        })
+    }
+
+    async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+        Ok(ProviderHealth {
+            healthy: true,
+            latency_ms: Some(0),
+            message: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn p0_10_hybrid_routing_skips_review_for_verifiable_code_and_preserves_it_for_generation() {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec![crate::validators::CodeCompile::NAME.to_string()];
+    cfg.validators.sandbox = crate::config::SandboxMode::None;
+
+    let converge = Converge::with_provider(cfg, Arc::new(HybridRoutingProvider))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        converge.default_consensus_for(TaskType::Code),
+        ConsensusMode::VerifyOnly
+    );
+    assert_eq!(
+        converge.default_consensus_for(TaskType::Generation),
+        ConsensusMode::Hybrid
+    );
+
+    // Task file omits `consensus_mode`: `code` resolves to `VerifyOnly`, explicit `hybrid` stays `Hybrid`.
+    let code_file =
+        std::env::temp_dir().join(format!("converge-task-code-{}.toml", Uuid::new_v4()));
+    let explicit_file =
+        std::env::temp_dir().join(format!("converge-task-hybrid-{}.toml", Uuid::new_v4()));
+    std::fs::write(
+        &code_file,
+        "[task]\nprompt = \"Implement Rust\"\ntask_type = \"code\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &explicit_file,
+        "[task]\nprompt = \"Implement Rust\"\ntask_type = \"code\"\nconsensus_mode = \"hybrid\"\n",
+    )
+    .unwrap();
+    let loaded_code = converge.load_task_file(&code_file).unwrap();
+    let loaded_explicit = converge.load_task_file(&explicit_file).unwrap();
+    assert_eq!(loaded_code.consensus_mode, ConsensusMode::VerifyOnly);
+    assert_eq!(loaded_explicit.consensus_mode, ConsensusMode::Hybrid);
+    std::fs::remove_file(&code_file).unwrap();
+    std::fs::remove_file(&explicit_file).unwrap();
+
+    // Mixed dataset with `consensus: None`: `code` runs VerifyOnly (0 review sessions),
+    // `general` runs Hybrid (peer review sessions recorded), and replay matches both.
+    let tasks = vec![
+        crate::dataset::DatasetTask {
+            task_id: "c1".to_string(),
+            prompt: "Implement Rust".to_string(),
+            task_type: Some("code".to_string()),
+            expected_output: None,
+        },
+        crate::dataset::DatasetTask {
+            task_id: "g1".to_string(),
+            prompt: "Summarize incident".to_string(),
+            task_type: Some("general".to_string()),
+            expected_output: None,
+        },
+    ];
+    let records = converge
+        .run_dataset_with(&tasks, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 2);
+
+    let code_run_id = records[0].run_id;
+    let gen_run_id = records[1].run_id;
+    assert!(
+        storage::load_review_sessions(&converge.engine.pool, code_run_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "verifiable Code task should skip peer review by default"
+    );
+    assert!(
+        !storage::load_review_sessions(&converge.engine.pool, gen_run_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "Generation task should still run peer review"
+    );
+
+    let code_res = storage::load_result(&converge.engine.pool, code_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let gen_res = storage::load_result(&converge.engine.pool, gen_run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(converge.replay(code_run_id).await.unwrap(), code_res);
+    assert_eq!(converge.replay(gen_run_id).await.unwrap(), gen_res);
+
+    close_databases(&[&converge.engine.pool], &path).await;
+}
