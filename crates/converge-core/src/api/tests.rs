@@ -2952,3 +2952,201 @@ async fn p0_10_hybrid_routing_skips_review_for_verifiable_code_and_preserves_it_
 
     close_databases(&[&converge.engine.pool], &path).await;
 }
+
+struct VerifyRepairProvider {
+    repair_passes: bool,
+    seen_validation_feedback: Arc<Mutex<bool>>,
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for VerifyRepairProvider {
+    async fn generate(
+        &self,
+        request: GenerationRequest,
+    ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+        let is_revision = request
+            .system_prompt
+            .starts_with("You are revising your own previous answer");
+        let content = if is_revision {
+            if request.user_prompt.contains("VALIDATION_FEEDBACK:")
+                && request.user_prompt.contains("code-compile (failed)")
+            {
+                *self.seen_validation_feedback.lock().unwrap() = true;
+            }
+            if self.repair_passes && request.model.contains("Gemma") {
+                "pub fn repaired() -> i32 { 42 }".to_string()
+            } else {
+                "pub fn still_broken( {".to_string()
+            }
+        } else {
+            "pub fn broken_round1( {".to_string()
+        };
+        Ok(converge_providers::GenerationResponse {
+            content,
+            finish_reason: FinishReason::Stop,
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            latency_ms: 1,
+        })
+    }
+
+    async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+        Ok(ProviderHealth {
+            healthy: true,
+            latency_ms: Some(0),
+            message: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn verify_only_repairs_failed_candidates_with_validation_feedback_and_replays() {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec![crate::validators::CodeCompile::NAME.to_string()];
+    cfg.validators.sandbox = crate::config::SandboxMode::None;
+    cfg.budget.max_rounds = 2;
+
+    let seen_feedback = Arc::new(Mutex::new(false));
+    let converge = Converge::with_provider(
+        cfg,
+        Arc::new(VerifyRepairProvider {
+            repair_passes: true,
+            seen_validation_feedback: Arc::clone(&seen_feedback),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut task = Task::new("Return 42");
+    task.task_type = TaskType::Code;
+    task.consensus_mode = ConsensusMode::VerifyOnly;
+
+    let result = converge.execute(task).await.unwrap();
+    assert!(*seen_feedback.lock().unwrap());
+    assert_eq!(result.rounds, 2);
+    assert_eq!(result.termination, TerminationReason::Converged);
+    assert_eq!(result.validation.status, ValidationState::Passed);
+    assert_eq!(result.answer, "pub fn repaired() -> i32 { 42 }");
+    assert!(
+        storage::load_review_sessions(&converge.engine.pool, result.run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn verify_only_repair_stops_at_max_rounds_when_all_attempts_fail() {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec![crate::validators::CodeCompile::NAME.to_string()];
+    cfg.validators.sandbox = crate::config::SandboxMode::None;
+    cfg.budget.max_rounds = 2;
+
+    let seen_feedback = Arc::new(Mutex::new(false));
+    let converge = Converge::with_provider(
+        cfg,
+        Arc::new(VerifyRepairProvider {
+            repair_passes: false,
+            seen_validation_feedback: Arc::clone(&seen_feedback),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut task = Task::new("Return 42");
+    task.task_type = TaskType::Code;
+    task.consensus_mode = ConsensusMode::VerifyOnly;
+
+    let result = converge.execute(task).await.unwrap();
+    assert!(*seen_feedback.lock().unwrap());
+    assert_eq!(result.rounds, 2);
+    assert_eq!(result.termination, TerminationReason::MaxRoundsReached);
+    assert_eq!(result.validation.status, ValidationState::Failed);
+    assert_eq!(result.confidence_band, converge_models::ConfidenceBand::Low);
+    assert!(result.flags.contains(&Flag::ValidationFailed));
+    assert!(
+        storage::load_review_sessions(&converge.engine.pool, result.run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+struct JsonAndCommandProvider;
+
+#[async_trait::async_trait]
+impl ModelProvider for JsonAndCommandProvider {
+    async fn generate(
+        &self,
+        request: GenerationRequest,
+    ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+        let is_revision = request
+            .system_prompt
+            .starts_with("You are revising your own previous answer");
+        let content = if is_revision && request.model.contains("Qwen") {
+            r#"{"status":"ok","count":2}"#.to_string()
+        } else {
+            r#"{"status":"ok","count":"bad"}"#.to_string()
+        };
+        Ok(converge_providers::GenerationResponse {
+            content,
+            finish_reason: FinishReason::Stop,
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            latency_ms: 1,
+        })
+    }
+
+    async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+        Ok(ProviderHealth {
+            healthy: true,
+            latency_ms: Some(0),
+            message: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn json_schema_and_command_validators_work_with_verify_only_repair() {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec![
+        crate::validators::JsonSchemaValidator::NAME.to_string(),
+        crate::validators::CommandValidator::NAME.to_string(),
+    ];
+    cfg.validators.command = vec!["grep".into(), "-q".into(), r#""count":2"#.into()];
+    cfg.budget.max_rounds = 2;
+
+    let converge = Converge::with_provider(cfg, Arc::new(JsonAndCommandProvider))
+        .await
+        .unwrap();
+
+    let mut task = Task::new("Return status JSON");
+    task.task_type = TaskType::Generation;
+    task.consensus_mode = ConsensusMode::VerifyOnly;
+    task.expected_output = Some(
+        serde_json::json!({
+            "type": "object",
+            "required": ["status", "count"],
+            "properties": {
+                "status": { "type": "string" },
+                "count": { "type": "integer", "minimum": 1 }
+            }
+        })
+        .to_string(),
+    );
+
+    let result = converge.execute(task).await.unwrap();
+    assert_eq!(result.rounds, 2);
+    assert_eq!(result.termination, TerminationReason::Converged);
+    assert_eq!(result.validation.status, ValidationState::Passed);
+    assert_eq!(result.answer, r#"{"status":"ok","count":2}"#);
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}

@@ -5,14 +5,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use converge_models::{
-    Candidate, ConsensusResult, ConvergeError, ExecutionBudget, ModelConfig, ModelProfile,
-    QualityField, ReviewSession, RunState, RunStatus, Strategy, Task, TaskType, ValidationState,
+    Candidate, ConsensusMode, ConsensusResult, ConvergeError, ExecutionBudget, ModelConfig,
+    ModelProfile, QualityField, ReviewSession, RunState, RunStatus, Strategy, Task, TaskType,
+    ValidationState,
 };
 use uuid::Uuid;
 
 use super::Engine;
 use super::decide::{
-    RoundState, active_set, decide, limits, quality_gap, round_state, tokens, zero_review_active,
+    RoundState, active_set, decide, limits, needs_verify_repair, quality_gap, round_state, tokens,
+    validators_enabled, zero_review_active,
 };
 use super::phases::{ReviewRound, RevisionRound, SynthesisRound};
 use crate::rubric::Rubric;
@@ -97,12 +99,83 @@ impl Engine {
                 seed,
                 temperature,
             };
-            let mut active = self.run_generation_phase(ctx).await?;
-            self.stop_if_done(run_id, round, deadline).await?;
-
-            self.run_validation_phase(run_id, round, task, &mut active)
+            let mut active = if round > 1
+                && task.consensus_mode == ConsensusMode::VerifyOnly
+                && validators_enabled(&self.config)
+            {
+                let prev_active = active_set(&candidates, round - 1);
+                let prev_state = previous.as_ref().cloned().unwrap_or_else(|| {
+                    round_state(
+                        &self.config,
+                        task,
+                        &models,
+                        &prev_active,
+                        &sessions,
+                        round - 1,
+                        &profiles,
+                    )
+                });
+                let revisions = self
+                    .revise(&RevisionRound {
+                        run_id,
+                        round,
+                        task,
+                        active: &prev_active,
+                        sessions: &[],
+                        models: &models,
+                        state: &prev_state,
+                        budget: &budget,
+                        seed: seed.wrapping_add(u64::from(round - 1)),
+                        temperature,
+                    })
+                    .await?;
+                self.stop_if_done(run_id, round, deadline).await?;
+                if revisions.is_empty() {
+                    break;
+                }
+                self.event(
+                    run_id,
+                    Some(round),
+                    "revision_completed",
+                    serde_json::json!({ "revisions": revisions.len() }),
+                )
                 .await?;
-            candidates.extend(active.iter().cloned());
+                let invalid = revisions
+                    .iter()
+                    .filter(|candidate| {
+                        candidate
+                            .validation
+                            .as_ref()
+                            .is_some_and(|validation| validation.status == ValidationState::Failed)
+                    })
+                    .count();
+                self.event(
+                    run_id,
+                    Some(round),
+                    "validation_completed",
+                    serde_json::json!({ "candidates": revisions.len(), "failed": invalid }),
+                )
+                .await?;
+                if invalid > 0 {
+                    self.event(
+                        run_id,
+                        Some(round),
+                        "validation_failed",
+                        serde_json::json!({ "candidates": invalid }),
+                    )
+                    .await?;
+                }
+                candidates.extend(revisions.iter().cloned());
+                revisions
+            } else {
+                let mut generated = self.run_generation_phase(ctx).await?;
+                self.stop_if_done(run_id, round, deadline).await?;
+
+                self.run_validation_phase(run_id, round, task, &mut generated)
+                    .await?;
+                candidates.extend(generated.iter().cloned());
+                generated
+            };
 
             if zero_review_active(&self.config, task, &active) {
                 let state = round_state(
@@ -138,6 +211,11 @@ impl Engine {
                     &[],
                 )
                 .await?;
+                if needs_verify_repair(&self.config, task, &active) && round < budget.max_rounds {
+                    previous = Some(state);
+                    round += 1;
+                    continue;
+                }
                 break;
             }
 

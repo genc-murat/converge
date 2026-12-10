@@ -137,6 +137,9 @@ pub struct ValidatorConfig {
     pub enabled: Vec<String>,
     pub timeout_seconds: u64,
     pub sandbox: SandboxMode,
+    /// Command argv invoked by the built-in `command` validator (`["python3", "check.py"]`).
+    #[serde(default)]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +225,7 @@ impl Default for ValidatorConfig {
             enabled: vec!["code-compile".to_string()],
             timeout_seconds: 30,
             sandbox: SandboxMode::Container,
+            command: Vec::new(),
         }
     }
 }

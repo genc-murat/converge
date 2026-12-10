@@ -290,6 +290,17 @@ impl Engine {
                 validators::CodeTest::NAME if paired => plan.push(Slot::PairedTest),
                 validators::CodeCompile::NAME => plan.push(Slot::Single(Arc::new(compile))),
                 validators::CodeTest::NAME => plan.push(Slot::Single(Arc::new(test))),
+                validators::CommandValidator::NAME => {
+                    plan.push(Slot::Single(Arc::new(validators::CommandValidator::new(
+                        self.config.validators.command.clone(),
+                        timeout,
+                    ))));
+                }
+                validators::JsonSchemaValidator::NAME => {
+                    plan.push(Slot::Single(Arc::new(
+                        validators::JsonSchemaValidator::new(),
+                    )));
+                }
                 _ => {
                     tracing::warn!(validator = %name, "enabled validator is not registered; skipping");
                 }

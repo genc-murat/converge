@@ -37,7 +37,9 @@ pub use converge_models as models;
 pub use converge_providers as providers;
 pub use rubric::Rubric;
 pub use storage::RunSummary;
-pub use validators::{CodeCompile, CodeTest, Validator, compile_and_test};
+pub use validators::{
+    CodeCompile, CodeTest, CommandValidator, JsonSchemaValidator, Validator, compile_and_test,
+};
 
 /// Replay prerequisite: same code version as the recorded run (§7.7, §11.5 rule 4).
 pub const CODE_VERSION: &str = env!("CARGO_PKG_VERSION");

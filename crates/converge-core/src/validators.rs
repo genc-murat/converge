@@ -17,6 +17,7 @@
 //! [`assess`] is the other half: `V = P/(P+F+E)` over the final candidate's checks, with
 //! `Skipped` outside the denominator and `Error` counted as a failure (§4.6).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -24,7 +25,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use converge_models::{Candidate, CheckStatus, Task, TaskType, ValidationCheck, ValidationState};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -534,13 +536,22 @@ async fn read_capped<R: AsyncRead + Unpin>(stream: Option<R>) -> Vec<u8> {
 
 /// §7.8: `timeout_seconds` bounds the child process; a timeout kills it — and the
 /// container, which outlives the client that started it — and reports it unfinished.
-async fn run_with_timeout(
+async fn run_with_timeout(command: Command, timeout: Duration, container: Option<&str>) -> Outcome {
+    run_with_timeout_and_input(command, None, timeout, container).await
+}
+
+async fn run_with_timeout_and_input(
     mut command: Command,
+    stdin_bytes: Option<&[u8]>,
     timeout: Duration,
     container: Option<&str>,
 ) -> Outcome {
+    if stdin_bytes.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
     command
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -548,9 +559,14 @@ async fn run_with_timeout(
         Ok(child) => child,
         Err(err) => return Outcome::Unfinished(format!("could not start: {err}")),
     };
+    let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let finished = tokio::time::timeout(timeout, async {
+        if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin.take()) {
+            let _ = pipe.write_all(bytes).await;
+            drop(pipe);
+        }
         tokio::join!(read_capped(stdout), read_capped(stderr), child.wait())
     })
     .await;
@@ -575,6 +591,468 @@ async fn run_with_timeout(
                     .await;
             }
             Outcome::Unfinished(format!("timed out after {}s", timeout.as_secs()))
+        }
+    }
+}
+
+/// Built-in `command` validator: runs an external executable (`[validators].command`)
+/// directly (never via shell) with the candidate materialized to `CONVERGE_CANDIDATE_FILE`
+/// and piped to `stdin`. Exit 0 → `Passed`, non-zero → `Failed`, spawn/timeout → `Error`.
+#[derive(Debug, Clone)]
+pub struct CommandValidator {
+    pub command: Vec<String>,
+    pub timeout: Duration,
+}
+
+impl CommandValidator {
+    pub const NAME: &'static str = "command";
+
+    #[must_use]
+    pub fn new(command: Vec<String>, timeout: Duration) -> Self {
+        Self { command, timeout }
+    }
+
+    pub async fn check(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
+        let Some((program, args)) = self.command.split_first() else {
+            return check(
+                Self::NAME,
+                CheckStatus::Error,
+                "command validator requires non-empty [validators].command",
+            );
+        };
+        if program.trim().is_empty() {
+            return check(
+                Self::NAME,
+                CheckStatus::Error,
+                "command validator requires non-empty [validators].command[0]",
+            );
+        }
+        let payload = if task.task_type == TaskType::Code {
+            extract_code(&candidate.content)
+        } else {
+            candidate.content.as_str()
+        };
+        let file_path = std::env::temp_dir().join(format!("converge-cmd-{}.txt", Uuid::new_v4()));
+        if let Err(err) = fs::write(&file_path, payload) {
+            return check(
+                Self::NAME,
+                CheckStatus::Error,
+                &format!("failed to materialize candidate file: {err}"),
+            );
+        }
+
+        let task_type_name = match task.task_type {
+            TaskType::Code => "code",
+            TaskType::Generation => "generation",
+            TaskType::Analysis => "analysis",
+            TaskType::Classification => "classification",
+            TaskType::Reasoning => "reasoning",
+            TaskType::General => "general",
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .env("CONVERGE_CANDIDATE_FILE", &file_path)
+            .env("CONVERGE_TASK_TYPE", task_type_name);
+        let outcome =
+            run_with_timeout_and_input(cmd, Some(payload.as_bytes()), self.timeout, None).await;
+        let _ = fs::remove_file(&file_path);
+
+        match outcome {
+            Outcome::Exited { success: true, .. } => {
+                check(Self::NAME, CheckStatus::Passed, "command exited 0")
+            }
+            Outcome::Exited {
+                success: false,
+                output,
+            } => {
+                let trimmed = output.trim();
+                let excerpt = (!trimmed.is_empty()).then(|| clip(trimmed, MAX_DETAIL_BYTES));
+                check(
+                    Self::NAME,
+                    CheckStatus::Failed,
+                    &with_excerpt("command exited non-zero", excerpt),
+                )
+            }
+            Outcome::Unfinished(reason) => check(
+                Self::NAME,
+                CheckStatus::Error,
+                &format!("command did not finish: {reason}"),
+            ),
+        }
+    }
+}
+
+#[async_trait]
+impl Validator for CommandValidator {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    async fn validate(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
+        self.check(candidate, task).await
+    }
+}
+
+/// Built-in `json-schema` validator: validates JSON candidate output (raw or fenced)
+/// against a fixed schema or a JSON Schema object in `task.expected_output`.
+#[derive(Debug, Clone, Default)]
+pub struct JsonSchemaValidator {
+    pub schema: Option<Value>,
+}
+
+const SCHEMA_KEYWORDS: [&str; 17] = [
+    "$schema",
+    "type",
+    "properties",
+    "required",
+    "items",
+    "enum",
+    "const",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+];
+
+impl JsonSchemaValidator {
+    pub const NAME: &'static str = "json-schema";
+
+    #[must_use]
+    pub fn new() -> Self {
+        Self { schema: None }
+    }
+
+    #[must_use]
+    pub fn with_schema(schema: Value) -> Self {
+        Self {
+            schema: Some(schema),
+        }
+    }
+
+    #[must_use]
+    pub fn check(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
+        let owned_schema;
+        let schema = if let Some(schema) = &self.schema {
+            schema
+        } else {
+            let Some(raw) = task.expected_output.as_deref() else {
+                return check(
+                    Self::NAME,
+                    CheckStatus::Skipped,
+                    "no JSON schema in task.expected_output",
+                );
+            };
+            let parsed: Value = match serde_json::from_str(extract_json_slice(raw)) {
+                Ok(value) => value,
+                Err(_) => {
+                    return check(
+                        Self::NAME,
+                        CheckStatus::Skipped,
+                        "task.expected_output is not a JSON schema",
+                    );
+                }
+            };
+            let is_schema = parsed.as_object().is_some_and(|obj| {
+                SCHEMA_KEYWORDS.iter().any(|kw| obj.contains_key(*kw))
+                    || obj.contains_key("additionalProperties")
+            });
+            if !is_schema {
+                return check(
+                    Self::NAME,
+                    CheckStatus::Skipped,
+                    "task.expected_output has no JSON Schema keywords",
+                );
+            }
+            owned_schema = parsed;
+            &owned_schema
+        };
+
+        let candidate_json: Value = match parse_candidate_json(&candidate.content) {
+            Ok(value) => value,
+            Err(err) => {
+                return check(
+                    Self::NAME,
+                    CheckStatus::Failed,
+                    &format!("invalid JSON: {err}"),
+                );
+            }
+        };
+
+        let mut errors = Vec::new();
+        validate_json_value(&candidate_json, schema, "$", &mut errors);
+        if errors.is_empty() {
+            check(Self::NAME, CheckStatus::Passed, "matches JSON schema")
+        } else {
+            let shown = errors.into_iter().take(5).collect::<Vec<_>>().join("; ");
+            check(
+                Self::NAME,
+                CheckStatus::Failed,
+                &clip(
+                    &format!("schema validation failed: {shown}"),
+                    MAX_DETAIL_BYTES,
+                ),
+            )
+        }
+    }
+}
+
+#[async_trait]
+impl Validator for JsonSchemaValidator {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    async fn validate(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
+        self.check(candidate, task)
+    }
+}
+
+fn extract_json_slice(content: &str) -> &str {
+    let blocks = fenced_blocks(content);
+    let json_blocks: Vec<&Fence<'_>> = blocks
+        .iter()
+        .filter(|fence| {
+            fence
+                .lang
+                .split([' ', ','])
+                .next()
+                .unwrap_or("")
+                .eq_ignore_ascii_case("json")
+        })
+        .collect();
+    if let Some(best) = json_blocks
+        .iter()
+        .rev()
+        .max_by_key(|fence| fence.body.trim().len())
+    {
+        return best.body.trim();
+    }
+    let untagged: Vec<&Fence<'_>> = blocks
+        .iter()
+        .filter(|fence| fence.lang.is_empty())
+        .collect();
+    if let Some(best) = untagged
+        .iter()
+        .rev()
+        .max_by_key(|fence| fence.body.trim().len())
+    {
+        return best.body.trim();
+    }
+    content.trim()
+}
+
+fn parse_candidate_json(content: &str) -> Result<Value, serde_json::Error> {
+    let trimmed = content.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(value);
+    }
+    let extracted = extract_json_slice(content);
+    serde_json::from_str::<Value>(extracted)
+}
+
+fn json_type_matches(value: &Value, expected: &str) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        "number" => value.is_number(),
+        "integer" => {
+            value.as_i64().is_some()
+                || value.as_u64().is_some()
+                || value
+                    .as_f64()
+                    .is_some_and(|n| n.is_finite() && n.fract() == 0.0)
+        }
+        _ => true,
+    }
+}
+
+fn validate_json_value(value: &Value, schema: &Value, path: &str, errors: &mut Vec<String>) {
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+
+    if let Some(expected_type) = obj.get("type") {
+        let matched = match expected_type {
+            Value::String(kind) => json_type_matches(value, kind),
+            Value::Array(kinds) => kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|kind| json_type_matches(value, kind)),
+            _ => true,
+        };
+        if !matched {
+            errors.push(format!("{path}: expected type {expected_type}"));
+            return;
+        }
+    }
+
+    if let Some(constant) = obj.get("const") {
+        if value != constant {
+            errors.push(format!("{path}: expected constant {constant}"));
+        }
+    }
+
+    if let Some(Value::Array(variants)) = obj.get("enum") {
+        if !variants.iter().any(|variant| variant == value) {
+            errors.push(format!("{path}: value is not one of enum variants"));
+        }
+    }
+
+    if let Some(s) = value.as_str() {
+        let len = s.chars().count() as u64;
+        if let Some(min) = obj.get("minLength").and_then(Value::as_u64) {
+            if len < min {
+                errors.push(format!("{path}: string length {len} < minLength {min}"));
+            }
+        }
+        if let Some(max) = obj.get("maxLength").and_then(Value::as_u64) {
+            if len > max {
+                errors.push(format!("{path}: string length {len} > maxLength {max}"));
+            }
+        }
+    }
+
+    if let Some(num) = value.as_f64() {
+        if let Some(min) = obj.get("minimum").and_then(Value::as_f64) {
+            if num < min {
+                errors.push(format!("{path}: {num} < minimum {min}"));
+            }
+        }
+        if let Some(max) = obj.get("maximum").and_then(Value::as_f64) {
+            if num > max {
+                errors.push(format!("{path}: {num} > maximum {max}"));
+            }
+        }
+        if let Some(min) = obj.get("exclusiveMinimum").and_then(Value::as_f64) {
+            if num <= min {
+                errors.push(format!("{path}: {num} <= exclusiveMinimum {min}"));
+            }
+        }
+        if let Some(max) = obj.get("exclusiveMaximum").and_then(Value::as_f64) {
+            if num >= max {
+                errors.push(format!("{path}: {num} >= exclusiveMaximum {max}"));
+            }
+        }
+    }
+
+    if let Some(map) = value.as_object() {
+        if let Some(Value::Array(required)) = obj.get("required") {
+            for key in required.iter().filter_map(Value::as_str) {
+                if !map.contains_key(key) {
+                    errors.push(format!("{path}: missing required property `{key}`"));
+                }
+            }
+        }
+        let prop_count = map.len() as u64;
+        if let Some(min) = obj.get("minProperties").and_then(Value::as_u64) {
+            if prop_count < min {
+                errors.push(format!(
+                    "{path}: {prop_count} properties < minProperties {min}"
+                ));
+            }
+        }
+        if let Some(max) = obj.get("maxProperties").and_then(Value::as_u64) {
+            if prop_count > max {
+                errors.push(format!(
+                    "{path}: {prop_count} properties > maxProperties {max}"
+                ));
+            }
+        }
+        let props = obj.get("properties").and_then(Value::as_object);
+        let additional = obj.get("additionalProperties");
+        for (key, val) in map {
+            let child_path = format!("{path}.{key}");
+            if let Some(sub) = props.and_then(|p| p.get(key)) {
+                validate_json_value(val, sub, &child_path, errors);
+            } else if let Some(extra) = additional {
+                match extra {
+                    Value::Bool(false) => {
+                        errors.push(format!("{child_path}: additional property is not allowed"));
+                    }
+                    Value::Object(_) => validate_json_value(val, extra, &child_path, errors),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(items) = value.as_array() {
+        let len = items.len() as u64;
+        if let Some(min) = obj.get("minItems").and_then(Value::as_u64) {
+            if len < min {
+                errors.push(format!("{path}: {len} items < minItems {min}"));
+            }
+        }
+        if let Some(max) = obj.get("maxItems").and_then(Value::as_u64) {
+            if len > max {
+                errors.push(format!("{path}: {len} items > maxItems {max}"));
+            }
+        }
+        if obj.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
+            let mut seen = BTreeSet::new();
+            for (idx, item) in items.iter().enumerate() {
+                if let Ok(key) = serde_json::to_string(item) {
+                    if !seen.insert(key) {
+                        errors.push(format!(
+                            "{path}[{idx}]: duplicate item violates uniqueItems"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(item_schema) = obj.get("items") {
+            if item_schema.is_object() {
+                for (idx, item) in items.iter().enumerate() {
+                    validate_json_value(item, item_schema, &format!("{path}[{idx}]"), errors);
+                }
+            }
+        }
+    }
+
+    if let Some(Value::Array(all_of)) = obj.get("allOf") {
+        for sub in all_of {
+            validate_json_value(value, sub, path, errors);
+        }
+    }
+    if let Some(Value::Array(any_of)) = obj.get("anyOf") {
+        let ok = any_of.iter().any(|sub| {
+            let mut probe = Vec::new();
+            validate_json_value(value, sub, path, &mut probe);
+            probe.is_empty()
+        });
+        if !ok {
+            errors.push(format!("{path}: did not match anyOf"));
+        }
+    }
+    if let Some(Value::Array(one_of)) = obj.get("oneOf") {
+        let matches = one_of
+            .iter()
+            .filter(|sub| {
+                let mut probe = Vec::new();
+                validate_json_value(value, sub, path, &mut probe);
+                probe.is_empty()
+            })
+            .count();
+        if matches != 1 {
+            errors.push(format!(
+                "{path}: matched {matches} branches of oneOf, expected 1"
+            ));
+        }
+    }
+    if let Some(not_schema) = obj.get("not") {
+        let mut probe = Vec::new();
+        validate_json_value(value, not_schema, path, &mut probe);
+        if probe.is_empty() {
+            errors.push(format!("{path}: matched forbidden `not` schema"));
         }
     }
 }
@@ -1062,5 +1540,106 @@ mod tests {
         let outcome = block(run_with_timeout(command, Duration::from_millis(100), None));
         assert!(matches!(outcome, Outcome::Unfinished(ref reason) if reason.contains("timed out")));
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn command_validator_checks_stdin_file_failure_and_empty_config() {
+        let empty = CommandValidator::new(Vec::new(), Duration::from_secs(5));
+        let err = block(empty.check(&candidate("hi"), &task(TaskType::Generation)));
+        assert_eq!(err.status, CheckStatus::Error);
+
+        // Passes candidate via stdin (`grep -q`) and via `CONVERGE_CANDIDATE_FILE`.
+        let stdin_pass = CommandValidator::new(
+            vec!["grep".into(), "-q".into(), "needle".into()],
+            Duration::from_secs(5),
+        );
+        let ok =
+            block(stdin_pass.check(&candidate("contains needle"), &task(TaskType::Generation)));
+        assert_eq!(ok.status, CheckStatus::Passed);
+
+        let file_check = CommandValidator::new(
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "test -f \"$CONVERGE_CANDIDATE_FILE\" && grep -q 'fn ok' \"$CONVERGE_CANDIDATE_FILE\"".into(),
+            ],
+            Duration::from_secs(5),
+        );
+        let code_ok = block(file_check.check(
+            &candidate("```rust\npub fn ok() {}\n```"),
+            &task(TaskType::Code),
+        ));
+        assert_eq!(code_ok.status, CheckStatus::Passed);
+
+        let failing = CommandValidator::new(
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "echo 'bad output' >&2; exit 2".into(),
+            ],
+            Duration::from_secs(5),
+        );
+        let fail = block(failing.check(&candidate("anything"), &task(TaskType::Generation)));
+        assert_eq!(fail.status, CheckStatus::Failed);
+        assert!(fail.details.contains("bad output"), "{}", fail.details);
+    }
+
+    #[test]
+    fn json_schema_validator_validates_objects_fences_and_skips_non_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["name", "count"],
+            "additionalProperties": false,
+            "properties": {
+                "name": { "type": "string", "minLength": 2 },
+                "count": { "type": "integer", "minimum": 1 },
+                "tags": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+            }
+        });
+        let mut schema_task = task(TaskType::Generation);
+        schema_task.expected_output = Some(schema.to_string());
+
+        let validator = JsonSchemaValidator::new();
+        assert_eq!(
+            validator
+                .check(
+                    &candidate(
+                        r#"```json
+{"name":"ok","count":3,"tags":["a","b"]}
+```"#
+                    ),
+                    &schema_task
+                )
+                .status,
+            CheckStatus::Passed
+        );
+
+        let bad = validator.check(
+            &candidate(r#"{"name":"x","count":0,"extra":true,"tags":["a","a"]}"#),
+            &schema_task,
+        );
+        assert_eq!(bad.status, CheckStatus::Failed);
+        assert!(bad.details.contains("minLength"), "{}", bad.details);
+
+        let not_json = validator.check(&candidate("plain prose"), &schema_task);
+        assert_eq!(not_json.status, CheckStatus::Failed);
+        assert!(
+            not_json.details.contains("invalid JSON"),
+            "{}",
+            not_json.details
+        );
+
+        assert_eq!(
+            validator
+                .check(&candidate("ok"), &task(TaskType::Generation))
+                .status,
+            CheckStatus::Skipped
+        );
+        let mut plain_expected = task(TaskType::Generation);
+        plain_expected.expected_output = Some("reference text".to_string());
+        assert_eq!(
+            validator.check(&candidate("ok"), &plain_expected).status,
+            CheckStatus::Skipped
+        );
     }
 }

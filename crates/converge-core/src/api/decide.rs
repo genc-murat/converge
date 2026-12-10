@@ -102,7 +102,22 @@ pub(super) fn decide(
             profiles,
         );
         if is_zero_review {
-            terminal = Some((state, TerminationReason::Converged));
+            if needs_verify_repair(config, task, &active) && round < last_round {
+                previous = Some(state);
+                continue;
+            }
+            let reason = if needs_verify_repair(config, task, &active) {
+                if round >= budget.max_rounds {
+                    TerminationReason::MaxRoundsReached
+                } else if ledger.exhausted() || !ledger.can_request() {
+                    TerminationReason::BudgetExhausted
+                } else {
+                    TerminationReason::Converged
+                }
+            } else {
+                TerminationReason::Converged
+            };
+            terminal = Some((state, reason));
             terminal_zero_review = true;
             break;
         }
@@ -436,6 +451,25 @@ pub(super) fn by_consensus(state: &RoundState) -> Vec<&Ruled> {
             .then_with(|| left.candidate.id.cmp(&right.candidate.id))
     });
     ruled
+}
+
+/// Whether a `VerifyOnly` round with enabled validators needs another repair round:
+/// no active candidate passed validation and at least one failed.
+pub(super) fn needs_verify_repair(config: &Config, task: &Task, active: &[Candidate]) -> bool {
+    if task.consensus_mode != ConsensusMode::VerifyOnly || !validators_enabled(config) {
+        return false;
+    }
+    let any_passed = active.iter().any(|c| {
+        c.validation
+            .as_ref()
+            .is_some_and(|v| v.status == ValidationState::Passed)
+    });
+    let any_failed = active.iter().any(|c| {
+        c.validation
+            .as_ref()
+            .is_some_and(|v| v.status == ValidationState::Failed)
+    });
+    !any_passed && any_failed
 }
 
 /// Whether the active round resolves directly from external validation or single-model
@@ -776,7 +810,7 @@ fn synthesis_outcome(
 }
 
 /// §4.6/§7.8: whether any validator is configured under `[validators].enabled`.
-fn validators_enabled(config: &Config) -> bool {
+pub(super) fn validators_enabled(config: &Config) -> bool {
     !config.validators.enabled.is_empty()
 }
 
