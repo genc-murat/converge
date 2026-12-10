@@ -66,7 +66,13 @@ Q_n = (profile_prior_weight · profile_prior + Σ x_i) / (profile_prior_weight +
   saklanır; tekrar üretilemeyen bir tohumlama geçersizdir.
 - Tohumlama yalnız `generation_quality`'yi besler: artefaktlar review puanı taşımadığı için
   `review_quality` tohumlanmaz.
-- Koşuya bağlantı `[general] profile_file`'dır: dosya `Engine::new`'da bir kez okunur, seçilen her
-  modelin profili `runs.profile_snapshot`'a yazılır; dosyada olmayan model soğuk başlangıçla girer.
-  Dosyadaki `latency`/`cost` taşınmaz, `profile_prior`'a çekilir (koşu-içi gözlemlerden yeniden
-  hesaplanır, §3.1); bozuk dosya veya `[0, 1]` dışı kalite `Config` hatasıdır (exit 2).
+- Koşuya bağlantı `[general] profile_file`'dır (`Config::parse` içinde `~` genişletilir):
+  dosya `Engine::with_provider`'da bir kez okunur, seçilen her modelin profili
+  `runs.profile_snapshot`'a yazılır; dosyada olmayan model soğuk başlangıçla girer.
+  Dosyadaki `latency`/`cost` taşınmaz, `profile_prior`'a çekilir (koşu-içi gözlemlerden
+  yeniden hesaplanır, §3.1); bozuk dosya veya `[0, 1]` dışı kalite `Config` hatasıdır (exit 2).
+- Koşu sonrası çevrimiçi güncelleme (`update_profiles_after_run`): yalnız harici doğrulama
+  (`ValidationStatus`) veya `expected_output` kanıtı varsa `generation_quality` güncellenir
+  ve `general.profile_file` ayarlıysa `save_profiles` ile atomik olarak diske yazılır; sonuç
+  persist edildikten sonra çalıştığı için `replay` ve `resume` run başındaki
+  `runs.profile_snapshot`'ı kullanmayı sürdürür.

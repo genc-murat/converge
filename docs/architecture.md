@@ -139,5 +139,5 @@ olayları `run_events` tablosunda (`run_id`, tur, tür, yük). §11.2'nin tam me
 
 ## 8. Sınırlar
 
-- `openai-compatible`, `anthropic` ve `gemini` sağlayıcıları `reqwest` + `rustls` ile `http://` ve `https://` konuşur (bağlantı havuzu, OpenSSL yok).
-- Tek süreç, tek SQLite dosyası; dağıtık koordinasyon ve semantik/embedding kümeleme v0.3+ kapsamındadır.
+- `openai-compatible`, `anthropic`, `gemini` ve `ollama` (`/v1` üzerinden `openai-compatible`) sağlayıcıları `reqwest` + `rustls` ile `http://` ve `https://` konuşur (bağlantı havuzu, yönlendirmesiz `RedirectPolicy::none()`, OpenSSL yok).
+- Tek süreç, tek SQLite dosyası; dağıtık koordinasyon ve semantik/embedding kümeleme gelecek sürümlerin kapsamındadır.

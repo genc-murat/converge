@@ -78,14 +78,14 @@ pub trait ModelProvider: Send + Sync {
 
 - `request_timeout_seconds` **her denemeyi** sınırlar; `connect_timeout_seconds` bağlantıyı.
   İkisi de `run_timeout_seconds`ten büyük olamaz (config doğrulaması).
-- `[network] max_retries` ilk denemeden sonraki deneme sayısıdır (varsayılan 3). Bekleme
-  100 ms'den başlar, her denemede ikiye katlanır, 30 s'de durur; `429` `Retry-After`
-  bildirdiyse o değer kullanılır.
+- `[network] max_retries` ilk denemeden sonraki deneme sayısıdır (varsayılan 3, en fazla 20).
+  Bekleme 100 ms'den başlar, her denemede ikiye katlanır, 30 s'de durur; `429` `Retry-After`
+  bildirdiyse o değer kullanılır (doygun çarpma ile taşma önlenir).
 - Yalnız ağ/timeout/5xx/429 yeniden denenir; 4xx denenmez.
 - Bir mantıksal istek **tek** `llm_requests` satırıdır: anahtar
-  `sha256([run_id, phase, job, round, model_id])` (`job` = `round` | `judge`, §8.3; aynı
-  modelin tur onarımı ile sentez hakemi onarımını ayırır). Retry satırı günceller, yenisini
-  açmaz; her deneme `run_events`e `retry_attempted` yazar.
+  `sha256([run_id, phase, job, round, model_id])` (`job` = `round` | `reeval` | `judge`, §8.3;
+  tur incelemesi, kısmi revizyon re-eval'i ve sentez hakemi onarımını ayırır). Retry satırı
+  günceller, yenisini açmaz; her deneme `run_events`e `retry_attempted` yazar.
 - `429`/`Timeout`/`Network` gibi hatalar `ProviderError`dır; bir fazda başarısız istek run'ı
   öldürmez, aday/hakem sayısını düşürür. Storage hatası run'ı bitirir. Çıkış kodları
   [README](../README.md) içindeki tablodadır.
@@ -97,7 +97,7 @@ biçimindedir, `max_output_tokens` sınırına kırpılır ve tanınmayan bir `m
 `InvalidResponse` ile reddeder (§8.1: tel üzerinde portföy `id`'si gitmez). Benchmark'ın
 `--provider mock` kipi akışı doğrular ama Phase 0 karar kapısı için geçersizdir (§15.1.11).
 
-## 6. Yeni sağlayıcı eklemek (v0.2 yolu)
+## 6. Yeni sağlayıcı eklemek
 
 1. `ModelProvider`u uygulayan bir istemci yaz; `generate` tek deneme yapmalı, retry'ı motora
    bırakmalı.
@@ -106,6 +106,7 @@ biçimindedir, `max_output_tokens` sınırına kırpılır ve tanınmayan bir `m
 3. `ProviderType` enum'una yeni değeri ekle ve `config` doğrulamasında endpoint kurallarını
    uygula.
 4. `converge-models` içindeki `ModelConfig.capabilities` alanlarını gerçekten desteklediğin
-   özelliklerle doldur (`seed`, `streaming`, `structured_output`, `cancellation`). Motor bugün
-   `seed`'i (istekte gönderilir) ve `structured_output`'u (review yanıtının sıkı parse'ı)
-   kullanıyor; `streaming` ve `cancellation` henüz okunmuyor.
+   özelliklerle doldur (`seed`, `streaming`, `structured_output`, `cancellation`). Motor
+   `seed`'i (`request.seed`) ve `structured_output`'u (hem `response_format` JSON Schema
+   iletiminde hem review yanıtının sıkı parse'ında) kullanır; `streaming` ve `cancellation`
+   henüz okunmuyor.

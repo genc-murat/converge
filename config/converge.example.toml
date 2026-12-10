@@ -4,8 +4,10 @@
 
 [general]
 default_strategy = "adaptive"
-# Doğrulanamayan görevlerin (generation/analysis/classification) varsayılan kipi;
-# etkin doğrulayıcılı `code` görevleri P0-10 kararı gereği varsayılan olarak `verify_only`
+# Doğrulanamayan `analysis`/`classification` ve doğrulamalı görevlerde `adaptive` korunur;
+# doğrulayıcısı olmayan `generation` görevleri empirik kalite/maliyet ölçümü gereği
+# varsayılan olarak `single_best` yoluna yönlenir (--strategy adaptive ile geçersiz kılınabilir).
+# Etkin doğrulayıcılı `code` görevleri P0-10 kararı gereği varsayılan olarak `verify_only`
 # kipinde çalışır (--consensus hybrid ile geçersiz kılınabilir).
 default_consensus = "hybrid"
 database = "~/.local/share/converge/converge.db"
