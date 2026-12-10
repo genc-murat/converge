@@ -1,0 +1,8 @@
+[advisories]
+ignore = [
+    # Pinned transitively by sqlx-sqlite 0.8.6 (^0.30.1); libsqlite3-sys 0.39 requires
+    # Rust 1.88 (> MSRV 1.85). Converge only opens local user-owned SQLite databases.
+    "RUSTSEC-2026-0459",
+    # Only referenced in Cargo.lock by inactive sqlx-mysql (never enabled; only sqlite is compiled).
+    "RUSTSEC-2023-0071",
+]

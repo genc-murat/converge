@@ -12,6 +12,7 @@ yanked = "warn"
 # v0.2 decision, so this unmaintained advisory is deferred here.
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is mandated by DESIGN §6.4 (DateTime<Utc> in every model)" },
+    { id = "RUSTSEC-2026-0459", reason = "pinned transitively by sqlx-sqlite 0.8.6 (^0.30.1); libsqlite3-sys 0.39 requires Rust 1.88 (> MSRV 1.85); converge only opens local user-owned SQLite databases" },
 ]
 
 [licenses]
