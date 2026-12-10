@@ -506,15 +506,46 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn executable_exts() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        raw.split(';')
+            .map(str::trim)
+            .filter(|ext| !ext.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn executable_with_exts(candidate: &Path, exts: &[String]) -> bool {
+    if is_executable_file(candidate) {
+        return true;
+    }
+    if candidate.extension().is_some() || exts.is_empty() {
+        return false;
+    }
+    exts.iter().filter(|ext| !ext.is_empty()).any(|ext| {
+        let mut with_ext = candidate.as_os_str().to_os_string();
+        with_ext.push(ext);
+        is_executable_file(Path::new(&with_ext))
+    })
+}
+
 fn executable_exists(program: &str) -> bool {
+    let exts = executable_exts();
     let candidate = Path::new(program);
     if candidate.components().count() > 1 || candidate.is_absolute() {
-        return is_executable_file(candidate);
+        return executable_with_exts(candidate, &exts);
     }
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(program)))
+    std::env::split_paths(&paths).any(|dir| executable_with_exts(&dir.join(program), &exts))
 }
 
 fn render(report: &DoctorReport, as_json: bool) -> Result<(), ConvergeError> {
@@ -624,5 +655,28 @@ enabled = false
             "{}",
             check.detail
         );
+    }
+
+    #[test]
+    fn executable_with_exts_matches_pathext_candidates() {
+        let dir =
+            std::env::temp_dir().join(format!("converge-doctor-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool_path = dir.join("tool.exe");
+        std::fs::write(&tool_path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&tool_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&tool_path, perms).unwrap();
+        }
+        let candidate = dir.join("tool");
+        assert!(!executable_with_exts(&candidate, &[]));
+        assert!(executable_with_exts(
+            &candidate,
+            &[".cmd".to_string(), ".exe".to_string()]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -19,8 +19,16 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-linux
+            ext: ""
+            archive: tar.gz
           - os: macos-15
             target: aarch64-macos
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-windows
+            ext: .exe
+            archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +36,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo_ver=$(python3 - <<'PY'
+          if python3 --version >/dev/null 2>&1; then py=python3; else py=python; fi
+          cargo_ver=$("$py" - <<'PY'
           import re
           in_ws_pkg = False
           for raw in open("Cargo.toml", encoding="utf-8"):
@@ -53,25 +62,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release -p converge-cli --locked
-      - name: Package tarball and checksum
+      - name: Package archive and checksum
         shell: bash
         run: |
           set -euo pipefail
+          if python3 --version >/dev/null 2>&1; then py=python3; else py=python; fi
           pkg="converge-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          archive_file="${pkg}.${{ matrix.archive }}"
           mkdir -p "dist/${pkg}"
-          cp target/release/converge README.md LICENSE config/converge.example.toml "dist/${pkg}/"
-          tar -czf "${pkg}.tar.gz" -C dist "${pkg}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+          cp "target/release/converge${{ matrix.ext }}" README.md LICENSE config/converge.example.toml "dist/${pkg}/"
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            "$py" -c 'import shutil, sys; shutil.make_archive(sys.argv[1], "zip", "dist", sys.argv[1])' "${pkg}"
           else
-            shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+            tar -czf "${archive_file}" -C dist "${pkg}"
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${archive_file}" | tr -d '\r' > "${archive_file}.sha256"
+          else
+            shasum -a 256 "${archive_file}" > "${archive_file}.sha256"
           fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
           path: |
             converge-*.tar.gz
-            converge-*.tar.gz.sha256
+            converge-*.zip
+            converge-*.sha256
 
   release:
     needs: build

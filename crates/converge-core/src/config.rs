@@ -891,21 +891,31 @@ fn config_error(violations: Vec<String>) -> ConvergeError {
     ConvergeError::Config(violations.join("; "))
 }
 
-/// `~` / `~/…` against `$HOME`; anything else is returned untouched.
+/// `~`, `~/…`, or `~\…` against `$HOME` (falling back to `%USERPROFILE%` on Windows);
+/// anything else is returned untouched.
 fn expand_tilde(path: &Path) -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()));
+    expand_tilde_with_home(path, home.as_deref())
+}
+
+fn expand_tilde_with_home(path: &Path, home: Option<&std::ffi::OsStr>) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path.to_path_buf();
     };
-    // `~/x` and the bare `~`; `~name` is not a home shortcut and is left alone.
+    // `~/x`, `~\x`, and the bare `~`; `~name` is not a home shortcut and is left alone.
     let Some(rest) = text.strip_prefix('~') else {
         return path.to_path_buf();
     };
-    if !rest.is_empty() && !rest.starts_with('/') {
+    if !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\') {
         return path.to_path_buf();
     }
-    match std::env::var_os("HOME") {
-        Some(home) => Path::new(&home).join(rest.trim_start_matches('/')),
-        None => path.to_path_buf(),
+    match home {
+        Some(home) if !home.is_empty() => {
+            Path::new(home).join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => path.to_path_buf(),
     }
 }
 
@@ -1208,6 +1218,19 @@ enabled = true
         assert_eq!(
             expand_tilde(Path::new("/tmp/converge.db")),
             std::path::PathBuf::from("/tmp/converge.db")
+        );
+        let win_home = std::ffi::OsStr::new("C:\\Users\\alice");
+        assert_eq!(
+            expand_tilde_with_home(Path::new("~"), Some(win_home)),
+            std::path::PathBuf::from("C:\\Users\\alice")
+        );
+        assert_eq!(
+            expand_tilde_with_home(Path::new("~\\.local\\converge.db"), Some(win_home)),
+            std::path::PathBuf::from("C:\\Users\\alice").join(".local\\converge.db")
+        );
+        assert_eq!(
+            expand_tilde_with_home(Path::new("~/converge.db"), None),
+            std::path::PathBuf::from("~/converge.db")
         );
     }
 
