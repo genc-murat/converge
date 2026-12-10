@@ -30,6 +30,9 @@ pub enum Job {
     /// A round's traffic: generation, revision, the synthesizer's own request, a reviewer
     /// and that reviewer's repair.
     Round,
+    /// §4.5 post-revision re-evaluation: kept separate from `Job::Round` so re-eval
+    /// does not overwrite the round's initial review row in `llm_requests` (§8.3).
+    Reeval,
     /// A synthesis judge and its repair (§4.7.1, §8.4).
     Judge,
 }
@@ -40,17 +43,19 @@ impl Job {
     pub fn name(self) -> &'static str {
         match self {
             Job::Round => "round",
+            Job::Reeval => "reeval",
             Job::Judge => "judge",
         }
     }
 
-    /// §11.1: the phase a job's own answer is recorded in — a round reviewer's in `review`, a
-    /// synthesis judge's in `synthesis`; both repairs answer in `format_repair` (§8.4). The
-    /// mapping lives here so no call site can pair a job with the other phase.
+    /// §11.1: the phase a job's own answer is recorded in — a round reviewer's or re-eval's
+    /// in `review`, a synthesis judge's in `synthesis`; both repairs answer in
+    /// `format_repair` (§8.4). The mapping lives here so no call site can pair a job with
+    /// the other phase.
     #[must_use]
     pub fn phase(self) -> LlmPhase {
         match self {
-            Job::Round => LlmPhase::Review,
+            Job::Round | Job::Reeval => LlmPhase::Review,
             Job::Judge => LlmPhase::Synthesis,
         }
     }
@@ -59,6 +64,7 @@ impl Job {
 fn job_from_name(value: &str) -> Result<Job, ConvergeError> {
     match value {
         "round" => Ok(Job::Round),
+        "reeval" => Ok(Job::Reeval),
         "judge" => Ok(Job::Judge),
         other => Err(ConvergeError::Storage(format!(
             "unknown llm_requests.job `{other}`"
@@ -242,12 +248,13 @@ pub async fn spent_with_estimator(
 ) -> Result<Spending, ConvergeError> {
     let rows = sqlx::query(
         "SELECT COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) AS tokens, \
-         input_tokens IS NULL AND output_tokens IS NULL AS unreported, \
+         status = ?3 AND input_tokens IS NULL AND output_tokens IS NULL AS unreported, \
          COALESCE(response_json, '') AS response_json \
          FROM llm_requests WHERE run_id = ?1 AND status <> ?2",
     )
     .bind(run_id.to_string())
     .bind(name(&RequestStatus::Cancelled)?)
+    .bind(name(&RequestStatus::Success)?)
     .fetch_all(pool)
     .await
     .map_err(storage_error)?;

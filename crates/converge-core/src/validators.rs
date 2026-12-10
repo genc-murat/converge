@@ -351,7 +351,10 @@ impl CodeTest {
             };
         }
 
-        if output.contains("test result: FAILED") {
+        if output.contains("test result: FAILED")
+            || output.contains("Running unittests")
+            || output.contains("Running tests/")
+        {
             let headline = summary.unwrap_or_else(|| "cargo test exited non-zero".to_string());
             TestRun {
                 check: check(
@@ -425,11 +428,17 @@ fn write_candidate_crate(prefix: &str, code: &str) -> Option<PathBuf> {
 }
 
 fn last_test_result_line(log: &str) -> Option<String> {
-    log.lines()
-        .rev()
+    let lines: Vec<&str> = log
+        .lines()
         .map(str::trim)
-        .find(|line| line.contains("test result:"))
-        .map(str::to_string)
+        .filter(|line| line.contains("test result:"))
+        .collect();
+    lines
+        .iter()
+        .rev()
+        .find(|line| !line.contains("0 passed; 0 failed"))
+        .or_else(|| lines.last())
+        .map(|line| (*line).to_string())
 }
 
 fn executed_test_count(log: &str) -> Option<u64> {
@@ -563,15 +572,20 @@ async fn run_with_timeout_and_input(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let finished = tokio::time::timeout(timeout, async {
-        if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin.take()) {
-            let _ = pipe.write_all(bytes).await;
-            drop(pipe);
-        }
-        tokio::join!(read_capped(stdout), read_capped(stderr), child.wait())
+        tokio::join!(
+            async {
+                if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin.take()) {
+                    let _ = pipe.write_all(bytes).await;
+                }
+            },
+            read_capped(stdout),
+            read_capped(stderr),
+            child.wait()
+        )
     })
     .await;
     match finished {
-        Ok((stdout, stderr, Ok(status))) => {
+        Ok(((), stdout, stderr, Ok(status))) => {
             let mut output = String::from_utf8_lossy(&stdout).into_owned();
             output.push_str(&String::from_utf8_lossy(&stderr));
             Outcome::Exited {
@@ -579,7 +593,7 @@ async fn run_with_timeout_and_input(
                 output,
             }
         }
-        Ok((_, _, Err(err))) => Outcome::Unfinished(format!("wait failed: {err}")),
+        Ok(((), _, _, Err(err))) => Outcome::Unfinished(format!("wait failed: {err}")),
         Err(_) => {
             let _ = child.kill().await;
             if let Some(name) = container {
@@ -702,6 +716,10 @@ impl CommandValidator {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(SANDBOX_IMAGE);
+                if let Err(err) = validate_command_image(image) {
+                    let _ = fs::remove_dir_all(&directory);
+                    return check(Self::NAME, CheckStatus::Error, &err);
+                }
                 let (cmd, container_name) =
                     container_user_command(&directory, image, program, args, task_type_name);
                 let out = run_with_timeout_and_input(
@@ -1116,6 +1134,24 @@ fn validate_json_value(value: &Value, schema: &Value, path: &str, errors: &mut V
     }
 }
 
+/// Rejects empty container image names, flag-like values starting with `-`, or
+/// whitespace/control characters that could inject arguments or break `docker run`.
+pub(crate) fn validate_command_image(image: &str) -> Result<(), String> {
+    let trimmed = image.trim();
+    if trimmed.is_empty() {
+        return Err("command_image must not be empty".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("command_image `{trimmed}` must not start with `-`"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "command_image `{trimmed}` must not contain whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Hardened `docker run` for the `command` validator: mounts the candidate directory
 /// read-only at `/work`, exposes `/work/candidate.txt` via `CONVERGE_CANDIDATE_FILE`,
 /// keeps `-i` open for `stdin` piping, and enforces network/CPU/memory/PID isolation.
@@ -1130,6 +1166,12 @@ fn container_user_command(
     let mut command = Command::new("docker");
     command.args(["run", "--rm", "-i", "--name", &name, "--network", "none"]);
     command.args(["--read-only", "--tmpfs", "/tmp:exec,mode=1777"]);
+    command.args([
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+    ]);
     command.args(["--user", &owner(directory)]);
     command.args(["--cpus", "1", "--memory", "256m", "--pids-limit", "128"]);
     command.args(["-e", "CONVERGE_CANDIDATE_FILE=/work/candidate.txt"]);
@@ -1148,6 +1190,12 @@ fn container_test_command(directory: &Path) -> (Command, String) {
     let mut command = Command::new("docker");
     command.args(["run", "--rm", "--name", &name, "--network", "none"]);
     command.args(["--read-only", "--tmpfs", "/tmp:exec,mode=1777"]);
+    command.args([
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+    ]);
     command.args(["--user", &owner(directory)]);
     command.args(["--cpus", "1", "--memory", "512m", "--pids-limit", "128"]);
     command.args(["-e", "HOME=/work", "-e", "CARGO_HOME=/work/.cargo"]);
@@ -1166,6 +1214,12 @@ fn container_command(directory: &Path) -> (Command, String) {
     let mut command = Command::new("docker");
     command.args(["run", "--rm", "--name", &name, "--network", "none"]);
     command.args(["--read-only", "--tmpfs", "/tmp"]);
+    command.args([
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+    ]);
     command.args(["--user", &owner(directory)]);
     command.args(["--cpus", "1", "--memory", "256m", "--pids-limit", "128"]);
     // §7.8: cargo writes only inside the mount, which is the one writable place it owns. The
@@ -1184,7 +1238,13 @@ fn owner(directory: &Path) -> String {
     use std::os::unix::fs::MetadataExt;
     fs::metadata(directory).map_or_else(
         |_| NOBODY.to_string(),
-        |metadata| format!("{}:{}", metadata.uid(), metadata.gid()),
+        |metadata| {
+            if metadata.uid() == 0 {
+                NOBODY.to_string()
+            } else {
+                format!("{}:{}", metadata.uid(), metadata.gid())
+            }
+        },
     )
 }
 
@@ -1754,6 +1814,37 @@ mod tests {
         assert_eq!(
             validator.check(&candidate("ok"), &plain_expected).status,
             CheckStatus::Skipped
+        );
+    }
+
+    #[test]
+    fn command_validator_handles_large_stdin_without_deadlock_and_hardens_containers() {
+        let payload = "x".repeat(256 * 1024);
+        let validator = CommandValidator::new(vec!["cat".into()], Duration::from_secs(5));
+        let outcome = block(validator.check(&candidate(&payload), &task(TaskType::Generation)));
+        assert_eq!(outcome.status, CheckStatus::Passed, "{}", outcome.details);
+
+        assert!(validate_command_image("python:3.12-slim").is_ok());
+        assert!(validate_command_image("-privileged").is_err());
+        assert!(validate_command_image("python:3.12 sh").is_err());
+        assert!(validate_command_image("   ").is_err());
+
+        let (cmd, _) = container_user_command(
+            Path::new("/tmp/converge-sec"),
+            "python:3.12-slim",
+            "python3",
+            &[],
+            "code",
+        );
+        let args: Vec<&str> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--security-opt", "no-new-privileges:true"])
         );
     }
 }

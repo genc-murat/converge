@@ -31,16 +31,17 @@ pub async fn save_validations(
     pool: &SqlitePool,
     candidates: &[Candidate],
 ) -> Result<(), ConvergeError> {
+    let mut transaction = pool.begin().await.map_err(storage_error)?;
     for candidate in candidates {
         let validation = candidate.validation.as_ref().map(json).transpose()?;
         sqlx::query("UPDATE candidates SET validation = ?1 WHERE id = ?2")
             .bind(validation)
             .bind(candidate.id.to_string())
-            .execute(pool)
+            .execute(&mut *transaction)
             .await
             .map_err(storage_error)?;
     }
-    Ok(())
+    transaction.commit().await.map_err(storage_error)
 }
 
 /// The run's candidates by round, then in the order they were written (`rowid`):

@@ -1,12 +1,14 @@
 //! Shared HTTP client primitives, error mapping, and §8.1/D5 endpoint registry for
 //! `converge-providers`.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::time::{Duration, Instant};
 
-use converge_models::{ModelConfig, ProviderError, ProviderType};
+use converge_models::{ModelConfig, ProviderError, ProviderHealth, ProviderType};
 use reqwest::Method;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, RETRY_AFTER};
+use reqwest::redirect::Policy as RedirectPolicy;
 
 use crate::endpoint::Endpoint as EndpointUrl;
 use crate::provider::GenerationRequest;
@@ -45,7 +47,6 @@ impl Default for HttpTimeouts {
 
 /// What a provider client needs to talk to one endpoint, parsed once at construction:
 /// `{scheme}://{authority}{prefix}`.
-#[derive(Debug)]
 pub(crate) struct EndpointEntry {
     pub(crate) model_name: String,
     pub(crate) base_url: String,
@@ -54,6 +55,25 @@ pub(crate) struct EndpointEntry {
     pub(crate) seed: bool,
     /// `ProviderCapabilities.structured_output`: structured schema is only sent when declared (C3).
     pub(crate) structured_output: bool,
+}
+
+impl fmt::Debug for EndpointEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EndpointEntry")
+            .field("model_name", &self.model_name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("seed", &self.seed)
+            .field("structured_output", &self.structured_output)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AuthHeader {
+    Bearer,
+    XApiKey,
+    XGoogApiKey,
 }
 
 /// D5 / §8.1 endpoint lookup table keyed by portfolio `id` with `model_name` fallback.
@@ -89,12 +109,21 @@ impl EndpointRegistry {
                 ProviderError::Unsupported(format!("model '{}': {message}", model.id))
             })?;
             let api_key = match model.api_key_env.as_deref() {
-                Some(name) => Some(std::env::var(name).map_err(|_| {
-                    ProviderError::Internal(format!(
-                        "model '{}': api_key_env '{name}' is unset",
-                        model.id
-                    ))
-                })?),
+                Some(name) => {
+                    let value = std::env::var(name).map_err(|_| {
+                        ProviderError::Internal(format!(
+                            "model '{}': api_key_env '{name}' is unset",
+                            model.id
+                        ))
+                    })?;
+                    if value.trim().is_empty() || value.contains(['\r', '\n']) {
+                        return Err(ProviderError::Internal(format!(
+                            "model '{}': api_key_env '{name}' is empty or contains invalid header characters",
+                            model.id
+                        )));
+                    }
+                    Some(value)
+                }
                 // §7.3: no `api_key_env` means keyless.
                 None => None,
             };
@@ -162,13 +191,79 @@ pub(crate) struct HttpReply {
 }
 
 pub(crate) fn build_client(timeouts: HttpTimeouts) -> Result<reqwest::Client, ProviderError> {
-    let mut builder = reqwest::Client::builder().connect_timeout(timeouts.connect);
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(timeouts.connect)
+        // Never follow HTTP redirects: prevents cross-origin leaks of custom API key
+        // headers (`x-api-key`, `x-goog-api-key`) and private-endpoint SSRF bypasses.
+        .redirect(RedirectPolicy::none());
     if let Some(request) = timeouts.request {
         builder = builder.timeout(request);
     }
     builder
         .build()
         .map_err(|err| ProviderError::Internal(format!("cannot build HTTP client: {err}")))
+}
+
+pub(crate) async fn probe_endpoints(
+    client: &reqwest::Client,
+    registry: &EndpointRegistry,
+    extra_headers: &[(&str, &str)],
+    auth: AuthHeader,
+    health_timeout: Duration,
+) -> Result<ProviderHealth, ProviderError> {
+    let mut seen: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
+    let mut failures = Vec::new();
+    let started = Instant::now();
+    for endpoint in registry.values() {
+        let key_ref = endpoint.api_key.as_deref();
+        if !seen.insert((endpoint.base_url.as_str(), key_ref)) {
+            continue;
+        }
+        let url = format!("{}/models", endpoint.base_url);
+        let bearer = match (auth, key_ref) {
+            (AuthHeader::Bearer, Some(key)) => Some(format!("Bearer {key}")),
+            _ => None,
+        };
+        let mut headers = extra_headers.to_vec();
+        match (auth, key_ref) {
+            (AuthHeader::Bearer, _) => {
+                if let Some(value) = bearer.as_deref() {
+                    headers.push(("Authorization", value));
+                }
+            }
+            (AuthHeader::XApiKey, Some(key)) => headers.push(("x-api-key", key)),
+            (AuthHeader::XGoogApiKey, Some(key)) => headers.push(("x-goog-api-key", key)),
+            (_, None) => {}
+        }
+        match send_http(
+            client,
+            Method::GET,
+            &url,
+            &headers,
+            None,
+            Some(health_timeout),
+        )
+        .await
+        {
+            Ok(reply) if (200..300).contains(&reply.status) => {}
+            Ok(reply) => failures.push(format!(
+                "{}: HTTP {} {}",
+                endpoint.base_url,
+                reply.status,
+                snippet(&String::from_utf8_lossy(&reply.body))
+            )),
+            Err(err) => failures.push(format!("{}: {err}", endpoint.base_url)),
+        }
+    }
+    Ok(ProviderHealth {
+        healthy: failures.is_empty(),
+        latency_ms: Some(started.elapsed().as_millis() as u64),
+        message: Some(if failures.is_empty() {
+            format!("{} endpoint(s) answered", seen.len())
+        } else {
+            failures.join("; ")
+        }),
+    })
 }
 
 pub(crate) async fn send_http(
@@ -229,7 +324,7 @@ fn retry_after_ms(headers: &HeaderMap) -> Option<u64> {
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(|seconds| seconds * 1_000)
+        .map(|seconds| seconds.saturating_mul(1_000))
 }
 
 fn map_reqwest_error(err: reqwest::Error) -> ProviderError {
@@ -394,5 +489,47 @@ pub(crate) mod test_util {
                 body.len()
             )
         }
+    }
+
+    #[test]
+    fn endpoint_entry_debug_redacts_api_key_and_retry_after_saturates() {
+        let entry = super::EndpointEntry {
+            model_name: "m".into(),
+            base_url: "https://api.example.com/v1".into(),
+            api_key: Some("super-secret-key-123".into()),
+            seed: false,
+            structured_output: false,
+        };
+        let debug = format!("{entry:?}");
+        assert!(!debug.contains("super-secret-key-123"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("18446744073709552"),
+        );
+        assert_eq!(super::retry_after_ms(&headers), Some(u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn redirects_are_never_followed() {
+        let client = super::build_client(super::HttpTimeouts::default()).unwrap();
+        let (endpoint, seen) = serve_all(vec![
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        ])
+        .await;
+        let reply = super::send_http(
+            &client,
+            reqwest::Method::GET,
+            &format!("{endpoint}/models"),
+            &[("x-api-key", "secret")],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.status, 302);
+        assert_eq!(seen.await.unwrap().len(), 1);
     }
 }

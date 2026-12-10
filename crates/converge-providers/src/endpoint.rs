@@ -23,6 +23,14 @@ pub struct Endpoint<'a> {
 impl<'a> Endpoint<'a> {
     /// `Err` carries a rule 19 message: not an absolute, valid `http(s)` URL.
     pub fn parse(raw: &'a str) -> Result<Self, String> {
+        if raw
+            .chars()
+            .any(|ch| ch == '?' || ch == '#' || ch.is_ascii_whitespace() || ch.is_control())
+        {
+            return Err(format!(
+                "endpoint `{raw}` must not contain query strings, fragments, or whitespace"
+            ));
+        }
         let (scheme, rest) = raw
             .split_once("://")
             .ok_or_else(|| format!("endpoint `{raw}` is not an absolute http(s) URL"))?;
@@ -105,10 +113,15 @@ impl<'a> Endpoint<'a> {
 /// `host`, `host:port`, `[v6]` or `[v6]:port`.
 fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), String> {
     let Some(bracketed) = authority.strip_prefix('[') else {
-        return Ok(match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        });
+        return match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                if host.contains(':') {
+                    return Err(format!("invalid host `{host}` in `{authority}`"));
+                }
+                Ok((host, Some(port)))
+            }
+            None => Ok((authority, None)),
+        };
     };
     let (host, tail) = bracketed
         .split_once(']')
@@ -132,14 +145,14 @@ fn check_private(ip: IpAddr, host: &str) -> Result<(), String> {
     }
 }
 
-/// localhost, 10/8, 172.16/12, 192.168/16 (§10 rule 18), plus the link-local and
-/// IPv6 loopback/unique-local ranges that mean the same thing.
+/// localhost, 10/8, 172.16/12, 192.168/16 (§10 rule 18), plus IPv6 loopback and ULA
+/// (`fc00::/7`). Link-local ranges (`169.254.0.0/16` IMDS, `fe80::/10`) are excluded.
 fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
         IpAddr::V6(v6) => {
             let first = v6.segments()[0];
-            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00
         }
     }
 }
@@ -163,6 +176,13 @@ mod tests {
 
         assert!(Endpoint::parse("192.168.68.55:8000").is_err());
         assert!(Endpoint::parse("ftp://192.168.68.55").is_err());
+        assert!(Endpoint::parse("https://api.example.com/v1?key=secret").is_err());
+        assert!(Endpoint::parse("http://127.0.0.1:8000/v1#frag").is_err());
+        assert!(Endpoint::parse("http://127.0.0.1:8000:9000/v1").is_err());
+        assert!(is_private_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_private_ip("10.0.0.5".parse().unwrap()));
+        assert!(!is_private_ip("169.254.169.254".parse().unwrap()));
+        assert!(!is_private_ip("fe80::1".parse().unwrap()));
     }
 
     /// §12.2: credentials are a header, so a userinfo URL never reaches the snapshot.

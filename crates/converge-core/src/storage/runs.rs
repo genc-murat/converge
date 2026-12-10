@@ -186,7 +186,12 @@ pub async fn discard_round(
     round: u8,
 ) -> Result<(), ConvergeError> {
     let mut transaction = pool.begin().await.map_err(storage_error)?;
-    for table in ["evaluations", "review_sessions", "candidates"] {
+    for table in [
+        "evaluations",
+        "review_sessions",
+        "candidates",
+        "llm_requests",
+    ] {
         sqlx::query(&format!(
             "DELETE FROM {table} WHERE run_id = ?1 AND round = ?2"
         ))
@@ -326,14 +331,17 @@ pub async fn cancel_run(pool: &SqlitePool, run_id: Uuid) -> Result<bool, Converg
 
 /// Marks a run `failed` for an infrastructure reason (§12.1).
 pub async fn fail_run(pool: &SqlitePool, run_id: Uuid) -> Result<(), ConvergeError> {
-    let affected = sqlx::query("UPDATE runs SET status = ?1, termination = NULL WHERE id = ?2")
-        .bind(name(&RunStatus::Failed)?)
-        .bind(run_id.to_string())
-        .execute(pool)
-        .await
-        .map_err(storage_error)?
-        .rows_affected();
-    if affected == 0 {
+    let affected = sqlx::query(
+        "UPDATE runs SET status = ?1, termination = NULL WHERE id = ?2 AND status <> ?3",
+    )
+    .bind(name(&RunStatus::Failed)?)
+    .bind(run_id.to_string())
+    .bind(name(&RunStatus::Cancelled)?)
+    .execute(pool)
+    .await
+    .map_err(storage_error)?
+    .rows_affected();
+    if affected == 0 && load_run(pool, run_id).await?.is_none() {
         return Err(storage_error(format!("run {run_id} not found")));
     }
     Ok(())

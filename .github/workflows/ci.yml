@@ -27,10 +27,14 @@ jobs:
 
   msrv:
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.85"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85
       - uses: Swatinem/rust-cache@v2
+      - name: verify active toolchain
+        run: rustc --version
       - name: workspace check on MSRV
         run: cargo check --workspace --all-targets --locked
       - name: cli without benchmark feature on MSRV
