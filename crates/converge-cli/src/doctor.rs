@@ -86,6 +86,7 @@ pub async fn run(config_path: &Path, args: DoctorArgs) -> Result<ExitCode, Conve
 
     checks.push(check_sandbox(&config).await);
     checks.push(check_validators(&config));
+    checks.push(check_context_windows(&config));
     checks.push(check_command_validator(&config));
     checks.push(check_profile_file(&config));
     checks.push(check_database(&config));
@@ -366,6 +367,45 @@ fn check_validators(config: &Config) -> DoctorCheck {
     }
 }
 
+fn check_context_windows(config: &Config) -> DoctorCheck {
+    let min_viable =
+        u64::from(converge_core::MIN_OUTPUT_TOKENS) + converge_core::CONTEXT_SAFETY_MARGIN;
+    let enabled: Vec<_> = config.enabled_models().collect();
+    let mut warnings = Vec::new();
+    for model in &enabled {
+        if model.context_window < config.budget.max_output_tokens {
+            let mut item = format!(
+                "{} (context_window={}, max_output_tokens={})",
+                model.id, model.context_window, config.budget.max_output_tokens
+            );
+            if u64::from(model.context_window) <= min_viable {
+                item.push_str(" [cannot fit MIN_OUTPUT_TOKENS + safety margin]");
+            }
+            warnings.push(item);
+        }
+    }
+    if warnings.is_empty() {
+        DoctorCheck {
+            name: "context_windows",
+            status: DoctorStatus::Ok,
+            detail: format!(
+                "all {} enabled model(s) satisfy context_window >= max_output_tokens ({})",
+                enabled.len(),
+                config.budget.max_output_tokens
+            ),
+        }
+    } else {
+        DoctorCheck {
+            name: "context_windows",
+            status: DoctorStatus::Warn,
+            detail: format!(
+                "max_output_tokens exceeds context_window (requests will be clamped or skipped per §3.6): {}",
+                warnings.join(", ")
+            ),
+        }
+    }
+}
+
 fn check_profile_file(config: &Config) -> DoctorCheck {
     let Some(path) = config.general.profile_file.as_deref() else {
         return DoctorCheck {
@@ -494,4 +534,95 @@ fn render(report: &DoctorReport, as_json: bool) -> Result<(), ConvergeError> {
         println!("  [{tag}] {:<18} {}", check.name, check.detail);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config(phi_window: u32, disabled_window: u32, max_output_tokens: u32) -> Config {
+        let toml = format!(
+            r#"[general]
+default_strategy = "adaptive"
+default_consensus = "hybrid"
+seed = 42
+temperature = 0.2
+
+[security]
+allow_public_endpoints = true
+
+[[models]]
+id = "qwen"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8000/v1"
+model = "qwen2.5:3b"
+family = "qwen"
+context_window = 32768
+enabled = true
+
+[[models]]
+id = "claude"
+provider = "anthropic"
+endpoint = "http://127.0.0.1:8001/v1"
+model = "claude-sonnet-4-5"
+family = "anthropic"
+context_window = 32768
+enabled = true
+
+[[models]]
+id = "phi"
+provider = "gemini"
+endpoint = "http://127.0.0.1:8002/v1beta"
+model = "gemini-2.5-flash"
+family = "gemini"
+context_window = {phi_window}
+enabled = true
+
+[[models]]
+id = "disabled-tiny"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8003/v1"
+model = "tiny"
+family = "tiny"
+context_window = {disabled_window}
+enabled = false
+"#
+        );
+        let mut cfg = Config::parse(&toml).expect("valid config");
+        cfg.budget.max_output_tokens = max_output_tokens;
+        cfg
+    }
+
+    #[test]
+    fn check_context_windows_ok_when_enabled_models_fit_and_ignores_disabled() {
+        let cfg = test_config(8192, 128, 4096);
+        let check = check_context_windows(&cfg);
+        assert_eq!(check.name, "context_windows");
+        assert_eq!(check.status, DoctorStatus::Ok);
+        assert!(
+            check.detail.contains("3 enabled model(s)"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn check_context_windows_warns_when_enabled_model_is_smaller_than_max_output() {
+        let cfg = test_config(300, 32768, 4096);
+        let check = check_context_windows(&cfg);
+        assert_eq!(check.name, "context_windows");
+        assert_eq!(check.status, DoctorStatus::Warn);
+        assert!(
+            check
+                .detail
+                .contains("phi (context_window=300, max_output_tokens=4096)"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("MIN_OUTPUT_TOKENS"),
+            "{}",
+            check.detail
+        );
+    }
 }

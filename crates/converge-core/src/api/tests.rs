@@ -3600,3 +3600,524 @@ sandbox = "container"
         );
     }
 }
+
+#[tokio::test]
+async fn context_window_precheck_clamps_generation_skips_overflow_and_replays() {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled.clear();
+    cfg.consensus.minimum_quality_score = 5.0;
+    cfg.budget.max_rounds = 1;
+    // Set phi context_window = 560 so generation fits (with clamping below 4096) while larger
+    // review/synthesis prompts overflow below MIN_OUTPUT_TOKENS (256).
+    cfg.models[2].context_window = 560;
+
+    let (_provider, converge) = profiled(&path, Duration::ZERO, cfg).await;
+    let mut task = Task::new(
+        "Summarize the deployment incident timeline, list root causes, and propose mitigations.",
+    );
+    task.task_type = TaskType::Analysis;
+
+    let result = converge.execute(task).await.unwrap();
+    assert!(
+        result.flags.contains(&Flag::ContextOverflow),
+        "flags: {:?}",
+        result.flags
+    );
+
+    let requests = storage::load_llm_requests(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap();
+    let phi_reqs: Vec<_> = requests
+        .iter()
+        .filter(|row| row.model_id == "phi")
+        .collect();
+    assert_eq!(
+        phi_reqs.len(),
+        1,
+        "only clamped generation ran for phi; review/synthesis overflow skipped: {:?}",
+        phi_reqs
+            .iter()
+            .map(|r| &r.idempotency_key)
+            .collect::<Vec<_>>()
+    );
+    let gen_json: serde_json::Value = serde_json::from_str(&phi_reqs[0].request_json).unwrap();
+    let clamped = gen_json["max_output_tokens"].as_u64().unwrap();
+    assert!((256..4096).contains(&clamped), "clamped={clamped}");
+
+    let replies = storage::load_replies(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap();
+    assert!(
+        !replies
+            .iter()
+            .any(|row| row.model_id == "phi" && row.phase == storage::LlmPhase::Review),
+        "overflowing review request must not write an llm_requests row"
+    );
+
+    let events = storage::load_events(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap();
+    assert!(events.iter().any(|e| e.kind == "context_overflow"));
+
+    let replayed = converge.replay(result.run_id).await.unwrap();
+    assert_eq!(replayed, result);
+
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn context_window_precheck_skips_overflowing_revision_and_replays() {
+    struct JsonRevisionOverflowProvider;
+
+    #[async_trait::async_trait]
+    impl ModelProvider for JsonRevisionOverflowProvider {
+        async fn generate(
+            &self,
+            request: GenerationRequest,
+        ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+            let is_revision = request
+                .system_prompt
+                .starts_with("You are revising your own previous answer");
+            let content = if is_revision {
+                if request.model == "Gemma-3-4B" {
+                    r#"{"ok":true}"#.to_string()
+                } else {
+                    "not json".to_string()
+                }
+            } else if request.model == "phi4-mini" {
+                // Short enough to generate cleanly under clamping, large enough to overflow revision
+                // once REVISION_SYSTEM and VALIDATION_FEEDBACK are prepended.
+                format!("not valid json {}", "x".repeat(600))
+            } else {
+                "not valid json".to_string()
+            };
+            Ok(converge_providers::GenerationResponse {
+                content,
+                finish_reason: FinishReason::Stop,
+                input_tokens: Some(20),
+                output_tokens: Some(10),
+                latency_ms: 1,
+            })
+        }
+
+        async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+            Ok(ProviderHealth {
+                healthy: true,
+                latency_ms: Some(0),
+                message: None,
+            })
+        }
+    }
+
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec![crate::validators::JsonSchemaValidator::NAME.to_string()];
+    cfg.budget.max_rounds = 2;
+    cfg.models[2].context_window = 560;
+
+    let converge = Converge::with_provider(cfg, Arc::new(JsonRevisionOverflowProvider))
+        .await
+        .unwrap();
+    let mut task = Task::new("Return a JSON object matching the schema");
+    task.task_type = TaskType::Generation;
+    task.consensus_mode = converge_models::ConsensusMode::VerifyOnly;
+    task.expected_output = Some(
+        r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#.into(),
+    );
+
+    let result = converge.execute(task).await.unwrap();
+    assert_eq!(result.termination, TerminationReason::Converged);
+    assert_eq!(result.validation.status, ValidationState::Passed);
+    assert!(
+        result.flags.contains(&Flag::ContextOverflow),
+        "flags: {:?}",
+        result.flags
+    );
+
+    let events = storage::load_events(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap();
+    assert!(
+        events.iter().any(|event| {
+            event.kind == "context_overflow"
+                && serde_json::from_str::<serde_json::Value>(&event.payload)
+                    .is_ok_and(|p| p["model"] == "phi" && p["phase"] == "revision")
+        }),
+        "expected revision context_overflow event for phi: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.kind == "revision_failed"
+                && serde_json::from_str::<serde_json::Value>(&event.payload)
+                    .is_ok_and(|p| p["model_id"] == "phi")
+        }),
+        "expected revision_failed event for phi: {events:?}"
+    );
+
+    let replies = storage::load_replies(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap();
+    assert!(
+        !replies
+            .iter()
+            .any(|row| row.model_id == "phi" && row.phase == storage::LlmPhase::Revision),
+        "overflowing revision request must not record an llm_requests row"
+    );
+
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn context_window_precheck_skips_overflowing_synthesis_and_falls_back() {
+    struct SynthesisOverflowProvider {
+        inner: Scripted,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SynthesisOverflowProvider {
+        async fn generate(
+            &self,
+            request: GenerationRequest,
+        ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+            let is_generation = request.system_prompt == crate::templates::GENERATION_SYSTEM;
+            if is_generation && request.model == "Claude-Test" {
+                return Err(ProviderError::Network(
+                    "simulated generation outage for non-producer reviewer".into(),
+                ));
+            }
+            if is_generation && matches!(request.model.as_str(), "Gemma-3-4B" | "Qwen2.5-3B") {
+                return Ok(converge_providers::GenerationResponse {
+                    content: format!("answer from {} {}", request.model, "word ".repeat(180)),
+                    finish_reason: FinishReason::Stop,
+                    input_tokens: Some(20),
+                    output_tokens: Some(120),
+                    latency_ms: 1,
+                });
+            }
+            if request
+                .system_prompt
+                .starts_with("You are an anonymous reviewer")
+            {
+                let mut pairs: Vec<(Uuid, bool)> = request
+                    .user_prompt
+                    .split("CANDIDATE ")
+                    .skip(1)
+                    .filter_map(|section| {
+                        let (id_str, body) = section.split_once(':')?;
+                        let id = Uuid::parse_str(id_str.trim()).ok()?;
+                        let is_long = body.contains("word ");
+                        Some((id, is_long))
+                    })
+                    .collect();
+                // Rank long answers (Gemma and Qwen) first so zphi is never top-2 and is
+                // selected as the third-party synthesizer.
+                pairs.sort_by_key(|(_, is_long)| !*is_long);
+                let groups: Vec<String> = pairs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (id, _))| {
+                        format!(r#"{{"rank":{index},"candidate_ids":["{id}"]}}"#)
+                    })
+                    .collect();
+                let scores: Vec<String> = pairs
+                    .iter()
+                    .map(|(id, is_long)| {
+                        let s = if *is_long { 8 } else { 5 };
+                        format!(
+                            r#"{{"candidate_id":"{id}","correctness":{s},"completeness":{s},
+                                "reasoning":{s},"practicality":{s}}}"#
+                        )
+                    })
+                    .collect();
+                return Ok(converge_providers::GenerationResponse {
+                    content: format!(
+                        r#"{{"ranking":[{}],"scores":[{}],"confidence":0.9}}"#,
+                        groups.join(","),
+                        scores.join(",")
+                    ),
+                    finish_reason: FinishReason::Stop,
+                    input_tokens: Some(20),
+                    output_tokens: Some(30),
+                    latency_ms: 1,
+                });
+            }
+            self.inner.generate(request).await
+        }
+
+        async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+            self.inner.health_check().await
+        }
+    }
+
+    let path = temp_path();
+    let cfg = Config::parse(&format!(
+        r#"
+[general]
+default_strategy = "adaptive"
+default_consensus = "hybrid"
+database = "{}"
+seed = 42
+temperature = 0.2
+
+[orchestration]
+initial_models = 4
+min_successful_generations = 3
+minimum_reviewers = 2
+max_reviewers = 5
+reviewer_add_below = 0.75
+critical_disagreement_below = 0.40
+reviewer_add_confidence_below = 0.5
+minimum_model_diversity = 2
+exploration_epsilon = 0.15
+profile_prior = 0.5
+profile_prior_weight = 3
+
+[consensus]
+minimum_quality_score = 7.0
+min_score_gap = 0.5
+low_confidence_below = 0.45
+high_confidence_above = 0.70
+
+[budget]
+max_rounds = 1
+max_models = 4
+max_parallel_requests = 5
+max_requests = 80
+max_total_tokens = 200000
+max_output_tokens = 4096
+run_timeout_seconds = 600
+request_timeout_seconds = 120
+connect_timeout_seconds = 10
+
+[network]
+max_retries = 0
+
+[validators]
+enabled = []
+timeout_seconds = 30
+sandbox = "none"
+
+[[models]]
+id = "claude"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8003/v1"
+model = "Claude-Test"
+family = "claude"
+context_window = 32768
+enabled = true
+
+[[models]]
+id = "gemma"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8001/v1"
+model = "Gemma-3-4B"
+family = "gemma"
+context_window = 32768
+enabled = true
+
+[[models]]
+id = "qwen"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8000/v1"
+model = "Qwen2.5-3B"
+family = "qwen"
+context_window = 32768
+enabled = true
+
+[[models]]
+id = "zphi"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8002/v1"
+model = "phi4-mini"
+family = "phi"
+context_window = 760
+enabled = true
+"#,
+        path.display()
+    ))
+    .unwrap();
+
+    let converge = Converge::with_provider(
+        cfg,
+        Arc::new(SynthesisOverflowProvider {
+            inner: Scripted {
+                calls: Mutex::new(0),
+            },
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut task = Task::new("Summarize deployment status");
+    task.task_type = TaskType::Analysis;
+    let result = converge.execute(task).await.unwrap();
+
+    assert_eq!(result.final_source, FinalSource::Fallback);
+    assert!(
+        result.flags.contains(&Flag::ContextOverflow),
+        "flags: {:?}",
+        result.flags
+    );
+
+    let events = storage::load_events(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap();
+    assert!(
+        events.iter().any(|event| {
+            event.kind == "context_overflow"
+                && serde_json::from_str::<serde_json::Value>(&event.payload)
+                    .is_ok_and(|p| p["model"] == "zphi" && p["phase"] == "synthesis")
+        }),
+        "expected synthesis context_overflow event for zphi: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.kind == "synthesis_attempted"),
+        "synthesis_attempted must not emit when pre-check overflows: {events:?}"
+    );
+
+    let replies = storage::load_replies(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap();
+    assert!(
+        !replies
+            .iter()
+            .any(|row| row.phase == storage::LlmPhase::Synthesis),
+        "overflowing synthesis request must not write an llm_requests row"
+    );
+
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn custom_subword_estimator_allows_prompt_that_conservative_estimator_overflows() {
+    // 1200 ASCII alpha bytes: ConservativeByteEstimator (~bytes/3 = 400 + framing/system)
+    // overflows context_window = 850 under MIN_OUTPUT_TOKENS + CONTEXT_SAFETY_MARGIN, whereas
+    // SubwordHeuristicEstimator (bytes/4 = 300 + framing/system) fits cleanly.
+    let long_task_text = "a".repeat(1200);
+    let make_cfg = |db: &Path| {
+        let mut cfg = config(db);
+        cfg.validators.enabled.clear();
+        cfg.budget.max_rounds = 1;
+        cfg.budget.max_models = 4;
+        cfg.orchestration.initial_models = 4;
+        cfg.orchestration.min_successful_generations = 3;
+        cfg.models[2].context_window = 850;
+        let mut extra = cfg.models[0].clone();
+        extra.id = "claude".to_string();
+        extra.family = "claude".to_string();
+        extra.endpoint = "http://127.0.0.1:8003/v1".to_string();
+        extra.model_name = "claude-sonnet-4-5".to_string();
+        cfg.models.push(extra);
+        cfg
+    };
+
+    let path_conservative = temp_path();
+    let conv_conservative = Converge::with_provider(
+        make_cfg(&path_conservative),
+        Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+    )
+    .await
+    .unwrap();
+    let mut task_a = Task::new(&long_task_text);
+    task_a.consensus_mode = converge_models::ConsensusMode::VerifyOnly;
+    let res_conservative = conv_conservative.execute(task_a).await.unwrap();
+    assert!(
+        res_conservative.flags.contains(&Flag::ContextOverflow),
+        "conservative estimator should overflow phi generation: {:?}",
+        res_conservative.flags
+    );
+    assert!(
+        storage::has_event(
+            &conv_conservative.engine.pool,
+            res_conservative.run_id,
+            "context_overflow"
+        )
+        .await
+        .unwrap()
+    );
+    close_databases(&[&conv_conservative.engine.pool], &path_conservative).await;
+
+    let path_subword = temp_path();
+    let conv_subword = Converge::with_provider(
+        make_cfg(&path_subword),
+        Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+    )
+    .await
+    .unwrap();
+    conv_subword.set_token_estimator(Arc::new(crate::budget::SubwordHeuristicEstimator));
+    let mut task_b = Task::new(&long_task_text);
+    task_b.consensus_mode = converge_models::ConsensusMode::VerifyOnly;
+    let res_subword = conv_subword.execute(task_b).await.unwrap();
+    assert!(
+        !res_subword.flags.contains(&Flag::ContextOverflow),
+        "subword estimator should fit prompt cleanly without overflow: {:?}",
+        res_subword.flags
+    );
+    assert!(
+        !storage::has_event(
+            &conv_subword.engine.pool,
+            res_subword.run_id,
+            "context_overflow"
+        )
+        .await
+        .unwrap()
+    );
+    close_databases(&[&conv_subword.engine.pool], &path_subword).await;
+}
+
+#[tokio::test]
+async fn execute_stream_emits_generation_context_overflow_event() {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled.clear();
+    cfg.budget.max_rounds = 1;
+    cfg.budget.max_models = 4;
+    cfg.orchestration.initial_models = 4;
+    cfg.orchestration.min_successful_generations = 3;
+    cfg.models[2].context_window = 300;
+    let mut extra = cfg.models[0].clone();
+    extra.id = "claude".to_string();
+    extra.family = "claude".to_string();
+    extra.endpoint = "http://127.0.0.1:8003/v1".to_string();
+    extra.model_name = "claude-sonnet-4-5".to_string();
+    cfg.models.push(extra);
+
+    let converge = Converge::with_provider(
+        cfg,
+        Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut task = Task::new("Summarize deployment status");
+    task.consensus_mode = converge_models::ConsensusMode::RankOnly;
+    let mut stream = converge.execute_stream(task, ExecuteOptions::default());
+
+    let mut saw_gen_overflow = false;
+    while let Some(event) = stream.next_event().await {
+        if event.kind == "context_overflow"
+            && event.payload["model"] == "phi"
+            && event.payload["phase"] == "generation"
+        {
+            saw_gen_overflow = true;
+        }
+    }
+    let result = stream.finish().await.unwrap();
+    assert!(
+        saw_gen_overflow,
+        "RunStream must receive generation-phase context_overflow events"
+    );
+    assert!(result.flags.contains(&Flag::ContextOverflow));
+    close_databases(&[&converge.engine.pool], &path).await;
+}

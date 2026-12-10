@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+use crate::budget::TokenEstimator;
 use crate::storage::{self, Job, LlmPhase, LlmRequestRecord, RequestStatus, RunEvent};
 
 /// §8.3: the first pause is the base, each retry doubles it.
@@ -79,6 +80,33 @@ fn backoff(attempt: u32, err: &ProviderError) -> Duration {
         _ => BACKOFF_BASE.saturating_mul(1u32 << attempt.saturating_sub(1).min(10)),
     };
     wait.min(MAX_BACKOFF)
+}
+
+/// §3.6 pre-request context-window check: fits or shrinks `request.max_output_tokens`, or
+/// returns [`ProviderError::ContextOverflow`] before any row is written or request sent.
+pub(crate) fn apply_context_window(
+    request: &mut GenerationRequest,
+    context_window: u32,
+    estimator: &dyn TokenEstimator,
+) -> Result<(), ProviderError> {
+    let adjusted = crate::budget::fit_request_context(
+        estimator,
+        &request.system_prompt,
+        &request.user_prompt,
+        request.max_output_tokens,
+        context_window,
+    )?;
+    if adjusted < request.max_output_tokens {
+        tracing::debug!(
+            model = %request.model,
+            requested = request.max_output_tokens,
+            adjusted,
+            context_window,
+            "clamping max_output_tokens to fit context_window"
+        );
+        request.max_output_tokens = adjusted;
+    }
+    Ok(())
 }
 
 /// §8.3: the row is written before the request starts, so a crash or a quorum abort

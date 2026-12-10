@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use super::Engine;
 use super::decide::{
-    RoundState, active_set, decide, limits, needs_verify_repair, quality_gap, round_state,
-    round1_early_converged, tokens, validators_enabled, zero_review_active,
+    DecisionInput, RoundState, active_set, decide, limits, needs_verify_repair, quality_gap,
+    round_state, round1_early_converged, tokens, validators_enabled, zero_review_active,
 };
 use super::phases::{ReviewRound, RevisionRound, SynthesisRound};
 use crate::rubric::Rubric;
@@ -352,15 +352,17 @@ impl Engine {
         .await?;
         let estimator = self.token_estimator();
         let spent = storage::spent_with_estimator(&self.pool, run_id, &*estimator).await?;
-        let result = decide(
-            &self.config,
+        let context_overflow = storage::has_event(&self.pool, run_id, "context_overflow").await?;
+        let result = decide(&DecisionInput {
+            config: &self.config,
             task,
-            &candidates,
-            &sessions,
+            candidates: &candidates,
+            sessions: &sessions,
             run_id,
             spent,
-            &profiles,
-        )?;
+            profiles: &profiles,
+            context_overflow,
+        })?;
         self.decision_events(run_id, result.rounds, &result).await?;
         storage::save_result(&self.pool, &result).await?;
         // §7.7: the checkpoint names the round that would run next.
@@ -453,6 +455,11 @@ impl Engine {
             ..
         } = ctx;
         let generation = Instant::now();
+        let sink = self
+            .event_sinks
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&run_id).cloned());
         let active = orchestration::GenerationRound {
             run_id,
             round,
@@ -470,7 +477,12 @@ impl Engine {
             request_timeout: Duration::from_secs(budget.request_timeout_seconds),
             max_retries: self.config.network.max_retries,
         }
-        .generate(&self.pool, Arc::clone(&self.provider))
+        .generate_with_sink(
+            &self.pool,
+            Arc::clone(&self.provider),
+            &*self.token_estimator(),
+            sink.as_ref(),
+        )
         .await?
         .candidates;
         let (input_tokens, output_tokens) = tokens(&active);

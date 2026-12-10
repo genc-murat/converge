@@ -179,7 +179,9 @@ pub async fn save_round(
 /// §7.7/§11.4: a resumed run re-runs the round its checkpoint names. A timeout or a crash can
 /// leave that round half-written, so its rows go before the round is regenerated: otherwise
 /// the new answers sit beside the old ones and replay reads the old sessions against the new
-/// replies. `llm_requests` stays — its recorded answers keep the re-run from spending again.
+/// replies. `llm_requests` stays — its recorded answers keep the re-run from spending again;
+/// `context_overflow` events from the discarded round are cleared so a resumed run with a larger
+/// `context_window` does not inherit a stale `Flag::ContextOverflow`.
 pub async fn discard_round(
     pool: &SqlitePool,
     run_id: Uuid,
@@ -201,6 +203,14 @@ pub async fn discard_round(
         .await
         .map_err(storage_error)?;
     }
+    sqlx::query(
+        "DELETE FROM run_events WHERE run_id = ?1 AND round = ?2 AND kind = 'context_overflow'",
+    )
+    .bind(run_id.to_string())
+    .bind(i64::from(round))
+    .execute(&mut *transaction)
+    .await
+    .map_err(storage_error)?;
     transaction.commit().await.map_err(storage_error)
 }
 
@@ -312,6 +322,19 @@ pub async fn load_events(pool: &SqlitePool, run_id: Uuid) -> Result<Vec<EventRow
             })
         })
         .collect()
+}
+
+/// Returns whether any event with `kind` has been recorded for `run_id`.
+pub async fn has_event(pool: &SqlitePool, run_id: Uuid, kind: &str) -> Result<bool, ConvergeError> {
+    let row = sqlx::query(
+        "SELECT EXISTS(SELECT 1 FROM run_events WHERE run_id = ?1 AND kind = ?2) AS found",
+    )
+    .bind(run_id.to_string())
+    .bind(kind)
+    .fetch_one(pool)
+    .await
+    .map_err(storage_error)?;
+    Ok(integer(&row, "found")? != 0)
 }
 
 /// §9 `runs cancel`: the one column the command writes, with the run's data untouched. A

@@ -28,6 +28,7 @@ use sqlx::SqlitePool;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+use crate::budget::{ConservativeByteEstimator, TokenEstimator};
 use crate::concurrency;
 use crate::data;
 use crate::request;
@@ -65,12 +66,36 @@ pub struct GeneratedRound {
 }
 
 impl GenerationRound<'_> {
-    /// Generates every model's answer concurrently, then records the candidates with
-    /// `storage::save_candidates` (the checkpoint stays with `drive`).
+    /// Generates every model's answer concurrently under [`ConservativeByteEstimator`], then
+    /// records the candidates with `storage::save_candidates` (the checkpoint stays with `drive`).
     pub async fn generate(
         &self,
         pool: &SqlitePool,
         provider: Arc<dyn ModelProvider>,
+    ) -> Result<GeneratedRound, ConvergeError> {
+        self.generate_with_estimator(pool, provider, &ConservativeByteEstimator)
+            .await
+    }
+
+    /// Generates every model's answer concurrently using `estimator` for the §3.6
+    /// pre-request `context_window` check, then records candidates with
+    /// `storage::save_candidates`.
+    pub async fn generate_with_estimator(
+        &self,
+        pool: &SqlitePool,
+        provider: Arc<dyn ModelProvider>,
+        estimator: &dyn TokenEstimator,
+    ) -> Result<GeneratedRound, ConvergeError> {
+        self.generate_with_sink(pool, provider, estimator, None)
+            .await
+    }
+
+    pub(crate) async fn generate_with_sink(
+        &self,
+        pool: &SqlitePool,
+        provider: Arc<dyn ModelProvider>,
+        estimator: &dyn TokenEstimator,
+        sink: Option<&tokio::sync::mpsc::UnboundedSender<crate::api::ProgressEvent>>,
     ) -> Result<GeneratedRound, ConvergeError> {
         // §7.7: a round below the checkpoint already ran, and generating it again
         // would duplicate candidates and spend requests on a repeated round.
@@ -102,8 +127,10 @@ impl GenerationRound<'_> {
         ));
         let mut tasks = JoinSet::new();
         let mut outstanding: BTreeSet<String> = BTreeSet::new();
+        let mut overflow_count: usize = 0;
+        let mut last_overflow: Option<(u64, u64)> = None;
         for model in self.models {
-            let request = GenerationRequest {
+            let mut request = GenerationRequest {
                 model: model.model_name.clone(),
                 system_prompt: system_prompt.clone(),
                 user_prompt: self.user_prompt()?,
@@ -113,6 +140,45 @@ impl GenerationRound<'_> {
                 response_format: None,
                 endpoint_id: Some(model.id.clone()),
             };
+            // §3.6 pre-check: shrink `max_output_tokens` to fit, or skip before writing a
+            // request row / contacting the provider when < 256 tokens remain.
+            if let Err(err) =
+                request::apply_context_window(&mut request, model.context_window, estimator)
+            {
+                let ProviderError::ContextOverflow { prompt, max_output } = err else {
+                    return Err(ConvergeError::Provider(err));
+                };
+                overflow_count += 1;
+                last_overflow = Some((prompt, max_output));
+                let overflow_payload = serde_json::json!({
+                    "model": model.id,
+                    "phase": "generation",
+                    "prompt_tokens": prompt,
+                    "max_output_tokens": max_output,
+                    "context_window": model.context_window,
+                });
+                emit_round_event(
+                    pool,
+                    sink,
+                    self.run_id,
+                    self.round,
+                    "context_overflow",
+                    overflow_payload,
+                )
+                .await?;
+                let failed_payload =
+                    serde_json::json!({ "model": model.id, "error": err.to_string() });
+                emit_round_event(
+                    pool,
+                    sink,
+                    self.run_id,
+                    self.round,
+                    "generation_failed",
+                    failed_payload,
+                )
+                .await?;
+                continue;
+            }
             let model_id = model.id.clone();
             outstanding.insert(model_id.clone());
             // §8.3: the request's row exists before it starts, so the round can mark
@@ -173,17 +239,14 @@ impl GenerationRound<'_> {
                 Err(ConvergeError::Provider(err)) => {
                     tracing::debug!(%model_id, %err, "generation request failed");
                     let payload =
-                        serde_json::json!({ "model": model_id, "error": err.to_string() })
-                            .to_string();
-                    storage::append_event(
+                        serde_json::json!({ "model": model_id, "error": err.to_string() });
+                    emit_round_event(
                         pool,
-                        &storage::RunEvent {
-                            run_id: self.run_id,
-                            round: Some(self.round),
-                            kind: "generation_failed",
-                            payload: &payload,
-                            created_at: Utc::now(),
-                        },
+                        sink,
+                        self.run_id,
+                        self.round,
+                        "generation_failed",
+                        payload,
                     )
                     .await?;
                 }
@@ -212,6 +275,15 @@ impl GenerationRound<'_> {
         candidates.sort_by(|left, right| left.model_id.cmp(&right.model_id));
 
         if candidates.len() < self.min_successful_generations {
+            if candidates.is_empty() && overflow_count > 0 && overflow_count == self.models.len() {
+                if let Some((prompt, max_output)) = last_overflow {
+                    storage::fail_run(pool, self.run_id).await?;
+                    return Err(ConvergeError::Provider(ProviderError::ContextOverflow {
+                        prompt,
+                        max_output,
+                    }));
+                }
+            }
             // §12.1: no answer at all plus a sick endpoint is a provider failure
             // (`run_failed`), not a phase decision (`InsufficientCandidates`).
             if candidates.is_empty() {
@@ -352,6 +424,39 @@ pub async fn resume(pool: &SqlitePool, run_id: Uuid) -> Result<ResumePoint, Conv
         candidates,
         next_round,
     })
+}
+
+async fn emit_round_event(
+    pool: &SqlitePool,
+    sink: Option<&tokio::sync::mpsc::UnboundedSender<crate::api::ProgressEvent>>,
+    run_id: Uuid,
+    round: u8,
+    kind: &str,
+    payload: serde_json::Value,
+) -> Result<(), ConvergeError> {
+    let timestamp = Utc::now();
+    let payload_text = payload.to_string();
+    storage::append_event(
+        pool,
+        &storage::RunEvent {
+            run_id,
+            round: Some(round),
+            kind,
+            payload: &payload_text,
+            created_at: timestamp,
+        },
+    )
+    .await?;
+    if let Some(tx) = sink {
+        let _ = tx.send(crate::api::ProgressEvent {
+            run_id,
+            round: Some(round),
+            kind: kind.to_string(),
+            payload,
+            timestamp,
+        });
+    }
+    Ok(())
 }
 
 /// The §12.1 reading of a round that produced no answer: an endpoint that reports
@@ -1276,5 +1381,128 @@ mod tests {
     async fn close(pool: SqlitePool, path: &Path) {
         pool.close().await;
         storage::remove_database(path);
+    }
+
+    #[tokio::test]
+    async fn generation_clamps_max_output_tokens_and_skips_overflow_without_spending_row() {
+        let provider = Arc::new(ScriptedProvider {
+            script: vec![
+                ("Qwen2.5-3B", Duration::ZERO, Some(FinishReason::Stop)),
+                ("Gemma-3-4B", Duration::ZERO, Some(FinishReason::Stop)),
+                ("phi4-mini", Duration::ZERO, Some(FinishReason::Stop)),
+                ("mistral:7b", Duration::ZERO, Some(FinishReason::Stop)),
+            ],
+            failures: vec![],
+            health: Ok(ProviderHealth {
+                healthy: true,
+                latency_ms: Some(0),
+                message: None,
+            }),
+            calls: Default::default(),
+        });
+        let typed: Arc<dyn ModelProvider> = provider.clone();
+        let (pool, path, task, run_id) = setup().await;
+        let prompt_tokens = crate::budget::est_prompt(
+            templates::GENERATION_SYSTEM,
+            &GenerationRound {
+                run_id,
+                round: 1,
+                task: &task,
+                models: &[],
+                temperature: 0.2,
+                max_output_tokens: 4096,
+                seed: 42,
+                min_successful_generations: 3,
+                max_parallel_requests: 5,
+                request_timeout: Duration::from_secs(1),
+                max_retries: 0,
+            }
+            .user_prompt()
+            .unwrap(),
+        );
+        let mut models = portfolio();
+        // Model 0 (`qwen`): overflows (< 256 headroom left when prompt exceeds window).
+        models[0].context_window = (prompt_tokens + 100) as u32;
+        // Model 1 (`gemma`): tight window that still leaves >= 256 tokens -> clamps `max_output_tokens`.
+        models[1].context_window = (prompt_tokens + 64 + 300) as u32;
+        models.push(model("mistral", "mistral:7b", "mistral"));
+
+        let generated = GenerationRound {
+            max_output_tokens: 4096,
+            min_successful_generations: 3,
+            ..round(run_id, &task, &models)
+        }
+        .generate(&pool, typed)
+        .await
+        .unwrap();
+
+        assert_eq!(generated.candidates.len(), 3);
+        assert_eq!(
+            provider.calls_for("Qwen2.5-3B"),
+            0,
+            "overflow skips provider call"
+        );
+        let requests = storage::load_llm_requests(&pool, run_id).await.unwrap();
+        assert!(
+            !requests.iter().any(|row| row.model_id == "qwen"),
+            "overflowing model must not spend an llm_requests row"
+        );
+        let gemma_req = requests
+            .iter()
+            .find(|row| row.model_id == "gemma")
+            .expect("gemma ran");
+        let parsed: serde_json::Value = serde_json::from_str(&gemma_req.request_json).unwrap();
+        assert_eq!(parsed["max_output_tokens"], 300);
+        let events = storage::load_events(&pool, run_id).await.unwrap();
+        assert!(events.iter().any(|event| event.kind == "context_overflow"));
+
+        close(pool, &path).await;
+    }
+
+    #[tokio::test]
+    async fn generation_returns_context_overflow_when_all_models_overflow() {
+        let provider = Arc::new(ScriptedProvider {
+            script: vec![],
+            failures: vec![],
+            health: Ok(ProviderHealth {
+                healthy: true,
+                latency_ms: Some(0),
+                message: None,
+            }),
+            calls: Default::default(),
+        });
+        let typed: Arc<dyn ModelProvider> = provider.clone();
+        let (pool, path, task, run_id) = setup().await;
+        let mut models = portfolio();
+        for model in &mut models {
+            model.context_window = 64;
+        }
+        let err = GenerationRound {
+            max_output_tokens: 1024,
+            ..round(run_id, &task, &models)
+        }
+        .generate(&pool, typed)
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConvergeError::Provider(ProviderError::ContextOverflow { .. })
+        ));
+        assert!(
+            storage::load_llm_requests(&pool, run_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            storage::load_run(&pool, run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            RunStatus::Failed
+        );
+
+        close(pool, &path).await;
     }
 }

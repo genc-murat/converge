@@ -637,6 +637,65 @@ async fn discarding_a_round_keeps_the_others_and_the_replies() {
     close(pool, &path).await;
 }
 
+#[tokio::test]
+async fn discard_round_clears_context_overflow_for_target_round_only() {
+    let path = temp_path();
+    let pool = open(&path).await.unwrap();
+    let run_id = seed_run(&pool).await;
+    let now = Utc::now();
+    for (round, kind, payload) in [
+        (
+            1,
+            "context_overflow",
+            r#"{"model":"phi","phase":"generation"}"#,
+        ),
+        (2, "context_overflow", r#"{"model":"phi","phase":"review"}"#),
+        (2, "generation_completed", r#"{"candidates":3}"#),
+    ] {
+        append_event(
+            &pool,
+            &RunEvent {
+                run_id,
+                round: Some(round),
+                kind,
+                payload,
+                created_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    discard_round(&pool, run_id, 2).await.unwrap();
+
+    let events = load_events(&pool, run_id).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.round == Some(1) && event.kind == "context_overflow"),
+        "round 1 context_overflow must stay intact: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.round == Some(2) && event.kind == "context_overflow"),
+        "round 2 context_overflow must be cleared: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.round == Some(2) && event.kind == "generation_completed"),
+        "non-overflow events on round 2 must stay intact: {events:?}"
+    );
+    assert!(has_event(&pool, run_id, "context_overflow").await.unwrap());
+
+    // Discarding round 1 clears the remaining context_overflow event too.
+    discard_round(&pool, run_id, 1).await.unwrap();
+    assert!(!has_event(&pool, run_id, "context_overflow").await.unwrap());
+
+    close(pool, &path).await;
+}
+
 fn candidate(
     run_id: Uuid,
     round: u8,

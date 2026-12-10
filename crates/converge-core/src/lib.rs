@@ -30,7 +30,9 @@ pub use api::{
     parse_strategy, parse_task_type, task_from_file, task_from_toml,
 };
 pub use budget::{
-    ConservativeByteEstimator, SubwordHeuristicEstimator, TokenEstimator, estimate_text_tokens,
+    CONTEXT_SAFETY_MARGIN, ConservativeByteEstimator, MIN_OUTPUT_TOKENS, SubwordHeuristicEstimator,
+    TokenEstimator, est_prompt, est_prompt_with, estimate_text_tokens, fit_context_window,
+    fit_request_context,
 };
 pub use config::Config;
 pub use converge_models as models;

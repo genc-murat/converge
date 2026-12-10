@@ -437,6 +437,13 @@ impl Config {
                     format!("model `{}` needs a non-empty `id` and `model`", model.id),
                 );
             }
+            if model.context_window == 0 {
+                push_rule(
+                    violations,
+                    2,
+                    format!("model `{}`: context_window must be > 0", model.id),
+                );
+            }
             if !seen.insert(model.id.as_str()) {
                 push_rule(violations, 2, format!("duplicate model id `{}`", model.id));
             }
@@ -1364,6 +1371,17 @@ api_key_env = "GEMINI_API_KEY"
         assert_eq!(
             cfg.default_strategy_for(TaskType::Generation),
             Strategy::AllModels
+        );
+    }
+
+    #[test]
+    fn context_window_zero_is_rejected_by_rule_2() {
+        let mut raw = example_config();
+        raw = raw.replacen("context_window = 32768", "context_window = 0", 1);
+        let err = Config::parse(&raw).unwrap_err();
+        assert!(
+            err.to_string().contains("context_window must be > 0"),
+            "{err}"
         );
     }
 }

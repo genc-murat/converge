@@ -21,6 +21,7 @@ use super::decide::{
     zero_review_active,
 };
 use super::stream::{EventSinks, emit_event};
+use crate::budget::TokenEstimator;
 use crate::request::{Policy, Record};
 use crate::rubric::Rubric;
 use crate::storage::{self, Job, LlmPhase};
@@ -143,6 +144,7 @@ async fn reviewer_session(
     pool: &SqlitePool,
     sinks: &EventSinks,
     provider: &dyn ModelProvider,
+    estimator: Arc<dyn TokenEstimator>,
     seed: u64,
     temperature: f32,
     job: ReviewJob,
@@ -154,7 +156,7 @@ async fn reviewer_session(
         round: job.round,
         model_id: &job.model.id,
     };
-    let request = GenerationRequest {
+    let mut request = GenerationRequest {
         model: job.model.model_name.clone(),
         system_prompt: review::system_prompt().to_string(),
         user_prompt: job.prompt.clone(),
@@ -168,6 +170,29 @@ async fn reviewer_session(
             .then(review::response_format_schema),
         endpoint_id: Some(job.model.id.clone()),
     };
+    if let Err(err) =
+        crate::request::apply_context_window(&mut request, job.model.context_window, &*estimator)
+    {
+        let ProviderError::ContextOverflow { prompt, max_output } = err else {
+            return Err(ConvergeError::Provider(err));
+        };
+        emit_event(
+            pool,
+            sinks,
+            job.run_id,
+            Some(job.round),
+            "context_overflow",
+            serde_json::json!({
+                "model": job.model.id,
+                "phase": job.job.phase(),
+                "prompt_tokens": prompt,
+                "max_output_tokens": max_output,
+                "context_window": job.model.context_window,
+            }),
+        )
+        .await?;
+        return Ok(None);
+    }
     let Some(reply) = review_reply(pool, provider, &record, request.clone(), job.policy).await?
     else {
         return Ok(None);
@@ -597,11 +622,13 @@ impl Engine {
             &self.config.models,
             budget.max_parallel_requests,
         ));
+        let estimator = self.token_estimator();
         let mut tasks = JoinSet::new();
         for (position, job) in jobs.into_iter().enumerate() {
             let endpoint = job.model.endpoint.clone();
             let limiter = Arc::clone(&limiter);
             let provider = Arc::clone(&self.provider);
+            let estimator = Arc::clone(&estimator);
             let pool = self.pool.clone();
             let sinks = Arc::clone(&self.event_sinks);
             tasks.spawn(async move {
@@ -611,7 +638,8 @@ impl Engine {
                     Err(err) => return (position, Err(err)),
                 };
                 let session =
-                    reviewer_session(&pool, &sinks, &*provider, seed, temperature, job).await;
+                    reviewer_session(&pool, &sinks, &*provider, estimator, seed, temperature, job)
+                        .await;
                 (position, session)
             });
         }
@@ -659,6 +687,7 @@ impl Engine {
             request_timeout: Duration::from_secs(budget.request_timeout_seconds),
             max_retries: self.config.network.max_retries,
         };
+        let estimator = self.token_estimator();
         let borrowed: Vec<&ReviewSession> = sessions.iter().collect();
         let mut revisions = Vec::new();
         for candidate in active {
@@ -679,7 +708,7 @@ impl Engine {
                     .unwrap_or(0);
                 fb
             });
-            let request = GenerationRequest {
+            let mut request = GenerationRequest {
                 model: model.model_name.clone(),
                 system_prompt: review::revision_system_prompt().to_string(),
                 user_prompt: review::revision_user_prompt(
@@ -694,6 +723,36 @@ impl Engine {
                 response_format: None,
                 endpoint_id: Some(model.id.clone()),
             };
+            if let Err(err) = crate::request::apply_context_window(
+                &mut request,
+                model.context_window,
+                &*estimator,
+            ) {
+                let ProviderError::ContextOverflow { prompt, max_output } = err else {
+                    return Err(ConvergeError::Provider(err));
+                };
+                self.event(
+                    run_id,
+                    Some(round),
+                    "context_overflow",
+                    serde_json::json!({
+                        "model": model.id,
+                        "phase": "revision",
+                        "prompt_tokens": prompt,
+                        "max_output_tokens": max_output,
+                        "context_window": model.context_window,
+                    }),
+                )
+                .await?;
+                self.event(
+                    run_id,
+                    Some(round),
+                    "revision_failed",
+                    serde_json::json!({ "model_id": model.id }),
+                )
+                .await?;
+                continue;
+            }
             let record = Record {
                 run_id,
                 phase: LlmPhase::Revision,
@@ -816,7 +875,8 @@ impl Engine {
             request_timeout: Duration::from_secs(budget.request_timeout_seconds),
             max_retries: self.config.network.max_retries,
         };
-        let request = GenerationRequest {
+        let estimator = self.token_estimator();
+        let mut request = GenerationRequest {
             model: synthesizer.model_name.clone(),
             system_prompt: review::synthesis_system_prompt().to_string(),
             user_prompt: review::synthesis_user_prompt(
@@ -830,6 +890,29 @@ impl Engine {
             response_format: None,
             endpoint_id: Some(synthesizer.id.clone()),
         };
+        if let Err(err) = crate::request::apply_context_window(
+            &mut request,
+            synthesizer.context_window,
+            &*estimator,
+        ) {
+            let ProviderError::ContextOverflow { prompt, max_output } = err else {
+                return Err(ConvergeError::Provider(err));
+            };
+            self.event(
+                run_id,
+                Some(round),
+                "context_overflow",
+                serde_json::json!({
+                    "model": synthesizer.id,
+                    "phase": "synthesis",
+                    "prompt_tokens": prompt,
+                    "max_output_tokens": max_output,
+                    "context_window": synthesizer.context_window,
+                }),
+            )
+            .await?;
+            return Ok(());
+        }
         self.event(
             run_id,
             Some(round),

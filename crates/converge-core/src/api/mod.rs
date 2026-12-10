@@ -880,7 +880,9 @@ impl Engine {
             )
             .await?;
         }
-        if flags.contains(&Flag::ContextOverflow) {
+        if flags.contains(&Flag::ContextOverflow)
+            && !storage::has_event(&self.pool, run_id, "context_overflow").await?
+        {
             self.event(
                 run_id,
                 Some(round),

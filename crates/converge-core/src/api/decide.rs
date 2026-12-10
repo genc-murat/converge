@@ -50,18 +50,32 @@ struct SynthesisOutcome {
     flags: Vec<Flag>,
 }
 
+/// Inputs to the deterministic §5/§11.5 decision computation.
+pub(super) struct DecisionInput<'a> {
+    pub(super) config: &'a Config,
+    pub(super) task: &'a Task,
+    pub(super) candidates: &'a [Candidate],
+    pub(super) sessions: &'a [ReviewSession],
+    pub(super) run_id: Uuid,
+    pub(super) spent: Spending,
+    pub(super) profiles: &'a BTreeMap<String, ModelProfile>,
+    pub(super) context_overflow: bool,
+}
+
 /// §5/§11.5: the whole decision, over the recorded rows — `execute`'s round loop with no
 /// request, no clock and no config from disk. `execute` calls it with the rows it just wrote
 /// and `replay` with the rows it read back, so the two are one computation.
-pub(super) fn decide(
-    config: &Config,
-    task: &Task,
-    candidates: &[Candidate],
-    sessions: &[ReviewSession],
-    run_id: Uuid,
-    spent: Spending,
-    profiles: &BTreeMap<String, ModelProfile>,
-) -> Result<ConsensusResult, ConvergeError> {
+pub(super) fn decide(input: &DecisionInput<'_>) -> Result<ConsensusResult, ConvergeError> {
+    let DecisionInput {
+        config,
+        task,
+        candidates,
+        sessions,
+        run_id,
+        spent,
+        profiles,
+        context_overflow,
+    } = *input;
     let budget = config.resolve_budget(task.budget.as_ref(), None)?;
     // §11.5: the ceiling is judged on the run's recorded requests, the same rows `replay`
     // reads, so execute and replay reach one termination.
@@ -147,6 +161,9 @@ pub(super) fn decide(
     // The candidate list is non-empty, so the last recorded round always ends the loop.
     let (state, mut termination) = terminal.expect("the loop ends on its last round");
     let mut flags = state.flags.clone();
+    if context_overflow {
+        push(&mut flags, Flag::ContextOverflow);
+    }
     // §3.6: the ledger's own flags — a provider that left the usage out, and the growth
     // reserve being spent. Both come from the recorded requests, so a replay agrees.
     for flag in ledger.flags(state.producers.len()) {

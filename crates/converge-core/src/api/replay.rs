@@ -9,7 +9,7 @@ use converge_providers::GenerationResponse;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use super::decide::decide;
+use super::decide::{DecisionInput, decide};
 use super::{Engine, TokenEstimator};
 use crate::config::Config;
 use crate::rubric::Rubric;
@@ -72,15 +72,17 @@ pub(super) async fn replay_pool(
     let sessions = reparse(&config, &rubric, run_id, &recorded, &replies, &candidates)?;
 
     let spent = storage::spent_with_estimator(pool, run_id, estimator).await?;
-    let replay = decide(
-        &config,
-        &task,
-        &candidates,
-        &sessions,
+    let context_overflow = storage::has_event(pool, run_id, "context_overflow").await?;
+    let replay = decide(&DecisionInput {
+        config: &config,
+        task: &task,
+        candidates: &candidates,
+        sessions: &sessions,
         run_id,
         spent,
-        &profiles,
-    )?;
+        profiles: &profiles,
+        context_overflow,
+    })?;
 
     let differing = differences(&original, &replay);
     if !differing.is_empty() {

@@ -13,7 +13,14 @@
 //! termination: a run that returns its candidates from the remaining budget keeps
 //! `Converged`/`MaxRoundsReached` and only reports that growth capacity is gone.
 
-use converge_models::{ExecutionBudget, Flag};
+use converge_models::{ExecutionBudget, Flag, ProviderError};
+
+/// §3.6: extra tokens added on top of the two messages for prompt framing.
+pub const PROMPT_FRAMING_OVERHEAD: u64 = 16;
+/// §3.6: safety margin reserved below `context_window` when shrinking `max_output_tokens`.
+pub const CONTEXT_SAFETY_MARGIN: u64 = 64;
+/// §3.6: minimum usable output headroom required before sending a request.
+pub const MIN_OUTPUT_TOKENS: u32 = 256;
 
 /// §3.6/§10 rule 9: `4·m·max_rounds + 1 + min(3, m−1)` — the requests a run needs before
 /// any reserve; the recommended `max_requests` is this plus 20.
@@ -29,6 +36,59 @@ pub(crate) fn request_floor(models: usize, max_rounds: u8) -> u64 {
 #[must_use]
 pub fn est_tokens(bytes: u64) -> u64 {
     bytes.div_ceil(3) + 8
+}
+
+/// §3.6: conservative pre-request prompt estimate (`est_tokens(system) + est_tokens(user) + 16`).
+#[must_use]
+pub fn est_prompt(system: &str, user: &str) -> u64 {
+    est_prompt_with(&ConservativeByteEstimator, system, user)
+}
+
+/// §3.6 pre-request prompt estimate using a caller-supplied [`TokenEstimator`].
+#[must_use]
+pub fn est_prompt_with(estimator: &dyn TokenEstimator, system: &str, user: &str) -> u64 {
+    estimator
+        .estimate(system)
+        .saturating_add(estimator.estimate(user))
+        .saturating_add(PROMPT_FRAMING_OVERHEAD)
+}
+
+/// §3.6 pre-check: returns `max_output_tokens` unmodified when `prompt_tokens + max_output_tokens <= context_window`;
+/// otherwise clamps to `context_window - prompt_tokens - 64`, rejecting `< 256` with
+/// [`ProviderError::ContextOverflow`].
+pub fn fit_context_window(
+    prompt_tokens: u64,
+    max_output_tokens: u32,
+    context_window: u32,
+) -> Result<u32, ProviderError> {
+    let window = u64::from(context_window);
+    if prompt_tokens.saturating_add(u64::from(max_output_tokens)) <= window {
+        return Ok(max_output_tokens);
+    }
+    let reduced = window
+        .saturating_sub(prompt_tokens)
+        .saturating_sub(CONTEXT_SAFETY_MARGIN);
+    if reduced < u64::from(MIN_OUTPUT_TOKENS) {
+        return Err(ProviderError::ContextOverflow {
+            prompt: prompt_tokens,
+            max_output: u64::from(max_output_tokens),
+        });
+    }
+    Ok(u32::try_from(reduced)
+        .unwrap_or(u32::MAX)
+        .min(max_output_tokens))
+}
+
+/// Estimates `(system, user)` prompt tokens via `estimator` and applies [`fit_context_window`].
+pub fn fit_request_context(
+    estimator: &dyn TokenEstimator,
+    system: &str,
+    user: &str,
+    max_output_tokens: u32,
+    context_window: u32,
+) -> Result<u32, ProviderError> {
+    let prompt_tokens = est_prompt_with(estimator, system, user);
+    fit_context_window(prompt_tokens, max_output_tokens, context_window)
 }
 
 /// Pluggable token estimator interface (E4).
@@ -349,5 +409,49 @@ mod tests {
         let rust_code = "pub fn add_pair(left: u64, right: u64) -> u64 { left + right }";
         assert!(subword.estimate(rust_code) > 8);
         assert!(subword.estimate(rust_code) < byte_est.estimate(rust_code) * 2);
+    }
+
+    #[test]
+    fn est_prompt_adds_system_user_and_framing_overhead() {
+        let sys = "system prompt";
+        let usr = "user prompt text";
+        assert_eq!(
+            est_prompt(sys, usr),
+            est_tokens(sys.len() as u64) + est_tokens(usr.len() as u64) + PROMPT_FRAMING_OVERHEAD
+        );
+
+        let subword = SubwordHeuristicEstimator;
+        assert_eq!(
+            est_prompt_with(&subword, sys, usr),
+            subword.estimate(sys) + subword.estimate(usr) + PROMPT_FRAMING_OVERHEAD
+        );
+    }
+
+    #[test]
+    fn fit_context_window_clamps_or_rejects_per_spec() {
+        assert_eq!(fit_context_window(1000, 2000, 4096).unwrap(), 2000);
+        // Small explicit cap that already fits is kept even below 256.
+        assert_eq!(fit_context_window(100, 128, 4096).unwrap(), 128);
+        // Exceeding window shrinks to `window - prompt - 64`.
+        assert_eq!(fit_context_window(3500, 2000, 4096).unwrap(), 532);
+        // Exact boundary 256 passes.
+        assert_eq!(fit_context_window(3776, 2000, 4096).unwrap(), 256);
+        // 255 remaining rejects before request.
+        let err = fit_context_window(3777, 2000, 4096).unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::ContextOverflow {
+                prompt: 3777,
+                max_output: 2000
+            }
+        ));
+        // Prompt larger than the window itself overflows.
+        assert!(matches!(
+            fit_context_window(5000, 1024, 4096),
+            Err(ProviderError::ContextOverflow {
+                prompt: 5000,
+                max_output: 1024
+            })
+        ));
     }
 }

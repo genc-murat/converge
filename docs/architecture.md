@@ -76,6 +76,7 @@ stop ────► synthesis (Hybrid, once) ─► fallback ─► results + r
 - Requests within a phase execute concurrently (generation, reviewers, synthesis judges); permits are bounded per endpoint and globally by `max_parallel_requests`: effective concurrency is `min(endpoint_limit, global)`. Models sharing an endpoint share its semaphore with `endpoint_limit = min(max_concurrency of enabled models on endpoint)`.
 - Storage row ordering is deterministic and independent of response arrival order: jobs are dispatched in fixed round/panel order and results are committed in that order.
 - `max_requests` is enforced before dispatching requests (including retries and format repairs). Token accounting closes once the response is stored or estimated on unreported successes.
+- Before every dispatch (generation, review/judge/format-repair, revision, synthesis), `apply_context_window` checks `est_prompt + max_output_tokens <= context_window` using the active `TokenEstimator`, clamps `max_output_tokens` to `context_window - est_prompt - 64` when needed, and skips the request without writing `llm_requests` (recording `context_overflow`) if fewer than `256` output tokens remain.
 
 ## 5. Persistence
 
