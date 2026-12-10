@@ -22,10 +22,11 @@ pub trait ModelProvider: Send + Sync {
 - Sağlayıcı **retry yapmaz**; retry motordadır (`request`), böylece bir deneme iki katına
   çıkmaz. `latency_ms` ölçümü istemcide yapılır.
 
-## 2. `openai-compatible`
+## 2. Desteklenen yerel ve native sağlayıcılar (`PortfolioProvider`)
 
-Bir sağlayıcı örneği tüm portföyü taşır: endpoint config'in, model adı isteğin
-özelliğidir. `OpenAiCompatibleProvider::from_models` enabled modeller için endpoint kurar.
+`Engine::new` varsayılan olarak `PortfolioProvider` kurar; aynı portföy içinde `openai-compatible`, `anthropic` ve `gemini` modelleri bir arada tanımlanabilir (`model_id` üzerinden yönlendirilir). Tüm istemciler `reqwest` (`rustls-tls`, bağlantı havuzu) üzerinden `http://` ve `https://` konuşur; OpenSSL bağlanmaz.
+
+### `openai-compatible`
 
 | Konu | Davranış |
 |---|---|
@@ -37,7 +38,25 @@ Bir sağlayıcı örneği tüm portföyü taşır: endpoint config'in, model ad�
 | Sağlık | endpoint başına bir kez `GET {prefix}/models`; 2xx sağlıklı |
 | `finish_reason = "length"` | Aday `truncated` işaretlenir; elenmez, `quality_score`u 5.0 ile tavanlanır |
 
-İstemci `reqwest` (`rustls-tls`, bağlantı havuzu) üzerinden `http://` ve `https://` konuşur; OpenSSL bağlanmaz. Yerel vLLM / llama.cpp / Ollama ile birlikte TLS sonlandırmalı uç noktalar da desteklenir.
+### `anthropic` (Anthropic Messages API)
+
+| Konu | Davranış |
+|---|---|
+| URL | `POST {prefix}/messages` (örn. `https://api.anthropic.com/v1/messages`) |
+| Kimlik & başlıklar | `x-api-key: <env>` + `anthropic-version: 2023-06-01` |
+| Gövde | `model`, `max_tokens`, `temperature`, `messages` + boş değilse `system`; `structured_output = true` ise `output_config.format` JSON Schema |
+| Yanıt | `content[]` (`type == "text"` blokları birleştirilir), `stop_reason` (`end_turn`/`stop_sequence`/`max_tokens`), `usage.input_tokens`/`output_tokens` |
+| Sağlık | endpoint başına `GET {prefix}/models` (`anthropic-version` + opsiyonel `x-api-key`) |
+
+### `gemini` (Google Gemini REST API)
+
+| Konu | Davranış |
+|---|---|
+| URL | `POST {prefix}/models/{model}:generateContent` (örn. `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`) |
+| Kimlik | `x-goog-api-key: <env>` başlığı (anahtar asla URL query'sine yazılmaz) |
+| Gövde | `contents`, boş değilse `systemInstruction`, `generationConfig` (`temperature`, `maxOutputTokens`, opsiyonel `seed`, `structured_output = true` ise `responseMimeType`/`responseJsonSchema`) |
+| Yanıt | `candidates[0].content.parts[].text`, `finishReason` (`STOP`/`MAX_TOKENS`), `usageMetadata.promptTokenCount`/`candidatesTokenCount` |
+| Sağlık | endpoint başına `GET {prefix}/models` |
 
 ## 3. Endpoint kuralları (§10 kural 18/19)
 

@@ -36,7 +36,7 @@ use converge_models::{
     FinalSource, Flag, ModelConfig, ModelProfile, ReviewSession, RunState, RunStatus, Strategy,
     Task, TaskType, TerminationReason,
 };
-use converge_providers::{HttpTimeouts, ModelProvider, OpenAiCompatibleProvider};
+use converge_providers::{HttpTimeouts, ModelProvider, PortfolioProvider};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use sqlx::SqlitePool;
@@ -162,6 +162,14 @@ impl Converge {
         self.engine.config.general.default_strategy
     }
 
+    /// Effective default strategy for `task_type`: validator-less [`TaskType::Generation`]
+    /// tasks with `general.default_strategy = Adaptive` default to [`Strategy::SingleBest`],
+    /// while other task types and explicit overrides keep `general.default_strategy`.
+    #[must_use]
+    pub fn default_strategy_for(&self, task_type: TaskType) -> Strategy {
+        self.engine.config.default_strategy_for(task_type)
+    }
+
     #[must_use]
     pub fn default_consensus(&self) -> ConsensusMode {
         self.engine.config.general.default_consensus
@@ -176,11 +184,14 @@ impl Converge {
     }
 
     /// Parses a TOML task file (§9) and resolves omitted `strategy` / `consensus_mode` fields
-    /// against this engine's defaults ([`Self::default_strategy`], [`Self::default_consensus_for`]).
+    /// against this engine's defaults ([`Self::default_strategy_for`],
+    /// [`Self::default_consensus_for`]).
     pub fn load_task_file(&self, path: impl AsRef<Path>) -> Result<Task, ConvergeError> {
-        task_file::task_from_file_with_defaults(path, self.default_strategy(), |task_type| {
-            self.default_consensus_for(task_type)
-        })
+        task_file::task_from_file_with_defaults(
+            path,
+            |task_type| self.default_strategy_for(task_type),
+            |task_type| self.default_consensus_for(task_type),
+        )
     }
 
     #[must_use]
@@ -328,7 +339,7 @@ impl Engine {
             request: None,
         };
         let provider: Arc<dyn ModelProvider> = Arc::new(
-            OpenAiCompatibleProvider::from_models_with_timeouts(&config.models, timeouts)?,
+            PortfolioProvider::from_models_with_timeouts(&config.models, timeouts)?,
         );
         Self::with_provider(config, provider).await
     }

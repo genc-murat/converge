@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 pub enum ProviderType {
     #[serde(rename = "openai-compatible", alias = "open_ai_compatible")]
     OpenAiCompatible,
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    #[serde(rename = "gemini", alias = "google-gemini")]
+    Gemini,
     #[serde(rename = "ollama", alias = "ollama_native")]
     OllamaNative,
     #[serde(rename = "huggingface")]
@@ -124,5 +128,38 @@ surprise = 1
         )
         .unwrap_err();
         assert!(err.to_string().contains("surprise"), "{err}");
+    }
+
+    #[test]
+    fn native_anthropic_and_gemini_providers_parse() {
+        let anthropic: ModelConfig = toml::from_str(
+            r#"
+id = "claude"
+provider = "anthropic"
+endpoint = "https://api.anthropic.com/v1"
+model = "claude-sonnet-4-5"
+family = "anthropic"
+context_window = 200000
+enabled = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(anthropic.provider, ProviderType::Anthropic);
+
+        for raw in ["gemini", "google-gemini"] {
+            let parsed: ModelConfig = toml::from_str(&format!(
+                r#"
+id = "gem"
+provider = "{raw}"
+endpoint = "https://generativelanguage.googleapis.com/v1beta"
+model = "gemini-2.5-flash"
+family = "gemini"
+context_window = 1000000
+enabled = true
+"#
+            ))
+            .unwrap();
+            assert_eq!(parsed.provider, ProviderType::Gemini);
+        }
     }
 }
