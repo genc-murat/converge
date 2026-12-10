@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.3 — 2026-12-10
+
+`Cargo.toml` workspace version is `0.5.3`; this patch release fixes validator subprocess isolation under CI color/coverage environments.
+
+### Highlights
+
+- **Validator `cargo` isolation and ANSI stripping (`CodeCompile`, `CodeTest`)**:
+  - Pass `--color never` and `CARGO_TERM_COLOR=never`, and clear inherited `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, and `CARGO_TARGET_DIR` when spawning host candidate `cargo check` / `cargo test` processes.
+  - Strip ANSI CSI escape sequences in `compiler_excerpt` and `panic_excerpt` and filter `error: process didn't exit successfully` so `failed_checks_carry_the_reason` reliably captures compiler diagnostics even under `CARGO_TERM_COLOR=always` and `cargo llvm-cov`.
+
 ## v0.5.2 — 2026-12-10
 
 `Cargo.toml` workspace version is `0.5.2`; this release adds prebuilt Windows binaries and improves Windows path and CI compatibility alongside the `v0.5.0`/`v0.5.1` release pipeline fixes.
