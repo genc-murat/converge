@@ -15,16 +15,20 @@ pub trait ModelProvider: Send + Sync {
 ```
 
 - `GenerationRequest`: `model` (upstream model adı), `system_prompt`, `user_prompt`,
-  `temperature`, `max_output_tokens`, `seed`.
+  `temperature`, `max_output_tokens`, `seed`, `response_format` (`Option<ResponseFormat>`:
+  `capabilities.structured_output = true` modellerde review/onarma aşamalarında JSON Schema
+  iletir) ve `endpoint_id` (`Option<String>`: aynı `model` adını paylaşan çoklu portföy
+  girdilerinde doğru istemci/endpoint yönlendirmesi için portföy `id`).
 - `GenerationResponse`: `content`, `finish_reason`, `input_tokens`, `output_tokens`,
   `latency_ms`. Token alanları `Option`'dır; sağlayıcı bildirmezse motor tahmini kullanır ve
   `token_usage_unavailable` bayrağı atılır.
 - Sağlayıcı **retry yapmaz**; retry motordadır (`request`), böylece bir deneme iki katına
-  çıkmaz. `latency_ms` ölçümü istemcide yapılır.
+  çıkmaz. `latency_ms` ölçümü istemcide yapılır. HTTP istemcisi yönlendirmeleri takip etmez
+  (`RedirectPolicy::none()`) ve `EndpointEntry` `Debug` çıktısı `api_key`'i gizler.
 
 ## 2. Desteklenen yerel ve native sağlayıcılar (`PortfolioProvider`)
 
-`Engine::new` varsayılan olarak `PortfolioProvider` kurar; aynı portföy içinde `openai-compatible`, `anthropic` ve `gemini` modelleri bir arada tanımlanabilir (`model_id` üzerinden yönlendirilir). Tüm istemciler `reqwest` (`rustls-tls`, bağlantı havuzu) üzerinden `http://` ve `https://` konuşur; OpenSSL bağlanmaz.
+`Engine::new` varsayılan olarak `PortfolioProvider` kurar; aynı portföy içinde `openai-compatible`, `anthropic`, `gemini` ve `ollama` / `ollama-native` (otomatik olarak `/v1` son ekli `openai-compatible` yoluna yönlendirilir) modelleri bir arada tanımlanabilir (`endpoint_id` üzerinden yönlendirilir). Tüm istemciler `reqwest` (`rustls-tls`, bağlantı havuzu) üzerinden `http://` ve `https://` konuşur; OpenSSL bağlanmaz.
 
 ### `openai-compatible`
 
@@ -63,8 +67,9 @@ pub trait ModelProvider: Send + Sync {
 - Şema `http://` veya `https://` olabilir. `config_snapshot` API anahtarını taşımaz, yalnız `api_key_env` adını
   taşır. Endpoint URL'inde userinfo kabul edilmez (config hatası); kimliği `api_key_env` ile
   verin.
-- Varsayılan olarak özel/loopback adresler kabul edilir; genel bir adres
-  `[security] allow_public_endpoints = true` olmadan reddedilir.
+- Varsayılan olarak yalnız özel ağ / loopback adresleri (`localhost`, `127.0.0.0/8`,
+  RFC 1918, `fc00::/7`) kabul edilir; cloud metadata dahil link-local adresler (`169.254.0.0/16`,
+  `fe80::/10`) ve genel adresler `[security] allow_public_endpoints = true` olmadan reddedilir.
 - Aynı endpoint'i paylaşan modeller aynı semaphore'u kullanır: etkin izin o endpoint'teki
   enabled modellerin `max_concurrency` değerlerinin en küçüğü ile global
   `max_parallel_requests`in küçüğüdür (§8.3).

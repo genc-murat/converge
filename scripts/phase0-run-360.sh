@@ -20,13 +20,13 @@ EQ_RESULTS=${EQ_RESULTS:-./results/phase0-code-360-eq}
 BIN=${BIN:-./target/release/converge}
 
 if [[ ! -x $BIN ]]; then
-    echo "[$(date -Iseconds)] building release converge binary..."
+    echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] building release converge binary..."
     cargo build --release -p converge-cli --locked --offline || exit 2
 fi
 
 mkdir -p "$RESULTS" "$EQ_RESULTS"
 
-echo "[$(date -Iseconds)] === Step 1/3: equal-generations (360 tasks × 3 seeds × 4 arms) ==="
+echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] === Step 1/3: equal-generations (360 tasks × 3 seeds × 4 arms) ==="
 "$BIN" benchmark run \
     --dataset "$DATASET" \
     --arms single-best-of-n,single-self-consistency,panel-verify-only,panel-rank \
@@ -41,7 +41,7 @@ echo "[$(date -Iseconds)] === Step 1/3: equal-generations (360 tasks × 3 seeds 
     --output "$RESULTS" \
     --resume || exit $?
 
-echo "[$(date -Iseconds)] === Step 2/3: equal-requests (360 tasks × 3 seeds × 2 arms) ==="
+echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] === Step 2/3: equal-requests (360 tasks × 3 seeds × 2 arms) ==="
 "$BIN" benchmark run \
     --dataset "$DATASET" \
     --arms single-best-of-n,panel-rank \
@@ -56,9 +56,9 @@ echo "[$(date -Iseconds)] === Step 2/3: equal-requests (360 tasks × 3 seeds × 
     --output "$EQ_RESULTS" \
     --resume || exit $?
 
-echo "[$(date -Iseconds)] === Step 3/3: matrix + gate evaluation ==="
+echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] === Step 3/3: matrix + gate evaluation ==="
 RESULTS="$RESULTS" EQ_RESULTS="$EQ_RESULTS" GATE_CONFIG="$GATE_CONFIG" PILOT="$PILOT" \
     bash scripts/phase0-gate.sh
 code=$?
-echo "[$(date -Iseconds)] === Finished with gate exit code $code ==="
+echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] === Finished with gate exit code $code ==="
 exit $code

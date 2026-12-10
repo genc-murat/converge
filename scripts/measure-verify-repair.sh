@@ -135,13 +135,19 @@ total = len(records)
 errors = [r for r in records if r.get("error")]
 passed = [
     r for r in records
-    if not r.get("error") and "validation_failed" not in r.get("flags", [])
+    if not r.get("error")
+    and r.get("termination") == "converged"
+    and "validation_failed" not in r.get("flags", [])
 ]
 round1_pass = [r for r in passed if r.get("rounds", 0) == 1]
 repaired_pass = [r for r in passed if r.get("rounds", 0) > 1]
 failed = [
     r for r in records
-    if not r.get("error") and "validation_failed" in r.get("flags", [])
+    if not r.get("error")
+    and (
+        r.get("termination") != "converged"
+        or "validation_failed" in r.get("flags", [])
+    )
 ]
 attempted_repair = len(repaired_pass) + len(failed)
 

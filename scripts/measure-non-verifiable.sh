@@ -167,6 +167,7 @@ task_ids = [t["task_id"] for t in tasks]
 task_set = set(task_ids)
 
 arm_records = {arm: {} for arm in arms}
+run_indices_set = set()
 for arm in arms:
     p = os.path.join(out_dir, f"{arm}-runs.jsonl")
     with open(p, "r", encoding="utf-8") as f:
@@ -174,8 +175,11 @@ for arm in arms:
             if not line.strip():
                 continue
             row = json.loads(line)
-            if row["task_id"] in task_set and row.get("run_idx", 0) == 0:
-                arm_records[arm][row["task_id"]] = row
+            if row["task_id"] in task_set:
+                ridx = int(row.get("run_idx", 0))
+                run_indices_set.add(ridx)
+                arm_records[arm][(ridx, row["task_id"])] = row
+run_indices = sorted(run_indices_set) or [0]
 
 judge_path = os.path.join(out_dir, "judge.jsonl")
 cached = {}
@@ -249,61 +253,76 @@ PAIR_SYS = (
     "and clarity. Return ONLY valid JSON: {\"winner\": \"A\"|\"B\"|\"tie\", \"reason\": \"<short sentence>\"}."
 )
 
-for idx, task in enumerate(tasks, 1):
-    tid = task["task_id"]
-    ttype = task["task_type"]
-    ref = task.get("expected_output") or "(none)"
+def rubric_key(ridx, tid, arm):
+    return f"rubric:{tid}:{arm}" if ridx == 0 else f"rubric:{ridx}:{tid}:{arm}"
 
-    for arm in arms:
-        key = f"rubric:{tid}:{arm}"
-        if key not in cached:
-            ans = arm_records[arm][tid]["answer"]
-            prompt = (
-                f"Task ({ttype}):\n{task['prompt']}\n\n"
-                f"Reference answer:\n{ref}\n\n"
-                f"Candidate answer:\n{ans}"
-            )
-            parsed = call_judge(RUBRIC_SYS, prompt)
-            score = float(parsed["score"])
-            score = max(0.0, min(10.0, score))
-            save_judge({
-                "key": key,
-                "kind": "rubric",
-                "task_id": tid,
-                "task_type": ttype,
-                "arm": arm,
-                "score": score,
-                "reason": str(parsed.get("reason", ""))[:200],
-            })
 
-    for left, right in pairs:
-        for order, first_arm, second_arm in [("ab", left, right), ("ba", right, left)]:
-            key = f"pair:{tid}:{left}:{right}:{order}"
+def pair_key(ridx, tid, left, right, order):
+    return (
+        f"pair:{tid}:{left}:{right}:{order}"
+        if ridx == 0
+        else f"pair:{ridx}:{tid}:{left}:{right}:{order}"
+    )
+
+
+for ridx in run_indices:
+    for idx, task in enumerate(tasks, 1):
+        tid = task["task_id"]
+        ttype = task["task_type"]
+        ref = task.get("expected_output") or "(none)"
+
+        for arm in arms:
+            key = rubric_key(ridx, tid, arm)
             if key not in cached:
-                ans_a = arm_records[first_arm][tid]["answer"]
-                ans_b = arm_records[second_arm][tid]["answer"]
+                ans = arm_records[arm][(ridx, tid)]["answer"]
                 prompt = (
                     f"Task ({ttype}):\n{task['prompt']}\n\n"
                     f"Reference answer:\n{ref}\n\n"
-                    f"Answer A:\n{ans_a}\n\n"
-                    f"Answer B:\n{ans_b}"
+                    f"Candidate answer:\n{ans}"
                 )
-                parsed = call_judge(PAIR_SYS, prompt)
-                raw_w = str(parsed.get("winner", "tie")).strip().upper()
-                winner = "A" if raw_w == "A" else ("B" if raw_w == "B" else "tie")
+                parsed = call_judge(RUBRIC_SYS, prompt)
+                score = float(parsed["score"])
+                score = max(0.0, min(10.0, score))
                 save_judge({
                     "key": key,
-                    "kind": "pair",
+                    "kind": "rubric",
+                    "run_idx": ridx,
                     "task_id": tid,
                     "task_type": ttype,
-                    "left": left,
-                    "right": right,
-                    "order": order,
-                    "winner": winner,
+                    "arm": arm,
+                    "score": score,
                     "reason": str(parsed.get("reason", ""))[:200],
                 })
-    if idx % 5 == 0 or idx == len(tasks):
-        print(f"[judge] evaluated {idx}/{len(tasks)} tasks")
+
+        for left, right in pairs:
+            for order, first_arm, second_arm in [("ab", left, right), ("ba", right, left)]:
+                key = pair_key(ridx, tid, left, right, order)
+                if key not in cached:
+                    ans_a = arm_records[first_arm][(ridx, tid)]["answer"]
+                    ans_b = arm_records[second_arm][(ridx, tid)]["answer"]
+                    prompt = (
+                        f"Task ({ttype}):\n{task['prompt']}\n\n"
+                        f"Reference answer:\n{ref}\n\n"
+                        f"Answer A:\n{ans_a}\n\n"
+                        f"Answer B:\n{ans_b}"
+                    )
+                    parsed = call_judge(PAIR_SYS, prompt)
+                    raw_w = str(parsed.get("winner", "tie")).strip().upper()
+                    winner = "A" if raw_w == "A" else ("B" if raw_w == "B" else "tie")
+                    save_judge({
+                        "key": key,
+                        "kind": "pair",
+                        "run_idx": ridx,
+                        "task_id": tid,
+                        "task_type": ttype,
+                        "left": left,
+                        "right": right,
+                        "order": order,
+                        "winner": winner,
+                        "reason": str(parsed.get("reason", ""))[:200],
+                    })
+        if idx % 5 == 0 or idx == len(tasks):
+            print(f"[judge run_idx={ridx}] evaluated {idx}/{len(tasks)} tasks")
 
 
 def bootstrap_ci(diffs, seed=42, resamples=2000):
@@ -325,15 +344,16 @@ def bootstrap_ci(diffs, seed=42, resamples=2000):
 def arm_stats(subset_tasks):
     stats = {}
     tids = [t["task_id"] for t in subset_tasks]
+    sample_keys = [(ridx, tid) for ridx in run_indices for tid in tids]
     for arm in arms:
-        scores = [cached[f"rubric:{tid}:{arm}"]["score"] for tid in tids]
-        recs = [arm_records[arm][tid] for tid in tids]
+        scores = [cached[rubric_key(ridx, tid, arm)]["score"] for (ridx, tid) in sample_keys]
+        recs = [arm_records[arm][(ridx, tid)] for (ridx, tid) in sample_keys]
         toks = [r["input_tokens"] + r["output_tokens"] for r in recs]
         lats = [r["latency_ms"] for r in recs]
         succ = sum(1 for r in recs if not r.get("error") and r["termination"] in ("converged", "max_rounds_reached"))
         stats[arm] = {
-            "n": len(tids),
-            "success_rate": succ / len(tids) if tids else 0.0,
+            "n": len(sample_keys),
+            "success_rate": succ / len(sample_keys) if sample_keys else 0.0,
             "mean_score": sum(scores) / len(scores) if scores else 0.0,
             "mean_tokens": sum(toks) / len(toks) if toks else 0.0,
             "mean_latency_ms": sum(lats) / len(lats) if lats else 0.0,
@@ -343,24 +363,25 @@ def arm_stats(subset_tasks):
 
 def pair_stats(subset_tasks):
     tids = [t["task_id"] for t in subset_tasks]
+    sample_keys = [(ridx, tid) for ridx in run_indices for tid in tids]
     out = []
     for left, right in pairs:
         wins = losses = ties = 0
         diffs = []
-        for tid in tids:
-            ab = cached[f"pair:{tid}:{left}:{right}:ab"]["winner"]
-            ba = cached[f"pair:{tid}:{left}:{right}:ba"]["winner"]
+        for (ridx, tid) in sample_keys:
+            ab = cached[pair_key(ridx, tid, left, right, "ab")]["winner"]
+            ba = cached[pair_key(ridx, tid, left, right, "ba")]["winner"]
             if ab == "A" and ba == "B":
                 wins += 1
             elif ab == "B" and ba == "A":
                 losses += 1
             else:
                 ties += 1
-            s_l = cached[f"rubric:{tid}:{left}"]["score"]
-            s_r = cached[f"rubric:{tid}:{right}"]["score"]
+            s_l = cached[rubric_key(ridx, tid, left)]["score"]
+            s_r = cached[rubric_key(ridx, tid, right)]["score"]
             diffs.append(s_l - s_r)
         mean_d, lo, hi = bootstrap_ci(diffs)
-        n = len(tids)
+        n = len(sample_keys)
         out.append({
             "left": left,
             "right": right,

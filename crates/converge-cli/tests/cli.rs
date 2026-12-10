@@ -245,3 +245,100 @@ fn run_rejects_non_object_schema_file() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn doctor_fails_on_directory_database_or_missing_profile_and_warns_on_unknown_validator() {
+    let dir = TempDir::new("converge-cli-doctor-checks");
+    let db_dir = dir.path().join("db-as-dir");
+    fs::create_dir_all(&db_dir).unwrap();
+    let cfg = dir.path().join("converge.toml");
+    let missing_profiles = dir.path().join("missing-profiles.json");
+    let body = mixed_valid_config(
+        &format!(
+            "database = \"{}\"\nprofile_file = \"{}\"",
+            db_dir.display(),
+            missing_profiles.display()
+        ),
+        "[validators]\nenabled = [\"custom-unregistered\"]\ntimeout_seconds = 10\nsandbox = \"none\"",
+    );
+    fs::write(&cfg, body).unwrap();
+
+    let out = Command::new(bin())
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["doctor", "--skip-network", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    let checks = report["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "database" && c["status"] == "fail")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "profile_file" && c["status"] == "fail")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "validators" && c["status"] == "warn")
+    );
+}
+
+#[test]
+fn dataset_compare_rejects_strategy_flag() {
+    let dir = TempDir::new("converge-cli-compare-conflict");
+    let cfg = dir.path().join("converge.toml");
+    fs::write(&cfg, mixed_valid_config("", "")).unwrap();
+    let ds = dir.path().join("tasks.jsonl");
+    fs::write(&ds, "{\"task_id\":\"t1\",\"prompt\":\"hi\"}\n").unwrap();
+
+    let out = Command::new(bin())
+        .args(["--config"])
+        .arg(&cfg)
+        .args([
+            "dataset",
+            "--dataset",
+            ds.to_str().unwrap(),
+            "--output",
+            dir.path().to_str().unwrap(),
+            "--compare",
+            "--strategy",
+            "adaptive",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn replay_does_not_require_api_keys() {
+    let dir = TempDir::new("converge-cli-replay-keyless");
+    let db_path = dir.path().join("converge.db");
+    let cfg = dir.path().join("converge.toml");
+    let body = format!(
+        "{}\napi_key_env = \"CONVERGE_DEFINITELY_UNSET_REPLAY_KEY\"\n",
+        mixed_valid_config(&format!("database = \"{}\"", db_path.display()), "")
+    );
+    fs::write(&cfg, body).unwrap();
+
+    let out = Command::new(bin())
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["replay", &Uuid::nil().to_string()])
+        .output()
+        .unwrap();
+    // Exit 1 = Storage ("run not found"), proving replay opened SQLite directly without
+    // constructing providers or reading api_key_env (which would fail with Exit 2 ConfigInvalid).
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

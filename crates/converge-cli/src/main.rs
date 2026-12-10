@@ -3,8 +3,8 @@
 //! `benchmark` is the Phase 0 gate (§15.1) and is wired to the gate crate so CI runs the
 //! same binary. `run`, `replay` and `runs cancel` go through the §13 library surface,
 //! `runs list`/`runs show` read the §11.1 records directly (history spends no request, so no
-//! provider is built), `validate` through the §10 rules; `runs resume` is the last command of
-//! the tree `P5-01` asks for and reports that its body lands with `P6-01`.
+//! provider is built), `validate` checks §10 rules, and `runs resume` continues an
+//! interrupted run from `runs.current_round`.
 
 mod doctor;
 mod observability;
@@ -155,7 +155,7 @@ struct DatasetRunArgs {
     #[arg(long)]
     resume: bool,
     /// Run equal-budget 3-strategy comparison (`single_best`, `majority_vote`, `adaptive_hybrid`) (§14.3, P2-10).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["strategy", "consensus"])]
     compare: bool,
     /// Number of repeats per strategy arm when `--compare` is enabled.
     #[arg(long, default_value_t = 3)]
@@ -251,24 +251,19 @@ async fn main() -> ExitCode {
 /// so a quality-gate veto still writes its result and exits 4.
 async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
     let schema_json = args.schema.as_deref().map(load_schema_file).transpose()?;
+    let task_type_override = args.task_type.as_deref().map(parse_task_type).transpose()?;
     let converge = Arc::new(Converge::from_file(config_path()).await?);
     let mut task = match (&args.task, &args.file) {
         (Some(prompt), _) => {
             let mut task = Task::new(prompt.clone());
-            if let Some(name) = &args.task_type {
-                task.task_type = parse_task_type(name)?;
+            if let Some(tt) = task_type_override {
+                task.task_type = tt;
             }
             task.strategy = converge.default_strategy_for(task.task_type);
             task.consensus_mode = converge.default_consensus_for(task.task_type);
             task
         }
-        (None, Some(path)) => {
-            let mut task = converge.load_task_file(path)?;
-            if let Some(name) = &args.task_type {
-                task.task_type = parse_task_type(name)?;
-            }
-            task
-        }
+        (None, Some(path)) => converge.load_task_file_with_type(path, task_type_override)?,
         (None, None) => {
             return Err(ConvergeError::Config(
                 "one of --task or --file is required".to_string(),
@@ -276,6 +271,15 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
         }
     };
     if let Some(schema) = schema_json {
+        if !converge
+            .enabled_validators()
+            .iter()
+            .any(|name| name == "json-schema")
+        {
+            eprintln!(
+                "warning: --schema was provided, but `json-schema` is not enabled in [validators].enabled"
+            );
+        }
         task.expected_output = Some(schema);
     }
     if let Some(name) = &args.strategy {
@@ -320,6 +324,32 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
 }
 
 fn load_schema_file(path: &Path) -> Result<String, ConvergeError> {
+    const SCHEMA_KEYWORDS: &[&str] = &[
+        "$schema",
+        "type",
+        "properties",
+        "required",
+        "items",
+        "additionalProperties",
+        "enum",
+        "const",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "$defs",
+        "definitions",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "pattern",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+    ];
     let raw = std::fs::read_to_string(path)
         .map_err(|err| ConvergeError::Config(format!("schema `{}`: {err}", path.display())))?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
@@ -328,9 +358,15 @@ fn load_schema_file(path: &Path) -> Result<String, ConvergeError> {
             path.display()
         ))
     })?;
-    if !parsed.is_object() {
+    let Some(obj) = parsed.as_object() else {
         return Err(ConvergeError::Config(format!(
             "schema `{}` must be a JSON object",
+            path.display()
+        )));
+    };
+    if !SCHEMA_KEYWORDS.iter().any(|key| obj.contains_key(*key)) {
+        return Err(ConvergeError::Config(format!(
+            "schema `{}` does not contain any recognized JSON Schema keyword",
             path.display()
         )));
     }
@@ -461,8 +497,8 @@ async fn replay(
     diff: bool,
 ) -> Result<ExitCode, ConvergeError> {
     let run_id = parse_run_id(&run_id)?;
-    let converge = Converge::from_file(config_path()).await?;
-    let result = match converge.replay(run_id).await {
+    let config = Config::from_file(config_path())?;
+    let result = match Converge::replay_at(config, run_id).await {
         Ok(result) => result,
         Err(ConvergeError::ReplayMismatch(message)) if diff => {
             println!("{message}");
@@ -639,7 +675,43 @@ mod tests {
         let bad = dir.join("bad.json");
         std::fs::write(&bad, "[1, 2, 3]").unwrap();
         assert!(load_schema_file(&bad).is_err());
+
+        let no_kw = dir.join("empty-obj.json");
+        std::fs::write(&no_kw, r#"{"hello":"world"}"#).unwrap();
+        assert!(load_schema_file(&no_kw).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dataset_compare_conflicts_with_strategy_and_consensus() {
+        assert!(
+            Cli::try_parse_from([
+                "converge",
+                "dataset",
+                "--dataset",
+                "d.jsonl",
+                "--output",
+                "out",
+                "--compare",
+                "--strategy",
+                "adaptive",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "converge",
+                "dataset",
+                "--dataset",
+                "d.jsonl",
+                "--output",
+                "out",
+                "--compare",
+                "--consensus",
+                "hybrid",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

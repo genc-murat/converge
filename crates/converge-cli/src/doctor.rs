@@ -6,9 +6,9 @@ use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
 use clap::Args;
-use converge_core::Config;
 use converge_core::config::SandboxMode;
 use converge_core::models::{ConvergeError, ExitCode as ConvergeExit};
+use converge_core::{Config, seeding};
 use converge_providers::{HttpTimeouts, ModelProvider, PortfolioProvider};
 use serde::Serialize;
 use tokio::process::Command;
@@ -85,7 +85,9 @@ pub async fn run(config_path: &Path, args: DoctorArgs) -> Result<ExitCode, Conve
     checks.push(endpoint_check);
 
     checks.push(check_sandbox(&config).await);
+    checks.push(check_validators(&config));
     checks.push(check_command_validator(&config));
+    checks.push(check_profile_file(&config));
     checks.push(check_database(&config));
 
     let has_fail = checks.iter().any(|c| c.status == DoctorStatus::Fail);
@@ -330,6 +332,72 @@ fn check_command_validator(config: &Config) -> DoctorCheck {
     }
 }
 
+fn check_validators(config: &Config) -> DoctorCheck {
+    const BUILTINS: &[&str] = &["code-compile", "code-test", "command", "json-schema"];
+    if config.validators.enabled.is_empty() {
+        return DoctorCheck {
+            name: "validators",
+            status: DoctorStatus::Ok,
+            detail: "no validators enabled".to_string(),
+        };
+    }
+    let unknown: Vec<&str> = config
+        .validators
+        .enabled
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !BUILTINS.contains(name))
+        .collect();
+    if unknown.is_empty() {
+        DoctorCheck {
+            name: "validators",
+            status: DoctorStatus::Ok,
+            detail: format!("enabled: {}", config.validators.enabled.join(", ")),
+        }
+    } else {
+        DoctorCheck {
+            name: "validators",
+            status: DoctorStatus::Warn,
+            detail: format!(
+                "unknown validator(s): {} (only built-ins are active in CLI)",
+                unknown.join(", ")
+            ),
+        }
+    }
+}
+
+fn check_profile_file(config: &Config) -> DoctorCheck {
+    let Some(path) = config.general.profile_file.as_deref() else {
+        return DoctorCheck {
+            name: "profile_file",
+            status: DoctorStatus::Ok,
+            detail: "no profile_file configured (cold start)".to_string(),
+        };
+    };
+    if !path.is_file() {
+        return DoctorCheck {
+            name: "profile_file",
+            status: DoctorStatus::Fail,
+            detail: format!(
+                "profile_file `{}` does not exist or is not a file",
+                path.display()
+            ),
+        };
+    }
+    match seeding::load_profiles(path) {
+        Ok(profiles) => DoctorCheck {
+            name: "profile_file",
+            status: DoctorStatus::Ok,
+            detail: format!("{} ({} profiles)", path.display(), profiles.len()),
+        },
+        Err(err) => DoctorCheck {
+            name: "profile_file",
+            status: DoctorStatus::Fail,
+            detail: format!("{}: {err}", path.display()),
+        },
+    }
+}
+
 fn check_database(config: &Config) -> DoctorCheck {
     let Some(path) = config.general.database.as_deref() else {
         return DoctorCheck {
@@ -338,6 +406,16 @@ fn check_database(config: &Config) -> DoctorCheck {
             detail: "persistence off (in-memory)".to_string(),
         };
     };
+    if path.is_dir() {
+        return DoctorCheck {
+            name: "database",
+            status: DoctorStatus::Fail,
+            detail: format!(
+                "{}: database path points to an existing directory",
+                path.display()
+            ),
+        };
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -373,15 +451,30 @@ fn check_database(config: &Config) -> DoctorCheck {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn executable_exists(program: &str) -> bool {
     let candidate = Path::new(program);
     if candidate.components().count() > 1 || candidate.is_absolute() {
-        return candidate.is_file();
+        return is_executable_file(candidate);
     }
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&paths).any(|dir| dir.join(program).is_file())
+    std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(program)))
 }
 
 fn render(report: &DoctorReport, as_json: bool) -> Result<(), ConvergeError> {
