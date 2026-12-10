@@ -19,7 +19,7 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-linux
-          - os: macos-14
+          - os: macos-15
             target: aarch64-macos
     runs-on: ${{ matrix.os }}
     steps:
@@ -28,7 +28,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          cargo_ver=$(python3 - <<'PY'
+          import re
+          in_ws_pkg = False
+          for raw in open("Cargo.toml", encoding="utf-8"):
+              line = raw.split("#", 1)[0].strip()
+              if line.startswith("["):
+                  in_ws_pkg = (line == "[workspace.package]")
+                  continue
+              if in_ws_pkg:
+                  m = re.match(r'^version\s*=\s*"([^"]+)"$', line)
+                  if m:
+                      print(m.group(1))
+                      raise SystemExit(0)
+          raise SystemExit("version not found under [workspace.package]")
+          PY
+          )
           tag_ver="${GITHUB_REF_NAME#v}"
           if [[ "$tag_ver" != "$cargo_ver" ]]; then
             echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${cargo_ver}" >&2
