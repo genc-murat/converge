@@ -15,6 +15,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -159,12 +160,23 @@ impl ComparisonArm {
     }
 }
 
+/// One line of a per-arm comparison artifact (`<arm>-runs.jsonl`), pairing the
+/// arm and repeat seed index with its full [`DatasetRecord`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComparisonRecord {
+    pub arm: ComparisonArm,
+    pub run_idx: u32,
+    #[serde(flatten)]
+    pub record: DatasetRecord,
+}
+
 /// Options for [`Converge::compare_strategies`] (`P2-10`, DESIGN §14.3).
 #[derive(Debug, Clone)]
 pub struct ComparisonOptions {
     pub limit: Option<usize>,
     pub runs: u32,
     pub budget: Option<BudgetOverrides>,
+    pub resume: bool,
 }
 
 impl Default for ComparisonOptions {
@@ -173,6 +185,7 @@ impl Default for ComparisonOptions {
             limit: None,
             runs: 3,
             budget: None,
+            resume: false,
         }
     }
 }
@@ -293,11 +306,10 @@ impl Converge {
         strategy: Option<Strategy>,
         consensus: Option<ConsensusMode>,
     ) -> Result<Vec<DatasetRecord>, ConvergeError> {
-        let strategy = strategy.unwrap_or_else(|| self.default_strategy());
         let mut records = Vec::new();
         for dataset_task in tasks.iter().take(limit.unwrap_or(tasks.len())) {
             let mut task = dataset_task.to_task()?;
-            task.strategy = strategy;
+            task.strategy = strategy.unwrap_or_else(|| self.default_strategy_for(task.task_type));
             task.consensus_mode =
                 consensus.unwrap_or_else(|| self.default_consensus_for(task.task_type));
             let started = Instant::now();
@@ -327,7 +339,6 @@ impl Converge {
         fs::create_dir_all(dir)
             .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
         let runs_path = dir.join("runs.jsonl");
-        let strategy = options.strategy.unwrap_or_else(|| self.default_strategy());
 
         let mut ordered_keys: Vec<String> = Vec::new();
         let mut existing: HashMap<String, DatasetRecord> = HashMap::new();
@@ -359,7 +370,9 @@ impl Converge {
                 continue;
             }
             let mut task = dataset_task.to_task()?;
-            task.strategy = strategy;
+            task.strategy = options
+                .strategy
+                .unwrap_or_else(|| self.default_strategy_for(task.task_type));
             task.consensus_mode = options
                 .consensus
                 .unwrap_or_else(|| self.default_consensus_for(task.task_type));
@@ -446,6 +459,20 @@ impl Converge {
 
         for arm in ComparisonArm::ALL {
             let (strategy, consensus) = arm.route();
+            let arm_path = dir.join(format!("{}-runs.jsonl", arm.label()));
+            let mut cached: HashMap<(u32, String), DatasetRecord> = HashMap::new();
+            if options.resume && arm_path.exists() {
+                for entry in load_jsonl::<ComparisonRecord>(&arm_path)? {
+                    if entry.record.error.is_none() {
+                        cached.insert((entry.run_idx, entry.record.task_id.clone()), entry.record);
+                    }
+                }
+            } else {
+                fs::write(&arm_path, "").map_err(|err| {
+                    ConvergeError::Config(format!("output `{}`: {err}", dir.display()))
+                })?;
+            }
+
             let mut success_rates = Vec::with_capacity(options.runs as usize);
             let mut accuracies = Vec::new();
             let mut token_means = Vec::with_capacity(options.runs as usize);
@@ -454,6 +481,10 @@ impl Converge {
             for run_idx in 0..options.runs {
                 let mut records = Vec::with_capacity(selected.len());
                 for dataset_task in &selected {
+                    if let Some(existing) = cached.get(&(run_idx, dataset_task.task_id.clone())) {
+                        records.push(existing.clone());
+                        continue;
+                    }
                     let task = dataset_task.to_task()?;
                     let exec_opts = ExecuteOptions {
                         strategy: Some(strategy),
@@ -499,6 +530,15 @@ impl Converge {
                             DatasetRecord::from_error(dataset_task, &err, latency_ms)
                         }
                     };
+                    let entry = ComparisonRecord {
+                        arm,
+                        run_idx,
+                        record: record.clone(),
+                    };
+                    append_jsonl(&arm_path, &entry, &dataset_task.task_id)?;
+                    if record.error.is_none() {
+                        cached.insert((run_idx, dataset_task.task_id.clone()), record.clone());
+                    }
                     records.push(record);
                 }
 
@@ -607,6 +647,10 @@ fn comparison_markdown(report: &ComparisonReport) -> String {
 }
 
 fn load_records(path: &Path) -> Result<Vec<DatasetRecord>, ConvergeError> {
+    load_jsonl(path)
+}
+
+fn load_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, ConvergeError> {
     let text = fs::read_to_string(path).map_err(|err| {
         ConvergeError::Config(format!("dataset runs `{}`: {err}", path.display()))
     })?;
@@ -615,7 +659,7 @@ fn load_records(path: &Path) -> Result<Vec<DatasetRecord>, ConvergeError> {
         if line.trim().is_empty() {
             continue;
         }
-        let record: DatasetRecord = serde_json::from_str(line).map_err(|err| {
+        let record: T = serde_json::from_str(line).map_err(|err| {
             ConvergeError::Config(format!(
                 "dataset runs `{}` line {}: {err}",
                 path.display(),
@@ -628,8 +672,12 @@ fn load_records(path: &Path) -> Result<Vec<DatasetRecord>, ConvergeError> {
 }
 
 fn append_record(path: &Path, record: &DatasetRecord) -> Result<(), ConvergeError> {
+    append_jsonl(path, record, &record.task_id)
+}
+
+fn append_jsonl<T: Serialize>(path: &Path, record: &T, task_id: &str) -> Result<(), ConvergeError> {
     let line = serde_json::to_string(record)
-        .map_err(|err| ConvergeError::Config(format!("record `{}`: {err}", record.task_id)))?;
+        .map_err(|err| ConvergeError::Config(format!("record `{task_id}`: {err}")))?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)

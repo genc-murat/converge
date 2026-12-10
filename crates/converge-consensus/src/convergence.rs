@@ -69,6 +69,25 @@ pub fn stop(
     budget_exhausted.then_some(TerminationReason::BudgetExhausted)
 }
 
+/// Optional Round-1 unanimous/high-agreement early stop: returns `true` when
+/// Round 1 already achieves `rater_agreement >= threshold`, the top candidate passes
+/// `min_quality`, and its consensus lead over #2 is at least `min_score_gap`.
+#[must_use]
+pub fn early_stop_round1(
+    round: u8,
+    rater_agreement: f64,
+    top_quality: f64,
+    min_quality: f64,
+    consensus_gap: f64,
+    min_score_gap: f64,
+    threshold: Option<f64>,
+) -> bool {
+    round == 1
+        && threshold.is_some_and(|bar| rater_agreement >= bar)
+        && top_quality >= min_quality
+        && consensus_gap >= min_score_gap
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +211,15 @@ mod tests {
             None,
             "the first round has nothing to compare"
         );
+    }
+
+    #[test]
+    fn early_stop_round1_triggers_only_when_all_bars_meet() {
+        assert!(!early_stop_round1(1, 0.9, 8.5, 7.0, 2.0, 0.5, None));
+        assert!(early_stop_round1(1, 0.9, 8.5, 7.0, 2.0, 0.5, Some(0.85)));
+        assert!(!early_stop_round1(2, 0.9, 8.5, 7.0, 2.0, 0.5, Some(0.85)));
+        assert!(!early_stop_round1(1, 0.8, 8.5, 7.0, 2.0, 0.5, Some(0.85)));
+        assert!(!early_stop_round1(1, 0.9, 6.5, 7.0, 2.0, 0.5, Some(0.85)));
+        assert!(!early_stop_round1(1, 0.9, 8.5, 7.0, 0.3, 0.5, Some(0.85)));
     }
 }

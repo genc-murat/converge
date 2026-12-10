@@ -34,14 +34,16 @@ struct TaskSpec {
 impl TaskSpec {
     fn into_task_with_defaults(
         self,
-        default_strategy: Strategy,
+        default_strategy: impl FnOnce(TaskType) -> Strategy,
         default_consensus: impl FnOnce(TaskType) -> ConsensusMode,
     ) -> Task {
         let mut task = Task::new(self.prompt);
         if let Some(task_type) = self.task_type {
             task.task_type = task_type;
         }
-        task.strategy = self.strategy.unwrap_or(default_strategy);
+        task.strategy = self
+            .strategy
+            .unwrap_or_else(|| default_strategy(task.task_type));
         task.consensus_mode = self
             .consensus_mode
             .unwrap_or_else(|| default_consensus(task.task_type));
@@ -82,7 +84,7 @@ pub fn task_from_toml(text: &str) -> Result<Task, ConvergeError> {
 
 pub(crate) fn task_from_toml_with_defaults(
     text: &str,
-    default_strategy: Strategy,
+    default_strategy: impl FnOnce(TaskType) -> Strategy,
     default_consensus: impl FnOnce(TaskType) -> ConsensusMode,
 ) -> Result<Task, ConvergeError> {
     let file: TaskFile =
@@ -101,7 +103,7 @@ pub fn task_from_file(path: impl AsRef<Path>) -> Result<Task, ConvergeError> {
 
 pub(crate) fn task_from_file_with_defaults(
     path: impl AsRef<Path>,
-    default_strategy: Strategy,
+    default_strategy: impl FnOnce(TaskType) -> Strategy,
     default_consensus: impl FnOnce(TaskType) -> ConsensusMode,
 ) -> Result<Task, ConvergeError> {
     let path = path.as_ref();

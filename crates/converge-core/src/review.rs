@@ -255,10 +255,19 @@ pub fn revision_user_prompt(
         data::block(&nonce, &task.prompt),
         data::block(&nonce, own_answer)
     );
+    if !task.constraints.is_empty() {
+        let constraints = task.constraints.join("\n");
+        prompt.push_str("\nCONSTRAINTS:\n");
+        prompt.push_str(&data::block(&nonce, &constraints));
+    }
     if let Some(validation) = validation {
         prompt.push_str("\nVALIDATION_FEEDBACK:\n");
         prompt.push_str(&data::block(&nonce, validation));
     }
+    prompt.push_str(
+        "\nRULES: Follow every length, format, and count constraint in TASK strictly; \
+         output only the revised answer with no preamble.",
+    );
     prompt
 }
 
@@ -286,12 +295,23 @@ pub fn validation_feedback(candidate: &Candidate) -> Option<String> {
 #[must_use]
 pub fn synthesis_user_prompt(task: &Task, first: &str, second: &str) -> String {
     let nonce = data::nonce();
-    format!(
-        "TASK:\n{}\nCANDIDATE_1:\n{}\nCANDIDATE_2:\n{}",
-        data::block(&nonce, &task.prompt),
+    let mut prompt = format!("TASK:\n{}\n", data::block(&nonce, &task.prompt),);
+    if !task.constraints.is_empty() {
+        let constraints = task.constraints.join("\n");
+        prompt.push_str("CONSTRAINTS:\n");
+        prompt.push_str(&data::block(&nonce, &constraints));
+        prompt.push('\n');
+    }
+    prompt.push_str(&format!(
+        "CANDIDATE_1:\n{}\nCANDIDATE_2:\n{}\n\
+         RULES:\n\
+         - Follow every length, format, count, and style constraint in TASK strictly.\n\
+         - Output ONLY the final answer with no preamble, heading, or meta-commentary.\n\
+         - Keep the answer concise: prefer the clearer wording instead of concatenating both candidates.",
         data::block(&nonce, first),
         data::block(&nonce, second)
-    )
+    ));
+    prompt
 }
 
 /// Parses a reviewer's answer against `visible` (§8.4): strict JSON first, then the
@@ -831,10 +851,15 @@ mod tests {
         assert!(checked.contains("code-test (failed): panicked"));
         assert!(!checked.contains("<<<DATA_y>>>"));
 
-        let synthesis = synthesis_user_prompt(&task, "first answer", "second answer");
+        let mut constrained = task.clone();
+        constrained.constraints = vec!["at most 20 words".to_string()];
+        let synthesis = synthesis_user_prompt(&constrained, "first answer", "second answer");
         assert!(synthesis.contains("CANDIDATE_1:"));
+        assert!(synthesis.contains("CONSTRAINTS:"));
+        assert!(synthesis.contains("at most 20 words"));
         assert!(synthesis.contains("first answer"));
         assert!(synthesis.contains("second answer"));
+        assert!(synthesis.contains("no preamble"));
         assert!(synthesis_system_prompt().ends_with("Output plain text only."));
     }
 }

@@ -2628,6 +2628,7 @@ async fn p2_10_compare_strategies_runs_three_arms_with_repeats_and_writes_report
                     max_rounds: Some(1),
                     ..Default::default()
                 }),
+                resume: false,
             },
         )
         .await
@@ -2654,6 +2655,32 @@ async fn p2_10_compare_strategies_runs_three_arms_with_repeats_and_writes_report
     assert!(md.contains("single_best"));
     assert!(md.contains("majority_vote"));
     assert!(md.contains("adaptive_hybrid"));
+
+    for arm in ["single_best", "majority_vote", "adaptive_hybrid"] {
+        let jsonl = std::fs::read_to_string(dir.join(format!("{arm}-runs.jsonl"))).unwrap();
+        assert_eq!(jsonl.lines().count(), 6, "{arm}-runs.jsonl lines");
+    }
+
+    let before_runs = converge.list_runs(100).await.unwrap().len();
+    let resumed = converge
+        .compare_strategies(
+            &tasks,
+            &dir,
+            crate::dataset::ComparisonOptions {
+                limit: None,
+                runs: 3,
+                budget: Some(BudgetOverrides {
+                    max_rounds: Some(1),
+                    ..Default::default()
+                }),
+                resume: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed, report);
+    let after_runs = converge.list_runs(100).await.unwrap().len();
+    assert_eq!(before_runs, after_runs, "resume must not execute new runs");
 
     std::fs::remove_dir_all(&dir).unwrap();
     close_databases(&[&converge.engine.pool], &path).await;
@@ -2763,6 +2790,7 @@ async fn p2_10_majority_vote_picks_cluster_and_counts_all_llm_request_tokens_and
                     max_rounds: Some(1),
                     ..Default::default()
                 }),
+                resume: false,
             },
         )
         .await
@@ -3147,6 +3175,195 @@ async fn json_schema_and_command_validators_work_with_verify_only_repair() {
     assert_eq!(result.termination, TerminationReason::Converged);
     assert_eq!(result.validation.status, ValidationState::Passed);
     assert_eq!(result.answer, r#"{"status":"ok","count":2}"#);
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+/// Deterministic provider where `Qwen` is strictly #1 (`winner`, score 9), `Phi` is #2
+/// (`runner`, score 7), and `Gemma` is #3 (`weak`, score 5), producing unanimous rankings
+/// (`rater_agreement == 1.0`) and a `2.0` point quality lead.
+struct DecisiveLeadProvider;
+
+#[async_trait::async_trait]
+impl ModelProvider for DecisiveLeadProvider {
+    async fn generate(
+        &self,
+        request: GenerationRequest,
+    ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+        let content = if request
+            .system_prompt
+            .starts_with("You are an anonymous reviewer")
+        {
+            let ids = candidate_ids(&request.user_prompt);
+            let mut ranked: Vec<(u8, Uuid, u8)> = ids
+                .into_iter()
+                .map(|id| {
+                    let marker = format!("CANDIDATE {id}:");
+                    let section = request
+                        .user_prompt
+                        .split(&marker)
+                        .nth(1)
+                        .unwrap_or("")
+                        .split("CANDIDATE ")
+                        .next()
+                        .unwrap_or("");
+                    if section.contains("winner") {
+                        (0u8, id, 9u8)
+                    } else if section.contains("runner") {
+                        (1u8, id, 7u8)
+                    } else {
+                        (2u8, id, 5u8)
+                    }
+                })
+                .collect();
+            ranked.sort_by_key(|(tier, _, _)| *tier);
+            let groups: Vec<String> = ranked
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, id, _))| format!(r#"{{"rank":{idx},"candidate_ids":["{id}"]}}"#))
+                .collect();
+            let scores: Vec<String> = ranked
+                .iter()
+                .map(|(_, id, s)| {
+                    format!(
+                        r#"{{"candidate_id":"{id}","correctness":{s},"completeness":{s},
+                            "reasoning":{s},"practicality":{s}}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"ranking":[{}],"scores":[{}],"confidence":0.95}}"#,
+                groups.join(","),
+                scores.join(",")
+            )
+        } else if request.model.contains("Qwen") {
+            "winner concise answer".to_string()
+        } else if request.model.contains("phi") {
+            "runner alternative answer".to_string()
+        } else {
+            "weak baseline answer".to_string()
+        };
+        Ok(converge_providers::GenerationResponse {
+            content,
+            finish_reason: FinishReason::Stop,
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            latency_ms: 1,
+        })
+    }
+
+    async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+        Ok(ProviderHealth {
+            healthy: true,
+            latency_ms: Some(0),
+            message: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn default_strategy_for_routes_validatorless_generation_to_single_best_and_preserves_explicit()
+ {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled.clear();
+    let converge = Converge::with_provider(cfg, Arc::new(DecisiveLeadProvider))
+        .await
+        .unwrap();
+
+    let dir = std::env::temp_dir().join(format!("converge-strategy-route-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gen_file = dir.join("gen.toml");
+    std::fs::write(
+        &gen_file,
+        "[task]\nprompt = \"Write two lines\"\ntask_type = \"generation\"\n",
+    )
+    .unwrap();
+    let gen_task = converge.load_task_file(&gen_file).unwrap();
+    assert_eq!(gen_task.strategy, Strategy::SingleBest);
+
+    let explicit_file = dir.join("explicit.toml");
+    std::fs::write(
+        &explicit_file,
+        "[task]\nprompt = \"Write two lines\"\ntask_type = \"generation\"\nstrategy = \"adaptive\"\n",
+    )
+    .unwrap();
+    let explicit_task = converge.load_task_file(&explicit_file).unwrap();
+    assert_eq!(explicit_task.strategy, Strategy::Adaptive);
+
+    let ana_file = dir.join("ana.toml");
+    std::fs::write(
+        &ana_file,
+        "[task]\nprompt = \"Analyze causes\"\ntask_type = \"analysis\"\n",
+    )
+    .unwrap();
+    let ana_task = converge.load_task_file(&ana_file).unwrap();
+    assert_eq!(ana_task.strategy, Strategy::Adaptive);
+    assert_eq!(ana_task.consensus_mode, ConsensusMode::Hybrid);
+
+    let res = converge.execute(gen_task).await.unwrap();
+    assert_eq!(res.rounds, 1);
+    let requests = crate::storage::load_llm_requests(&converge.engine.pool, res.run_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "SingleBest runs one model with zero review"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn synthesis_max_quality_gap_skips_synthesis_on_decisive_lead_and_replays() {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled.clear();
+    cfg.budget.max_rounds = 2;
+    cfg.consensus.synthesis_max_quality_gap = Some(1.5);
+    let converge = Converge::with_provider(cfg, Arc::new(DecisiveLeadProvider))
+        .await
+        .unwrap();
+
+    let mut task = Task::new("Explain trade-offs cleanly");
+    task.task_type = TaskType::Analysis;
+    let result = converge.execute(task).await.unwrap();
+
+    assert_eq!(result.answer, "winner concise answer");
+    assert_eq!(result.final_source, FinalSource::Fallback);
+    let events = crate::storage::load_events(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap();
+    assert!(
+        !events.iter().any(|e| e.kind == "synthesis_attempted"),
+        "decisive quality lead must skip synthesis"
+    );
+    assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn early_stop_agreement_converges_at_round_one_and_replays() {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled.clear();
+    cfg.budget.max_rounds = 3;
+    cfg.consensus.early_stop_agreement = Some(0.85);
+    cfg.consensus.synthesis_max_quality_gap = Some(1.5);
+    let converge = Converge::with_provider(cfg, Arc::new(DecisiveLeadProvider))
+        .await
+        .unwrap();
+
+    let mut task = Task::new("Analyze options");
+    task.task_type = TaskType::Analysis;
+    let result = converge.execute(task).await.unwrap();
+
+    assert_eq!(result.rounds, 1);
+    assert_eq!(result.termination, TerminationReason::Converged);
+    assert!(result.rater_agreement >= 0.85);
+    assert_eq!(result.answer, "winner concise answer");
     assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
     close_databases(&[&converge.engine.pool], &path).await;
 }

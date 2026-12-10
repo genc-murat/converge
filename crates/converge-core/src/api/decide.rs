@@ -121,18 +121,22 @@ pub(super) fn decide(
             terminal_zero_review = true;
             break;
         }
-        let stopped = convergence::stop(
-            &convergence::AfterRound {
-                round,
-                candidates: active.len(),
-                previous: previous.as_ref().map(|state| state.producers.as_slice()),
-                current: &state.producers,
-                quality_gap: quality_gap(previous.as_ref(), &state),
-                rater_agreement: state.rater,
-            },
-            &limits(config, &budget),
-            ledger.exhausted(),
-        );
+        let stopped = if round1_early_converged(config, round, &state) {
+            Some(TerminationReason::Converged)
+        } else {
+            convergence::stop(
+                &convergence::AfterRound {
+                    round,
+                    candidates: active.len(),
+                    previous: previous.as_ref().map(|state| state.producers.as_slice()),
+                    current: &state.producers,
+                    quality_gap: quality_gap(previous.as_ref(), &state),
+                    rater_agreement: state.rater,
+                },
+                &limits(config, &budget),
+                ledger.exhausted(),
+            )
+        };
         if stopped.is_some() || round == last_round {
             terminal = Some((
                 state,
@@ -402,6 +406,42 @@ pub(super) fn synthesis_pair(state: &RoundState) -> Option<(&Ruled, &Ruled)> {
         return None;
     };
     Some((*first, *second))
+}
+
+/// Decisive-lead synthesis gate: skips `Hybrid` synthesis when `consensus.synthesis_max_quality_gap`
+/// is configured, the #1 candidate clears `minimum_quality_score`, and its quality lead over #2
+/// strictly exceeds that cap.
+pub(super) fn synthesis_pair_for<'a>(
+    state: &'a RoundState,
+    consensus: &crate::config::ConsensusConfig,
+) -> Option<(&'a Ruled, &'a Ruled)> {
+    let (first, second) = synthesis_pair(state)?;
+    if let Some(max_gap) = consensus.synthesis_max_quality_gap {
+        if first.quality_score >= consensus.minimum_quality_score
+            && (first.quality_score - second.quality_score) > max_gap
+        {
+            return None;
+        }
+    }
+    Some((first, second))
+}
+
+/// Optional Round-1 unanimous/high-agreement early convergence shared by `drive` and `replay`.
+pub(super) fn round1_early_converged(config: &Config, round: u8, state: &RoundState) -> bool {
+    let ranked = by_consensus(state);
+    let Some(first) = ranked.first() else {
+        return false;
+    };
+    let second_score = ranked.get(1).map_or(0.0, |ruled| ruled.consensus_score);
+    convergence::early_stop_round1(
+        round,
+        state.rater,
+        first.quality_score,
+        config.consensus.minimum_quality_score,
+        first.consensus_score - second_score,
+        config.consensus.min_score_gap,
+        config.consensus.early_stop_agreement,
+    )
 }
 
 /// §5: compact mode's Δ — the best candidate's producer's `quality_score` against the same
@@ -758,7 +798,7 @@ fn synthesis_outcome(
     let synthesis = candidates
         .iter()
         .find(|candidate| candidate.round == round && candidate.kind == CandidateKind::Synthesis)?;
-    let (first, second) = synthesis_pair(state)?;
+    let (first, second) = synthesis_pair_for(state, &config.consensus)?;
     let judged: Vec<&ReviewSession> = sessions
         .iter()
         .filter(|session| {

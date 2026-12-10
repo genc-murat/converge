@@ -100,6 +100,15 @@ pub struct ConsensusConfig {
     /// Optional `n_eff / n` ratio used to discount optimistic confidence bands (C5).
     #[serde(default)]
     pub effective_votes_ratio: Option<f64>,
+    /// Optional quality-lead cap: skip `Hybrid` synthesis when the #1 candidate passes
+    /// `minimum_quality_score` and leads #2 by more than this margin (`0..=10`).
+    #[serde(default)]
+    pub synthesis_max_quality_gap: Option<f64>,
+    /// Optional Round-1 early-convergence threshold (`(0, 1]`): stop after Round 1 when
+    /// `rater_agreement >= threshold`, top candidate clears `minimum_quality_score`, and
+    /// consensus lead is at least `min_score_gap`.
+    #[serde(default)]
+    pub early_stop_agreement: Option<f64>,
 }
 
 /// `[budget]` section; `ExecutionBudget::try_from` applies the budget-local §10
@@ -140,6 +149,9 @@ pub struct ValidatorConfig {
     /// Command argv invoked by the built-in `command` validator (`["python3", "check.py"]`).
     #[serde(default)]
     pub command: Vec<String>,
+    /// Optional container image used by the `command` validator when `sandbox = "container"`.
+    #[serde(default)]
+    pub command_image: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +205,8 @@ impl Default for ConsensusConfig {
             low_confidence_below: 0.45,
             high_confidence_above: 0.70,
             effective_votes_ratio: None,
+            synthesis_max_quality_gap: None,
+            early_stop_agreement: None,
         }
     }
 }
@@ -226,6 +240,7 @@ impl Default for ValidatorConfig {
             timeout_seconds: 30,
             sandbox: SandboxMode::Container,
             command: Vec::new(),
+            command_image: None,
         }
     }
 }
@@ -325,6 +340,23 @@ impl Config {
         }
     }
 
+    /// Effective default strategy for `task_type`: non-verifiable [`TaskType::Generation`]
+    /// tasks with no enabled validators and `general.default_strategy = Adaptive` route to
+    /// [`Strategy::SingleBest`] (empirical 30-task non-verifiable comparison: `+0.933`
+    /// blind-judge points and `+40 pp` net wins vs `AdaptiveHybrid` at ~39× fewer tokens),
+    /// while explicit strategy choices and other task types keep `general.default_strategy`.
+    #[must_use]
+    pub fn default_strategy_for(&self, task_type: TaskType) -> Strategy {
+        if task_type == TaskType::Generation
+            && self.validators.enabled.is_empty()
+            && self.general.default_strategy == Strategy::Adaptive
+        {
+            Strategy::SingleBest
+        } else {
+            self.general.default_strategy
+        }
+    }
+
     /// Models that generate candidates (§10 rules 3–7 count these).
     pub fn enabled_models(&self) -> impl Iterator<Item = &ModelConfig> {
         self.models.iter().filter(|model| model.enabled)
@@ -404,7 +436,8 @@ impl Config {
                     violations,
                     23,
                     format!(
-                        "model `{}` uses huggingface; the MVP accepts openai-compatible or ollama",
+                        "model `{}` uses huggingface; supported providers are openai-compatible, \
+                         anthropic, gemini (and ollama config alias)",
                         model.id
                     ),
                 );
@@ -533,6 +566,24 @@ impl Config {
                     violations,
                     12,
                     format!("effective_votes_ratio must be within (0, 1], got {ratio}"),
+                );
+            }
+        }
+        if let Some(gap) = consensus.synthesis_max_quality_gap {
+            if !gap.is_finite() || gap < 0.0 {
+                push_rule(
+                    violations,
+                    13,
+                    format!("synthesis_max_quality_gap must be >= 0, got {gap}"),
+                );
+            }
+        }
+        if let Some(agreement) = consensus.early_stop_agreement {
+            if !agreement.is_finite() || agreement <= 0.0 || agreement > 1.0 {
+                push_rule(
+                    violations,
+                    12,
+                    format!("early_stop_agreement must be within (0, 1], got {agreement}"),
                 );
             }
         }
@@ -1140,6 +1191,84 @@ enabled = true
         assert_eq!(
             cfg.default_consensus_for(TaskType::Code),
             ConsensusMode::Hybrid
+        );
+    }
+
+    #[test]
+    fn mixed_native_providers_and_command_image_parse() {
+        let toml = r#"
+[security]
+allow_public_endpoints = true
+
+[validators]
+enabled = ["command"]
+timeout_seconds = 30
+sandbox = "container"
+command = ["python3", "check.py"]
+command_image = "python:3.12-slim"
+
+[[models]]
+id = "qwen"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:8000/v1"
+model = "qwen2.5:3b"
+family = "qwen"
+context_window = 32768
+enabled = true
+
+[[models]]
+id = "claude"
+provider = "anthropic"
+endpoint = "http://127.0.0.1:8001/v1"
+model = "claude-sonnet-4-5"
+family = "anthropic"
+context_window = 200000
+enabled = true
+api_key_env = "ANTHROPIC_API_KEY"
+
+[[models]]
+id = "gem"
+provider = "gemini"
+endpoint = "http://127.0.0.1:8002/v1beta"
+model = "gemini-2.5-flash"
+family = "gemini"
+context_window = 1000000
+enabled = true
+api_key_env = "GEMINI_API_KEY"
+"#;
+        let cfg = Config::parse(toml).unwrap();
+        assert_eq!(cfg.models[0].provider, ProviderType::OpenAiCompatible);
+        assert_eq!(cfg.models[1].provider, ProviderType::Anthropic);
+        assert_eq!(cfg.models[2].provider, ProviderType::Gemini);
+        assert_eq!(
+            cfg.validators.command_image.as_deref(),
+            Some("python:3.12-slim")
+        );
+    }
+
+    #[test]
+    fn default_strategy_for_routes_validatorless_generation_to_single_best() {
+        let mut cfg = Config::parse(&example_config()).unwrap();
+        // `example_config` has `code-compile` enabled -> Generation stays `Adaptive`.
+        assert_eq!(
+            cfg.default_strategy_for(TaskType::Generation),
+            Strategy::Adaptive
+        );
+        cfg.validators.enabled.clear();
+        assert_eq!(
+            cfg.default_strategy_for(TaskType::Generation),
+            Strategy::SingleBest
+        );
+        assert_eq!(
+            cfg.default_strategy_for(TaskType::Analysis),
+            Strategy::Adaptive
+        );
+        assert_eq!(cfg.default_strategy_for(TaskType::Code), Strategy::Adaptive);
+
+        cfg.general.default_strategy = Strategy::AllModels;
+        assert_eq!(
+            cfg.default_strategy_for(TaskType::Generation),
+            Strategy::AllModels
         );
     }
 }

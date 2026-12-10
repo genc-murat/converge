@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 use converge_models::{
     Candidate, ConsensusMode, ConsensusResult, ConvergeError, ExecutionBudget, ModelConfig,
     ModelProfile, QualityField, ReviewSession, RunState, RunStatus, Strategy, Task, TaskType,
-    ValidationState,
+    TerminationReason, ValidationState,
 };
 use uuid::Uuid;
 
 use super::Engine;
 use super::decide::{
-    RoundState, active_set, decide, limits, needs_verify_repair, quality_gap, round_state, tokens,
-    validators_enabled, zero_review_active,
+    RoundState, active_set, decide, limits, needs_verify_repair, quality_gap, round_state,
+    round1_early_converged, tokens, validators_enabled, zero_review_active,
 };
 use super::phases::{ReviewRound, RevisionRound, SynthesisRound};
 use crate::rubric::Rubric;
@@ -268,18 +268,22 @@ impl Engine {
             let spent = self.ledger(run_id, &budget).await?;
             let used = spent.requests();
             let gap = quality_gap(previous.as_ref(), &state);
-            let termination = convergence::stop(
-                &convergence::AfterRound {
-                    round,
-                    candidates: active.len(),
-                    previous: previous.as_ref().map(|state| state.producers.as_slice()),
-                    current: &state.producers,
-                    quality_gap: gap,
-                    rater_agreement: state.rater,
-                },
-                &limits(&self.config, &budget),
-                spent.exhausted(),
-            );
+            let termination = if round1_early_converged(&self.config, round, &state) {
+                Some(TerminationReason::Converged)
+            } else {
+                convergence::stop(
+                    &convergence::AfterRound {
+                        round,
+                        candidates: active.len(),
+                        previous: previous.as_ref().map(|state| state.producers.as_slice()),
+                        current: &state.producers,
+                        quality_gap: gap,
+                        rater_agreement: state.rater,
+                    },
+                    &limits(&self.config, &budget),
+                    spent.exhausted(),
+                )
+            };
             let growth = termination
                 .is_none()
                 .then(|| {
