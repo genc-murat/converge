@@ -649,19 +649,19 @@ impl Converge {
 }
 
 fn comparison_markdown(report: &ComparisonReport) -> String {
-    let mut text = String::from("# Eşit bütçeli strateji karşılaştırması (§14.3, P2-10)\n\n");
+    let mut text = String::from("# Equal-budget strategy comparison (§14.3, P2-10)\n\n");
     text.push_str(&format!(
-        "- görev sayısı: {}\n- tekrar (--runs): {}\n- kapsam: {}\n\n",
+        "- tasks: {}\n- repeats (--runs): {}\n- scope: {}\n\n",
         report.tasks,
         report.runs,
         if report.exploratory {
-            "keşifsel (N < 30)"
+            "exploratory (N < 30)"
         } else {
-            "doğrulayıcı (N >= 30)"
+            "confirmatory (N >= 30)"
         }
     ));
     text.push_str(
-        "| Kol | Task Success Rate (ort ± σ) | Doğruluk (ort ± σ) | İyileşme (pp) | Ort. Token | Ort. Gecikme (ms) |\n\
+        "| Arm | Task Success Rate (mean ± σ) | Accuracy (mean ± σ) | Improvement (pp) | Mean Tokens | Mean Latency (ms) |\n\
          |---|---|---|---|---|---|\n",
     );
     for arm in &report.arms {
@@ -748,15 +748,15 @@ pub fn write(dir: impl AsRef<Path>, records: &[DatasetRecord]) -> Result<(), Con
 /// baseline run (improvement rate) or reviewer self-reports are not invented here.
 #[must_use]
 pub fn report(records: &[DatasetRecord]) -> String {
-    let mut text = String::from("# Veri kümesi koşusu raporu\n\n");
+    let mut text = String::from("# Dataset run report\n\n");
     let total = records.len();
     if total == 0 {
-        text.push_str("Koşu yok.\n");
+        text.push_str("No runs.\n");
         return text;
     }
     let successful = records.iter().filter(|record| record.success()).count();
     text.push_str(&format!(
-        "- run sayısı: {total}\n- başarılı run oranı: {:.2} ({successful}/{total})\n",
+        "- runs: {total}\n- task success rate: {:.2} ({successful}/{total})\n",
         ratio(successful, total)
     ));
 
@@ -765,14 +765,14 @@ pub fn report(records: &[DatasetRecord]) -> String {
         .filter(|record| record.expected_match.is_some())
         .collect();
     if scored.is_empty() {
-        text.push_str("- konsensüs doğruluğu: altın cevaplı görev yok\n");
+        text.push_str("- consensus accuracy: no tasks with golden answers\n");
     } else {
         let matched = scored
             .iter()
             .filter(|record| record.expected_match == Some(true))
             .count();
         text.push_str(&format!(
-            "- konsensüs doğruluğu: {:.2} ({matched}/{})\n",
+            "- consensus accuracy: {:.2} ({matched}/{})\n",
             ratio(matched, scored.len()),
             scored.len()
         ));
@@ -791,11 +791,11 @@ pub fn report(records: &[DatasetRecord]) -> String {
         .filter(|record| record.termination == TerminationReason::QualityGateFailed)
         .count();
     text.push_str(&format!(
-        "- ortalama hakem uyumu: {agreement:.2}\n\
-         - token tüketimi: giriş {input_tokens}, çıkış {output_tokens}\n\
+        "- mean rater agreement: {agreement:.2}\n\
+         - token consumption: input {input_tokens}, output {output_tokens}\n\
          - latency p50/p95: {} ms / {} ms\n\
-         - sentez reddi oranı: {:.2} ({rejection}/{total})\n\
-         - kalite kapısı düşme oranı: {:.2} ({gate}/{total})\n",
+         - synthesis rejection rate: {:.2} ({rejection}/{total})\n\
+         - quality gate drop rate: {:.2} ({gate}/{total})\n",
         percentile(&mut latencies, 0.50),
         percentile(&mut latencies, 0.95),
         ratio(rejection, total),
@@ -805,7 +805,7 @@ pub fn report(records: &[DatasetRecord]) -> String {
     let quality_sd = dispersion(records.iter().map(|record| record.quality_score));
     let consensus_sd = dispersion(records.iter().map(|record| record.consensus_score));
     text.push_str(&format!(
-        "- skor dağılımı: quality σ = {quality_sd:.3}, consensus σ = {consensus_sd:.3}\n"
+        "- score dispersion: quality σ = {quality_sd:.3}, consensus σ = {consensus_sd:.3}\n"
     ));
 
     let error_count = records
@@ -813,7 +813,7 @@ pub fn report(records: &[DatasetRecord]) -> String {
         .filter(|record| record.error.is_some())
         .count();
     if error_count > 0 {
-        text.push_str(&format!("- hatalı run sayısı: {error_count}\n"));
+        text.push_str(&format!("- failed runs: {error_count}\n"));
     }
     let ece_samples: Vec<(f64, bool)> = records
         .iter()
@@ -825,14 +825,14 @@ pub fn report(records: &[DatasetRecord]) -> String {
         )
         .collect();
     if let Some(ece_value) = ece(&ece_samples, 10) {
-        text.push_str(&format!("- kalibrasyon hatası (ECE): {ece_value:.4}\n"));
+        text.push_str(&format!("- calibration error (ECE): {ece_value:.4}\n"));
     }
 
     let mut terminations: BTreeMap<&str, usize> = BTreeMap::new();
     for record in records {
         *terminations.entry(name(record.termination)).or_default() += 1;
     }
-    text.push_str("\n## Bitiş dağılımı\n\n| Bitiş | Sayı |\n|---|---|\n");
+    text.push_str("\n## Termination distribution\n\n| Termination | Count |\n|---|---|\n");
     for (termination, count) in terminations {
         text.push_str(&format!("| {termination} | {count} |\n"));
     }
@@ -981,13 +981,16 @@ mod tests {
         failed.flags = vec![Flag::SynthesisRejected];
         failed.expected_match = Some(false);
         let text = report(&[record("a", TerminationReason::Converged), failed]);
-        assert!(text.contains("- run sayısı: 2"), "{text}");
-        assert!(text.contains("başarılı run oranı: 0.50 (1/2)"), "{text}");
-        assert!(text.contains("konsensüs doğruluğu: 0.50 (1/2)"), "{text}");
-        assert!(text.contains("giriş 20, çıkış 10"), "{text}");
-        assert!(text.contains("sentez reddi oranı: 0.50 (1/2)"), "{text}");
+        assert!(text.contains("- runs: 2"), "{text}");
+        assert!(text.contains("task success rate: 0.50 (1/2)"), "{text}");
+        assert!(text.contains("consensus accuracy: 0.50 (1/2)"), "{text}");
+        assert!(text.contains("input 20, output 10"), "{text}");
         assert!(
-            text.contains("kalite kapısı düşme oranı: 0.50 (1/2)"),
+            text.contains("synthesis rejection rate: 0.50 (1/2)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("quality gate drop rate: 0.50 (1/2)"),
             "{text}"
         );
         assert!(text.contains("| quality_gate_failed | 1 |"), "{text}");
@@ -1027,6 +1030,6 @@ mod tests {
         assert!((value - 0.35).abs() < 1e-12, "got {value}");
 
         let text = report(&[r1, r2]);
-        assert!(text.contains("kalibrasyon hatası (ECE): 0.3500"), "{text}");
+        assert!(text.contains("calibration error (ECE): 0.3500"), "{text}");
     }
 }

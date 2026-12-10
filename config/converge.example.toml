@@ -1,19 +1,19 @@
-# Örnek portföy (DESIGN §7.9/§10). Kopyalayıp kendi endpoint'lerinizi yazın:
+# Example portfolio (DESIGN §7.9/§10). Copy and edit endpoints for your setup:
 #   cp config/converge.example.toml converge.toml
-# Bölümler bütün olarak verilir; verilmeyen bölüm varsayılanlarıyla gelir.
+# Sections must be provided in full; omitted sections use their defaults.
 
 [general]
 default_strategy = "adaptive"
-# Doğrulanamayan `analysis`/`classification` ve doğrulamalı görevlerde `adaptive` korunur;
-# doğrulayıcısı olmayan `generation` görevleri empirik kalite/maliyet ölçümü gereği
-# varsayılan olarak `single_best` yoluna yönlenir (--strategy adaptive ile geçersiz kılınabilir).
-# Etkin doğrulayıcılı `code` görevleri P0-10 kararı gereği varsayılan olarak `verify_only`
-# kipinde çalışır (--consensus hybrid ile geçersiz kılınabilir).
+# Keeps `adaptive` for verifiable tasks and non-verifiable `analysis`/`classification`
+# tasks; routes validator-less `generation` tasks to `single_best` by default based on
+# empirical quality/cost measurements (override with `--strategy adaptive`).
+# `code` tasks with enabled validators default to `verify_only` per the P0-10 binding
+# decision (override with `--consensus hybrid`).
 default_consensus = "hybrid"
 database = "~/.local/share/converge/converge.db"
 seed = 42
 temperature = 0.2
-# profile_file = "profiles.json"   # converge profile çıktısı (§3.1); yoksa soğuk başlangıç
+# profile_file = "profiles.json"   # `converge profile` output (§3.1); cold start if absent
 
 [[models]]
 id = "qwen"
@@ -45,7 +45,7 @@ context_window = 32768
 enabled = true
 max_concurrency = 2
 
-# Karma bulut + yerel örnek modelleri (`provider = "anthropic"` / `"gemini"` için `allow_public_endpoints = true` gerekir):
+# Mixed cloud + local example models (`provider = "anthropic"` / `"gemini"` require `allow_public_endpoints = true`):
 # [security]
 # allow_public_endpoints = true
 #
@@ -73,9 +73,9 @@ max_concurrency = 2
 # enabled = ["code-compile", "code-test", "json-schema", "command"]
 # timeout_seconds = 30
 # sandbox = "container"
-# command = ["python3", "-m", "pytest", "-q"]   # yalnız "command" etkinse kullanılır
-# command_image = "python:3.12-slim"            # sandbox = "container" altında "command" imajı
+# command = ["python3", "-m", "pytest", "-q"]   # used only when "command" is enabled
+# command_image = "python:3.12-slim"            # container image for "command" when sandbox = "container"
 
-# İsteğe bağlı Hybrid maliyet/kalite ayarları ([consensus] bölümü bütün olarak verilmelidir):
-# synthesis_max_quality_gap = 1.5  # #1 aday #2'yi bu puandan fazla geçerse sentezi atla
-# early_stop_agreement = 0.85      # Tur 1'de rater_agreement >= 0.85 ise erken yakınsa
+# Optional Hybrid cost/quality settings ([consensus] section must be provided in full):
+# synthesis_max_quality_gap = 1.5  # skip synthesis when #1 leads #2 by more than this margin
+# early_stop_agreement = 0.85      # converge early in Round 1 when rater_agreement >= 0.85

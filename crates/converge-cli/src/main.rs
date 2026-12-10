@@ -301,7 +301,7 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
         let mut stream = converge.execute_stream(task, ExecuteOptions::default());
         while let Some(event) = stream.next_event().await {
             match event.round {
-                Some(round) => eprintln!("[tur {round}] {}: {}", event.kind, event.payload),
+                Some(round) => eprintln!("[round {round}] {}: {}", event.kind, event.payload),
                 None => eprintln!("[run {}] {}: {}", event.run_id, event.kind, event.payload),
             }
         }
@@ -412,7 +412,7 @@ async fn dataset_run(args: DatasetRunArgs) -> Result<ExitCode, ConvergeError> {
             .compare_strategies(&tasks, &args.output, options)
             .await?;
         println!(
-            "ok: {} görev × {} tekrar, {} kol karşılaştırıldı, çıktı {}",
+            "ok: {} tasks x {} runs, {} arms compared, output {}",
             report.tasks,
             report.runs,
             report.arms.len(),
@@ -437,7 +437,7 @@ async fn dataset_run(args: DatasetRunArgs) -> Result<ExitCode, ConvergeError> {
         .await?;
     let successful = records.iter().filter(|record| record.success()).count();
     println!(
-        "ok: {} run, {} başarılı, çıktı {}",
+        "ok: {} runs, {} succeeded, output {}",
         records.len(),
         successful,
         args.output.display()
@@ -451,7 +451,7 @@ fn profile_seed(args: ProfileSeedArgs) -> Result<ExitCode, ConvergeError> {
     let seeding = converge_core::seeding::seed_from_runs(&args.runs, &args.arm)?;
     seeding.write(&args.output)?;
     println!(
-        "ok: {} model, {} gözlem, {} yinelenen atlandı, çıktı {}",
+        "ok: {} models, {} observations, {} duplicates skipped, output {}",
         seeding.profiles.len(),
         seeding.observations,
         seeding.skipped_duplicates,

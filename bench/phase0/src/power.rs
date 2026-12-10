@@ -58,7 +58,7 @@ struct GateFile {
     phase0: GateConfig,
 }
 
-/// Which G-rule asks for a threshold (§15.1.7 `Eşik(f, kural)`).
+/// Which G-rule asks for a threshold (§15.1.7 `Threshold(f, rule)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
     Review,

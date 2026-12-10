@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""TASKS.md -> DESIGN.md terim denetimi (ters yon).
+"""TASKS.md -> DESIGN.md term check (reverse direction).
 
-Her gorev satirindaki backtick'li ad DESIGN.md'de tam kelime olarak var mi?
-Ifadeler bolme kumesiyle parcalanip her parca aranir; yalnizca us isareti
-(^2) tasiyan formul parcalari atlanir. Her kosuda once sentetik bir cift
-uzerinde oz-test calisir (belge metninden bagimsiz). Cikis: 0 temiz,
-1 tanimsiz ad, 2 oz-test.
+Verifies that every backticked identifier in each task row exists as a whole
+word in DESIGN.md. Compound expressions are split on delimiters and each part is
+checked; only formula fragments containing exponentiation (^2) are skipped. Each
+run first executes a self-test on a synthetic pair (independent of doc prose).
+Exit codes: 0 clean, 1 undefined term, 2 self-test failure.
 """
 import re
 import sys
@@ -16,8 +16,8 @@ ROW = re.compile(r"^\| `((?:PR|P\d)-\d\d)`")
 ID = re.compile(r"(?:PR|P\d)-\d\d")
 SPLIT = re.compile(r"[/()=:,\s\u00b7\u2192|\u2212{}]+")
 
-# Sentetik cift: alpha, beta_gamma, --flag-a tanimli; omega, --flag-b ve
-# pref_fix (pref_fix_extra'nin oneki) tanimsiz sayilmali.
+# Synthetic pair: alpha, beta_gamma, --flag-a are defined; omega, --flag-b and
+# pref_fix (prefix of pref_fix_extra) must be reported as undefined.
 ST_TASKS = "| `PR-01` | `alpha`, `beta_gamma`, `--flag-a`, `omega`, `--flag-b`, `pref_fix` | - | ok |"
 ST_DESIGN = "alpha beta_gamma --flag-a pref_fix_extra"
 
@@ -45,13 +45,13 @@ def check(tasks, design):
 def selftest():
     bad = {p for _, _, parts in check(ST_TASKS, ST_DESIGN) for p in parts.split(", ")}
     ok = True
-    for name in ("omega", "--flag-b", "pref_fix"):          # reddedilmeli
+    for name in ("omega", "--flag-b", "pref_fix"):          # must be rejected
         hit = name in bad
-        print(("PASS " if hit else "FAIL ") + f"oz-test: `{name}` reddedildi")
+        print(("PASS " if hit else "FAIL ") + f"selftest: `{name}` rejected")
         ok &= hit
-    for name in ("alpha", "beta_gamma", "--flag-a"):         # gecmeli
+    for name in ("alpha", "beta_gamma", "--flag-a"):         # must be accepted
         hit = name not in bad
-        print(("PASS " if hit else "FAIL ") + f"oz-test: `{name}` kabul edildi")
+        print(("PASS " if hit else "FAIL ") + f"selftest: `{name}` accepted")
         ok &= hit
     return ok
 
@@ -63,9 +63,9 @@ def main():
         return 2
     missing = check(tasks, design)
     rows = sum(1 for l in tasks.splitlines() if ROW.match(l))
-    print(f"gorev satiri: {rows} | tanimsiz ifade: {len(missing)}")
+    print(f"task rows: {rows} | undefined terms: {len(missing)}")
     for tid, name, bad in missing:
-        print(f"  {tid}: `{name}` -> tanimsiz: {bad}")
+        print(f"  {tid}: `{name}` -> undefined: {bad}")
     return 1 if missing else 0
 
 

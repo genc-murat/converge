@@ -211,7 +211,7 @@ async fn a_dataset_run_writes_one_record_and_the_report() {
     assert!(records[0].success(), "{:?}", records[0].termination);
     assert!(records[0].input_tokens > 0, "token counts are read back");
     let report = crate::dataset::report(&records);
-    assert!(report.contains("- run sayısı: 1"), "{report}");
+    assert!(report.contains("- runs: 1"), "{report}");
 
     let dir = std::env::temp_dir().join(format!(
         "converge-dataset-e2e-{}-{}",

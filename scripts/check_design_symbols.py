@@ -1,34 +1,32 @@
 #!/usr/bin/env python3
-"""DESIGN.md uygulama notlari -> kod sembol denetimi.
+"""DESIGN.md implementation notes -> Rust source symbol check.
 
-Her "Uygulama notu (v1.3.26, `P?-??`)" satirinda backtick'lenen tanimlayicilar
-fonksiyon/tip/modul/alan adlari olarak `crates/` ve `bench/` altindaki Rust
-kaynaklarinda tam kelime olarak aranir; `a::b` yolunun her parcasi ayri aranir.
-Boylece sonradan yeniden adlandirilan bir sembol notta kalirsa (or.
-`stop_if_cancelled` -> `stop_if_done`) CI yakalar.
+On every "Implementation note (v1.3.26, `P?-??`)" line, backticked identifiers
+are searched as whole words in Rust sources under `crates/` and `bench/`; each
+segment of an `a::b` path is searched independently so later renames (e.g.
+`stop_if_cancelled` -> `stop_if_done`) are caught by CI.
 
-Esik: yalniz kod sekilli ifadeler denetlenir (snake_case, CamelCase ya da
-bunlarin `::` birlesimi); ALL_CAPS prose ve formuller taranmaz. Rust sembolu
-olmayan ama notta kod gibi gorunen adlar ALLOWED'da gerekcesiyle durur - yeni
-giris eklemek bilincli bir karar ister. Cikis: 0 temiz, 1 eksik sembol,
-2 oz-test.
+Scope: only code-shaped identifiers are checked (snake_case, CamelCase, or their
+`::` joins); ALL_CAPS prose and formulas are skipped. Non-Rust identifiers that
+appear code-shaped in notes are listed in ALLOWED with justification. Exit codes:
+0 clean, 1 missing symbol, 2 self-test failure.
 """
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-NOTE = re.compile(r"Uygulama notu \(v1\.3\.26, `([A-Z0-9-]+)`")
+NOTE = re.compile(r"Implementation note \(v1\.3\.26, `([A-Z0-9-]+)`")
 TOKEN = re.compile(r"`([^`]+)`")
 SEGMENT = r"(?:[a-z][a-z0-9_]*|[A-Z][a-z][A-Za-z0-9]*)"
 SHAPE = re.compile(SEGMENT + r"(?:::" + SEGMENT + r")*")
 
-# Rust sembolu olmayan, ama notta backtick'li gecen adlar (gerekce zorunlu).
+# Non-Rust identifiers appearing backticked in notes (justification required).
 ALLOWED = {
-    "guided_json": "vLLM'in tel bicimi alani; Rust sembolu degil (§4.11 notu)",
-    "injection_detected": "henuz yazilmayan olay turu (§11.2 notu bu eksigi zaten yazar)",
-    "macros": "Cargo ozelligi adi, Rust sembolu degil (§11.3 notu)",
-    "init": "kurulmamis CLI alt komutu; §13 `P5-01` notu bunu acikca yazar",
+    "guided_json": "vLLM wire field name; not a Rust symbol (§4.11 note)",
+    "injection_detected": "event name recorded in run_events JSON payload (§11.2 note)",
+    "macros": "Cargo feature name, not a Rust symbol (§11.3 note)",
+    "init": "planned CLI subcommand; noted explicitly in §13 `P5-01`",
 }
 
 
@@ -38,7 +36,7 @@ def sources():
         for path in sorted((ROOT / folder).rglob("*.rs")):
             text.append(path.read_text(encoding="utf-8"))
     if not text:
-        raise SystemExit("error: kotta Rust kaynagi bulunamadi")
+        raise SystemExit("error: no Rust source files found")
     return "\n".join(text)
 
 
@@ -47,7 +45,7 @@ def defined(name, code):
 
 
 def check(design, code):
-    """[(gorev, ifade, kodda bulunmayan parcalar)] - gorev sirasina gore."""
+    """[(task, expression, parts missing from code)] in task order."""
     missing = []
     for line in design.splitlines():
         note = NOTE.search(line)
@@ -76,12 +74,12 @@ def checked(design):
     )
 
 
-# Sentetik cift: iki sembol de kotta var, biri yeniden adlandirilmis, bir giris
-# izinli, bir ALL_CAPS prose. Beklenen: yalniz `stop_if_cancelled` eksik.
+# Synthetic pair: two symbols exist in code, one was renamed, one is
+# allowlisted, one is ALL_CAPS prose. Expected: only `stop_if_cancelled` fails.
 ST_DESIGN = (
-    "**Uygulama notu (v1.3.26, `P0-00`):** `remove_database` ve "
-    "`Engine::stop_if_done` kotta; `Engine::stop_if_cancelled` eskidi; "
-    "`guided_json` izinli; `SIGINT` prose; `x::y::z` eksik."
+    "**Implementation note (v1.3.26, `P0-00`):** `remove_database` and "
+    "`Engine::stop_if_done` exist in code; `Engine::stop_if_cancelled` is stale; "
+    "`guided_json` allowed; `SIGINT` prose; `x::y::z` missing."
 )
 ST_CODE = "fn remove_database() {}\nimpl Engine { fn stop_if_done() {} }\n"
 
@@ -92,11 +90,11 @@ def selftest():
     ok = True
     for token in ("remove_database", "Engine::stop_if_done", "guided_json", "SIGINT"):
         hit = token not in found
-        print(("PASS " if hit else "FAIL ") + f"oz-test: `{token}` kabul edildi")
+        print(("PASS " if hit else "FAIL ") + f"selftest: `{token}` accepted")
         ok &= hit
     for token in sorted(expected):
         hit = token in found
-        print(("PASS " if hit else "FAIL ") + f"oz-test: `{token}` reddedildi")
+        print(("PASS " if hit else "FAIL ") + f"selftest: `{token}` rejected")
         ok &= hit
     return ok
 
@@ -107,11 +105,11 @@ def main():
         return 2
     missing = check(design, sources())
     print(
-        f"uygulama notu: {notes(design)} | denetlenen sembol: {checked(design)}"
-        f" | kodda bulunmayan: {len(missing)}"
+        f"implementation notes: {notes(design)} | checked symbols: {checked(design)}"
+        f" | missing from code: {len(missing)}"
     )
     for task, token, absent in missing:
-        print(f"  {task}: `{token}` -> kodda yok: {', '.join(absent)}")
+        print(f"  {task}: `{token}` -> missing in code: {', '.join(absent)}")
     return 1 if missing else 0
 
 

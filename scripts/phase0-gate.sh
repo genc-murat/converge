@@ -50,9 +50,9 @@ fi
 code=$?
 
 case $code in
-    0) echo "Phase 0: keep — katman kalıyor (rapor: $results/phase0-report.md)" ;;
-    10) echo "Phase 0: KAPI GEÇMEDİ — §15.1.8 kaldırma kapsamı uygulanmalı" ;;
-    11) echo "Phase 0: YETERSİZ KANIT — kapı kapanmadı (N < min_tasks veya proxy eksik)" ;;
-    *) echo "Phase 0: beklenmeyen çıkış kodu $code" ;;
+    0) echo "Phase 0: keep — layer retained (report: $results/phase0-report.md)" ;;
+    10) echo "Phase 0: GATE FAILED — apply §15.1.8 removal scope" ;;
+    11) echo "Phase 0: INSUFFICIENT EVIDENCE — gate stayed open (N < min_tasks or missing proxy)" ;;
+    *) echo "Phase 0: unexpected exit code $code" ;;
 esac
 exit $code
