@@ -1,6 +1,6 @@
 # Mimari
 
-Bu belge `converge` v0.4.0'ın katmanlarını, bir run'ın akışını ve kayıt modelini
+Bu belge `converge` v0.4.1'in katmanlarını, bir run'ın akışını ve kayıt modelini
 anlatır. Normatif kurallar [`DESIGN.md`](../DESIGN.md) §6–§13'tedir; burada yalnız kodun
 bugünkü yapısı özetlenir.
 
@@ -87,10 +87,11 @@ durma ──► sentez (Hybrid, tam bir kez) ─► fallback ─► results + ru
   yanıtları ve `model_added` olayları okunur; bir önceki turun `RoundState`'i yeniden
   hesaplanır. Bitmiş run kayıtlı sonuçla yanıtlanır, `cancelled` run reddedilir; hiçbiri
   istek harcamaz.
-- **Replay:** karar katmanı (config, task, modeller, adaylar, oturumlar) saf bir fonksiyon
-  olarak yeniden koşar. Yanıtlar `llm_requests`'ten okunur, hiçbir LLM çağrısı yapılmaz;
-  sonuç kayıttan farklıysa `ReplayMismatch` (exit 8), `--diff` ile farklı alanların adları
-  basılır. Eşleşen replay exit 0 döner.
+- **Replay:** karar katmanı (config, task, modeller, adaylar, oturumlar, `profile_snapshot`) saf bir fonksiyon
+  olarak yeniden koşar (`Converge::replay_at` CLI yolunda API anahtarı veya sağlayıcı kurulumu
+  yapmaz). Yanıtlar `llm_requests`'ten (`round`, `reeval`, `judge`) okunur, hiçbir LLM
+  çağrısı yapılmaz; sonuç kayıttan farklıysa `ReplayMismatch` (exit 8), `--diff` ile farklı
+  alanların adları basılır. Eşleşen replay exit 0 döner.
 
 ## 4. Eşzamanlılık
 
@@ -126,9 +127,9 @@ dosya düzenlenir ve önceki veritabanları checksum uyuşmazlığıyla reddedil
 host'ta koşar (geliştirme/test); `sandbox = "container"` Docker ile `code-compile`, `code-test`
 ve `command` doğrulayıcılarını konteyner içinde çalıştırır (`command` için `[validators].command_image`
 belirlenebilir, aksi hâlde pinli Rust imajı ve `/work/candidate.txt` + `stdin` akışı kullanılır):
-`--network none`, `--read-only` + `--tmpfs /tmp`, mount sahibi kullanıcı (`--user`),
-`--cpus 1 --memory 256m --pids-limit 128`, zaman aşımında konteyner silinir. `timeout_seconds`
-her iki kipte de geçerlidir.
+`--network none`, `--read-only` + `--tmpfs /tmp`, `--cap-drop ALL --security-opt no-new-privileges:true`,
+mount sahibi kullanıcı (`--user`, root sahipleri `65534:65534`), `--cpus 1 --memory 256m --pids-limit 128`,
+zaman aşımında konteyner silinir. `timeout_seconds` her iki kipte de geçerlidir.
 
 ## 7. Gözlemlenebilirlik
 

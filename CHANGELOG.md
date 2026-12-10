@@ -1,5 +1,27 @@
 # Sürüm notları
 
+## v0.4.1 — 2026-12-10
+
+`Cargo.toml` sürümü `0.4.1`; `v0.4.0` sonrası tam kod/güvenlik/doğruluk incelemesinde bulunan güvenlik, karar/replay tutarlılığı, sağlayıcı yönlendirmesi, CLI/doctor ve CI/script bulgularını gideren bakım sürümüdür (`migrations/20260101000000_init.sql` şeması ve `templates::VERSION = "1"` korunur).
+
+### Ne getiriyor
+
+- **Güvenlik ve sandbox sertleştirmesi**:
+  - `converge-providers`: `http::build_client` yönlendirme izlemeyi kapatır (`RedirectPolicy::none()`), `EndpointEntry::fmt` `api_key`'i maskeler, boş/whitespace/`\r`/`\n` içeren `api_key_env` değerleri reddedilir, `Endpoint::parse` query (`?`), fragment (`#`), ASCII whitespace, kontrol karakteri ve köşeli parantezsiz IPv6/çift `:` biçimlerini reddeder; link-local aralıklar (`169.254/16`, `fe80::/10`, cloud metadata) `is_private_ip` kapsamından çıkarıldı.
+  - Konteyner sandbox (`container_user_command`, `container_test_command`, `container_command`): `--cap-drop ALL` ve `--security-opt no-new-privileges:true` eklendi; UID `0` sahipleri konteynerde `65534:65534` (`nobody`) ile çalışır; `CommandValidator` `command_image` değerini bayrak/whitespace enjeksiyonuna karşı doğrular (`validate_command_image`) ve `run_with_timeout_and_input` >64 KB `stdin` deadlock riskini önlemek için yazmayı `tokio::join!` içinde eşzamanlı yürütür.
+- **Karar, kısmi revizyon ve anahtarsız `replay` doğruluğu**:
+  - `storage`: `Job::Reeval` (`"reeval"`) ayrı iş türü olarak kaydedilip geri yüklenir (re-eval ile tur incelemesinin `llm_requests` satırlarının çakışmasını önler); `spent_with_estimator` yalnız `status = 'success'` satırlarını tahmin/bayrak hesabına katar; `discard_round` ilgili turun `llm_requests` satırlarını da temizler; `fail_run` `cancelled` durumu korur ve `save_validations` SQLite transaction içinde çalışır.
+  - `decide` / `drive` / `replay`: `decide` `ledger.exhausted()` kontrolünü yalnız `round == last_round` için uygular, `VerifyOnly` başarısız onarım turlarını `Converged` yerine `MaxRoundsReached`/`BudgetExhausted` ile sonlandırır, `round_state` kısmi revizyon sonrasında değişmeyen adayların tur içi değerlendirme skorlarını korur, `replay::reparse` yalnız `superseded` kalmamış pre-revision oturumlarını koruyup `Job::Judge` (yalnız `Synthesis`) ve `Job::Reeval` (yalnız `Revision`) skor süzmesini birebir uygular, `Engine::drive` ve `resume` kaydedilen `profile_snapshot`'ı okur ve `u8` tur checkpoint taşmasını önler. Keyless `Converge::replay_at` API'si eklendi.
+  - `converge-consensus`: `effective_votes` sabit-oy kestirmesinden önce `min_shared_tasks` koşulunu ve `1 + (k - 1)*rho <= 0` alt sınırını korur; `weights` `NaN`/`Inf`/negatif `review_quality` değerlerini nötrler.
+- **Sağlayıcılar, orkestrasyon, config ve dataset düzeltmeleri**:
+  - `AnthropicProvider` sıcaklığı `0.0..=1.0` aralığına kırpar ve desteklenmeyen JSON Schema anahtar sözcüklerini temizler; `GeminiProvider` `"thought": true` parçalarını atlar ve model adlarındaki geçersiz ayraçları reddeder; `PortfolioProvider` `ollama`/`ollama-native` takma adlarını `/v1` üzerinden `OpenAiCompatibleProvider` ile yönlendirir; üç sağlayıcı sağlık kontrollerini paylaşılan `http::probe_endpoints` üzerinden tekilleştirir.
+  - `request`: `backoff` retry-1 bekleme sırası ve üstel kaydırma taşması düzeltildi (`max_retries <= 20`). `orchestration` ve `phases`: `limiter.acquire` `JoinSet::spawn` içine alındı, `quorum_cancelled` yalnız boş değilken yazılır, `replace_reviewers` tur içi atananları izler, `synthesize` deadline ve bütçe kontrolü ekler; `revision_user_prompt` `Option<&Feedback>` kabul eder.
+  - `config` ve `dataset`: `general.profile_file` için `~` açılımı, `[validators]`/`[orchestration]`/`network.max_retries` doğrulamaları ve tüm kip/stratejiler için çözülmüş `ExecutionBudget` üzerinden `validate_for_run` eklendi; `dataset::load` boş `task_id` ve geçersiz `task_type` değerlerini yüklemede reddeder, `MajorityVote` yalnız final tur adaylarını oylar ve `--compare --resume` yinelenen önbellek satırlarını temizler.
+- **CLI, `doctor`, release workflow ve betikler**:
+  - `converge replay` artık `Converge::replay_at` ile API anahtarı gerektirmeden çalışır; `converge run --file --task-type` görev türünü varsayılan strateji/konsensüs çözümlemesinden önce uygular; `--schema` en az bir JSON Schema anahtar sözcüğü arar ve `json-schema` etkin değilse uyarır; `dataset --compare` `--strategy`/`--consensus` ile çelişir.
+  - `converge doctor`: `general.profile_file` dosyasını ve yüklenebilirliğini doğrular, Unix yürütülebilirlik (`+x`) bitini kontrol eder, dizin gösteren `general.database` yollarını reddeder ve bilinmeyen doğrulayıcı adlarında uyarır.
+  - CI/Release & betikler: `.github/workflows/release.yml` en az ayrıcalıklı `permissions`, `Cargo.toml`–etiket sürüm eşleşmesi, `--prerelease`, `ubuntu-22.04` ve sıkı changelog regex'i ekler; `ci.yml` MSRV 1.85 işine `RUSTUP_TOOLCHAIN` sabitler; `phase0-run-360.sh` taşınabilir UTC tarih kullanır; `measure-non-verifiable.sh` tüm `run_idx` tekrarlarını değerlendirir; `measure-verify-repair.sh` `termination == "converged"` şartını denetler.
+
 ## v0.4.0 — 2026-12-10
 
 `Cargo.toml` sürümü `0.4.0`; çalışma alanı crate'leri `publish = false` ile kalır, ikili yayın artefaktları `.github/workflows/release.yml` ile üretilir.

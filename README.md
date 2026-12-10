@@ -9,17 +9,17 @@ Normatif tasarım [`DESIGN.md`](DESIGN.md) (v1.3.26), görev listesi [`TASKS.md`
 işletim adımları [`RUNBOOK.md`](RUNBOOK.md), profil tohumlama
 [`PROFILE-SEEDING.md`](PROFILE-SEEDING.md). Bu README yalnızca giriş ve kullanımdır.
 
-## Durum (v0.4.0)
+## Durum (v0.4.1)
 
 Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 
 | Alan | Durum |
 |---|---|
-| `run`, `replay`, `runs list/show/resume/cancel`, `validate`, `doctor` | çalışır (`--strategy`, `--consensus`, `--schema`, `--format`, `--progress`, `--config` ile) |
-| Tur döngüsü: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, kalite kapısı, revision/re-eval, sentez, fallback | çalışır (etkin doğrulayıcılı `code` görevleri `VerifyOnly`, doğrulayıcısız `generation` görevleri `default_strategy_for` ile `SingleBest`, `analysis` ve açık seçimler `Hybrid`/`Adaptive` koşar; `synthesis_max_quality_gap` ve `early_stop_agreement` yapılandırılabilir) |
-| Public API | `execute`, `execute_with_options`, `execute_stream` (`RunStream` / `ProgressEvent`), `list_runs`, `register_validator`, `set_token_estimator`, `with_provider`, `compare_strategies`, `replay`, `resume`, `cancel` |
+| `run`, `replay`, `runs list/show/resume/cancel`, `validate`, `doctor` | çalışır (`--strategy`, `--consensus`, `--schema`, `--format`, `--progress`, `--config` ile; `replay` ve `runs cancel/list/show` API anahtarı istemez) |
+| Tur döngüsü: `SingleBest`, `PanelRank`, `FullConverge`, `VerifyOnly`; review, kalite kapısı, revision/re-eval, sentez, fallback | çalışır (etkin doğrulayıcılı `code` görevleri `VerifyOnly`, doğrulayıcısız `generation` görevleri `default_strategy_for` ile `SingleBest`, `analysis` ve açık seçimler `Hybrid`/`Adaptive` koşar; `synthesis_max_quality_gap` ve `early_stop_agreement` yapılandırılabilir; `Job::Reeval` ile kısmi revizyon ve `replay` birebir eşleşir) |
+| Public API | `execute`, `execute_with_options`, `execute_stream` (`RunStream` / `ProgressEvent`), `list_runs`, `register_validator`, `set_token_estimator`, `with_provider`, `compare_strategies`, `replay`, `replay_at`, `resume`, `cancel` |
 | Kayıt: 8 modüler SQLite tablosu, WAL, checkpoint, `model_id` yönlendirmeli idempotency, graceful shutdown (`Ctrl-C`), run timeout | çalışır |
-| Sağlayıcı | çalışma zamanında `openai-compatible`, native `anthropic` (`Messages API`) ve native `gemini` (`generateContent`) (`PortfolioProvider` üzerinden karma portföy yönlendirmesi; `http://` ve `https://`, `reqwest` + `rustls`); `model_id` anahtarlamasıyla aynı upstream `model_name` birden fazla endpoint'te tanımlanabilir |
+| Sağlayıcı | çalışma zamanında `openai-compatible`, native `anthropic` (`Messages API`), native `gemini` (`generateContent`) ve `ollama` (`/v1` üzerinden `openai-compatible`) (`PortfolioProvider` üzerinden karma portföy yönlendirmesi; `http://` ve `https://`, `reqwest` + `rustls`, yönlendirmesiz `RedirectPolicy::none()`); `endpoint_id` (`model_id`) anahtarlamasıyla aynı upstream `model_name` birden fazla endpoint'te tanımlanabilir |
 | Doğrulama | `Validator` trait'i (`register_validator`), built-in `code-compile`, `code-test`, `command` ve `json-schema`, `sandbox = "none"` (host) veya `"container"` (Docker; `command` için isteğe bağlı `command_image`) |
 | Phase 0 benchmark hattı (`bench/phase0`, `converge benchmark`) | tamamlandı (`P0-10` done): 360 `code` görevi × 3 seed canlı Ollama+Docker koşusu bağlayıcı `remove_review_layer` (exit 10; `Δ_multi = +6.0 pp`, `p = 0.0004`, `Δ_review = 0.0 pp`, `n_eff = 1.6792`) kararını üretti |
 
@@ -97,8 +97,8 @@ edilir ve run `runs resume` ile sürdürülebilir.
 | Komut | Ne yapar |
 |---|---|
 | `converge run --task T` / `--file F` | Bir görevi portföyden geçirir; `--output`, `--format json\|text`, `--schema <JSON>`, `--task-type`, `--strategy`, `--consensus`, `--max-rounds`, `--progress` |
-| `converge doctor` | Config, `api_key_env` değişkenleri, endpoint sağlığı (`/models`), Docker/host sandbox, `command` yürütülebilirliği ve DB yolunu denetler (`--json`, `--skip-network`) |
-| `converge replay <run-id>` | `--output` sonucu dosyaya yazar, `--diff` kayıttan farklı alanları basar |
+| `converge doctor` | Config, `api_key_env` değişkenleri, endpoint sağlığı (`/models`), Docker/host sandbox, doğrulayıcı adları, `command` yürütülebilirliği (`+x`), `profile_file` ve DB yolunu denetler (`--json`, `--skip-network`) |
+| `converge replay <run-id>` | Anahtarsız (`replay_at`) karar doğrulaması; `--output` sonucu dosyaya yazar, `--diff` kayıttan farklı alanları basar |
 | `converge runs list` | En yeni run'lar (id, status, başlangıç, termination, kırpılmış görev) |
 | `converge runs show <run-id>` | `run_id`, `status`, `current_round`, `termination`, görev ve `result` tek JSON nesnesinde (`result` yoksa `null`) |
 | `converge runs resume <run-id>` | Kesilen run'ı checkpoint'ten sürdürür |
