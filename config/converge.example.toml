@@ -77,5 +77,7 @@ max_concurrency = 2
 # command_image = "python:3.12-slim"            # container image for "command" when sandbox = "container"
 
 # Optional Hybrid cost/quality settings ([consensus] section must be provided in full):
-# synthesis_max_quality_gap = 1.5  # skip synthesis when #1 leads #2 by more than this margin
+# Tighter margins (e.g. 0.5) skip synthesis on clear leads while preserving synthesis for ties;
+# early_stop_agreement enables Round-1 early convergence when quality, gap, and agreement align.
+# synthesis_max_quality_gap = 0.5  # skip synthesis when #1 leads #2 by more than this margin
 # early_stop_agreement = 0.85      # converge early in Round 1 when rater_agreement >= 0.85

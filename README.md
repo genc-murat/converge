@@ -36,7 +36,9 @@ docs/                       architecture, algorithms, providers
 
 ## Installation
 
-Requires Rust 1.85 and edition 2024 (`rust-toolchain.toml`). From the repository root:
+Prebuilt release archives (`x86_64-linux`, `aarch64-macos`, and `x86_64-windows`) with `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/genc-murat/converge/releases).
+
+To build from source instead (requires Rust 1.85 and edition 2024, `rust-toolchain.toml`), run from the repository root:
 
 ```bash
 cargo build --release

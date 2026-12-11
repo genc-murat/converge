@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changes since `v0.5.3`
+
+- **Dependency & security updates**:
+  - Updated `serde_json` (`1.0.154` → `1.0.157`, resolving `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`) and `serde` / `serde_core` / `serde_derive` (`1.0.229` → `1.0.230`, moving off yanked `1.0.229`).
+  - Documented upstream advisory ignores in `deny.toml` and `.cargo/audit.toml` for `sqlx-sqlite` (`RUSTSEC-2026-0459`, requires Rust 1.88+ for `libsqlite3-sys >= 0.39`) and inactive `sqlx-mysql` (`RUSTSEC-2023-0071`).
+- **CI workflow**:
+  - Updated `.github/workflows/ci.yml` to run `cargo audit` directly via `taiki-e/install-action@cargo-audit` under least-privilege `permissions: contents: read` (avoiding `checks: write` permission errors).
+- **Non-verifiable `Hybrid` tuning measurement (`scripts/measure-non-verifiable.sh`)**:
+  - Added optional `SYNTHESIS_MAX_QUALITY_GAP` and `EARLY_STOP_AGREEMENT` overrides to `scripts/measure-non-verifiable.sh`.
+  - Repeated the 30-task (`15` analysis + `15` generation) local Ollama (`gemma2:9b` + `llama3.1:8b` + `mistral:7b`, blind judge `qwen2.5:14b-instruct`) comparison on `v0.5.3` with `early_stop_agreement = 0.85` and `synthesis_max_quality_gap = 1.5`: **9/30 (30%)** tasks converged early in Round 1, lowering `adaptive_hybrid` mean tokens (`9629.4 → 8625.3`, **-10.4%**) and latency (`104.1 s → 86.3 s`, **-17.0%**) with `0` `context_overflow` events while raising `adaptive_hybrid` blind score overall (`8.100 → 8.550`) and on Generation (`7.267 → 8.200`, `+0.933`). Results continue to confirm `SingleBest` (`247` tokens, score `8.267`) as the right default for validator-less `Generation`, and motivate tighter `synthesis_max_quality_gap` (e.g. `0.5`) when synthesis should fire only on near-ties.
+
 ## v0.5.3 — 2026-12-10
 
 `Cargo.toml` workspace version is `0.5.3`; this patch release fixes validator subprocess isolation under CI color/coverage environments.
