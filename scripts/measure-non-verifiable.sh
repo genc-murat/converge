@@ -19,6 +19,8 @@ BIN=${BIN:-./target/release/converge}
 OUT=${OUT:-./results/non-verifiable-30}
 LIMIT=${LIMIT:-30}
 RUNS=${RUNS:-1}
+SYNTHESIS_MAX_QUALITY_GAP=${SYNTHESIS_MAX_QUALITY_GAP:-}
+EARLY_STOP_AGREEMENT=${EARLY_STOP_AGREEMENT:-}
 JUDGE_MODEL=${JUDGE_MODEL:-qwen2.5:14b-instruct}
 JUDGE_URL=${JUDGE_URL:-http://127.0.0.1:11434/v1/chat/completions}
 
@@ -135,6 +137,23 @@ enabled = true
 max_concurrency = 1
 TOML
 
+if [[ -n $SYNTHESIS_MAX_QUALITY_GAP || -n $EARLY_STOP_AGREEMENT ]]; then
+    cat >>"$CONFIG" <<TOML
+
+[consensus]
+minimum_quality_score = 7.0
+min_score_gap = 0.5
+low_confidence_below = 0.45
+high_confidence_above = 0.70
+TOML
+    if [[ -n $SYNTHESIS_MAX_QUALITY_GAP ]]; then
+        echo "synthesis_max_quality_gap = $SYNTHESIS_MAX_QUALITY_GAP" >>"$CONFIG"
+    fi
+    if [[ -n $EARLY_STOP_AGREEMENT ]]; then
+        echo "early_stop_agreement = $EARLY_STOP_AGREEMENT" >>"$CONFIG"
+    fi
+fi
+
 "$BIN" --config "$CONFIG" doctor
 
 "$BIN" --config "$CONFIG" dataset \
@@ -145,7 +164,7 @@ TOML
     --runs "$RUNS" \
     --resume
 
-python3 - "$OUT" "$DATASET" "$JUDGE_MODEL" "$JUDGE_URL" <<'PY'
+python3 - "$OUT" "$DATASET" "$JUDGE_MODEL" "$JUDGE_URL" "$SYNTHESIS_MAX_QUALITY_GAP" "$EARLY_STOP_AGREEMENT" <<'PY'
 import json
 import os
 import random
@@ -154,7 +173,7 @@ import sys
 import urllib.error
 import urllib.request
 
-out_dir, dataset_path, judge_model, judge_url = sys.argv[1:5]
+out_dir, dataset_path, judge_model, judge_url, syn_gap, early_stop = sys.argv[1:7]
 arms = ["single_best", "majority_vote", "adaptive_hybrid"]
 pairs = [
     ("adaptive_hybrid", "single_best"),
@@ -405,6 +424,8 @@ subsets = [
 
 summary = {
     "judge_model": judge_model,
+    "synthesis_max_quality_gap": float(syn_gap) if syn_gap else None,
+    "early_stop_agreement": float(early_stop) if early_stop else None,
     "subsets": {
         name: {
             "arms": arm_stats(sub),
@@ -418,11 +439,18 @@ summary = {
 with open(os.path.join(out_dir, "blind-judge-summary.json"), "w", encoding="utf-8") as f:
     json.dump(summary, f, indent=2, ensure_ascii=False)
 
+tuning_bits = []
+if syn_gap:
+    tuning_bits.append(f"synthesis_max_quality_gap={syn_gap}")
+if early_stop:
+    tuning_bits.append(f"early_stop_agreement={early_stop}")
+tuning_suffix = f", {', '.join(tuning_bits)}" if tuning_bits else ""
+
 md = [
     f"# Non-Verifiable Analysis & Generation Blind-Judge Comparison ({judge_model})",
     "",
     f"- Tasks: {len(tasks)} ({len([t for t in tasks if t['task_type']=='analysis'])} analysis, {len([t for t in tasks if t['task_type']=='generation'])} generation)",
-    "- Portfolio: gemma2:9b + llama3.1:8b + mistral:7b (seed=42, max_rounds=2)",
+    f"- Portfolio: gemma2:9b + llama3.1:8b + mistral:7b (seed=42, max_rounds=2{tuning_suffix})",
     "",
 ]
 
