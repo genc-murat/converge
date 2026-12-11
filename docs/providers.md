@@ -64,7 +64,7 @@ pub trait ModelProvider: Send + Sync {
 - `request_timeout_seconds` bounds **each attempt**; `connect_timeout_seconds` bounds TCP/TLS connection establishment. Neither may exceed `run_timeout_seconds`.
 - `[network] max_retries` counts retries after the initial attempt (default `3`, maximum `20`). Backoff starts at `100 ms`, doubles per attempt with saturating shift up to `30 s`, or uses `429` `Retry-After` when smaller/capped.
 - Only network errors, timeouts, 5xx, and 429 trigger retries; 4xx errors fail immediately.
-- One logical request maps to **one** `llm_requests` row keyed by `sha256([run_id, phase, job, round, model_id])` (`job` = `round` | `reeval` | `judge`, §8.3), isolating initial review, partial-revision re-evaluation, and synthesis judging. Retries update the existing row in place and append `retry_attempted` to `run_events`.
+- One logical request maps to **one** `llm_requests` row keyed by `sha256([run_id, phase, job, round, model_id])` (`job` = `round` | `reeval` | `judge`, §8.3), isolating initial review, partial-revision re-evaluation, and synthesis judging. Each attempt reserves a slot in the run budget. Retries update the existing logical row and append `retry_attempted` to `run_events`.
 - Transient `ProviderError` failures reduce candidate/reviewer counts without aborting the run; storage errors fail the run (exit codes documented in [README](../README.md)).
 
 ## 5. `MockProvider`

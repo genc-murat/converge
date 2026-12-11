@@ -36,6 +36,12 @@ use crate::storage::{self, LlmPhase};
 use crate::templates;
 use crate::text;
 
+/// §7.7: a candidate's id follows from the run, the round and the slot it fills, so a
+/// resumed round that regenerates a candidate keeps the id a recorded review reply names.
+pub(crate) fn candidate_id(run_id: Uuid, round: u8, slot: &str) -> Uuid {
+    Uuid::new_v5(&run_id, format!("candidate:{round}:{slot}").as_bytes())
+}
+
 /// One round of the generation phase (§3.4): which models answer, and the policy.
 #[derive(Debug)]
 pub struct GenerationRound<'a> {
@@ -50,6 +56,8 @@ pub struct GenerationRound<'a> {
     pub min_successful_generations: usize,
     /// `max_parallel_requests` (§8.3): the global ceiling on top of each endpoint's own.
     pub max_parallel_requests: usize,
+    /// `max_requests` (§7.2): the round stops opening requests when the run has no room left.
+    pub max_requests: u32,
     /// `request_timeout_seconds` (§8.3): the budget for one attempt.
     pub request_timeout: Duration,
     /// `[network].max_retries` (§8.3): attempts after the first.
@@ -63,6 +71,15 @@ pub struct GeneratedRound {
     /// `ModelConfig.id`s aborted because the quorum was already met
     /// (`quorum_cancelled`).
     pub cancelled: Vec<String>,
+}
+
+pub(crate) struct GenerationOptions<'a> {
+    pub estimator: &'a dyn TokenEstimator,
+    pub usage_estimator: Arc<dyn TokenEstimator>,
+    pub sink: Option<&'a tokio::sync::mpsc::UnboundedSender<crate::api::ProgressEvent>>,
+    pub replace: bool,
+    pub max_total_tokens: u64,
+    pub wait_for_all: bool,
 }
 
 impl GenerationRound<'_> {
@@ -86,17 +103,35 @@ impl GenerationRound<'_> {
         provider: Arc<dyn ModelProvider>,
         estimator: &dyn TokenEstimator,
     ) -> Result<GeneratedRound, ConvergeError> {
-        self.generate_with_sink(pool, provider, estimator, None)
-            .await
+        self.generate_with_sink(
+            pool,
+            provider,
+            GenerationOptions {
+                estimator,
+                usage_estimator: Arc::new(ConservativeByteEstimator),
+                sink: None,
+                replace: false,
+                max_total_tokens: u64::MAX,
+                wait_for_all: false,
+            },
+        )
+        .await
     }
 
     pub(crate) async fn generate_with_sink(
         &self,
         pool: &SqlitePool,
         provider: Arc<dyn ModelProvider>,
-        estimator: &dyn TokenEstimator,
-        sink: Option<&tokio::sync::mpsc::UnboundedSender<crate::api::ProgressEvent>>,
+        options: GenerationOptions<'_>,
     ) -> Result<GeneratedRound, ConvergeError> {
+        let GenerationOptions {
+            estimator,
+            usage_estimator,
+            sink,
+            replace,
+            max_total_tokens,
+            wait_for_all,
+        } = options;
         // §7.7: a round below the checkpoint already ran, and generating it again
         // would duplicate candidates and spend requests on a repeated round.
         let Some(run) = storage::load_run(pool, self.run_id).await? else {
@@ -117,6 +152,9 @@ impl GenerationRound<'_> {
         // differ, since the nonce is fresh for every request.
         let system_prompt = templates::GENERATION_SYSTEM.to_string();
         let policy = request::Policy {
+            cache_only: false,
+            max_requests: self.max_requests,
+            max_total_tokens,
             request_timeout: self.request_timeout,
             max_retries: self.max_retries,
         };
@@ -129,7 +167,37 @@ impl GenerationRound<'_> {
         let mut outstanding: BTreeSet<String> = BTreeSet::new();
         let mut overflow_count: usize = 0;
         let mut last_overflow: Option<(u64, u64)> = None;
+        // §7.2: the round opens its requests one by one, so it reads the ledger once and
+        // stops opening when it has no room left; a row an earlier attempt left is already
+        // in `spent` and does not use room again.
+        let spent = storage::spent_with_estimator(pool, self.run_id, &*usage_estimator).await?;
+        let cache_only = spent.tokens >= max_total_tokens;
+        let mut room = self.max_requests.saturating_sub(spent.requests);
+        let mut budget_blocked = false;
         for model in self.models {
+            let record = request::Record {
+                run_id: self.run_id,
+                phase: LlmPhase::Generation,
+                job: storage::Job::Round,
+                round: self.round,
+                model_id: &model.id,
+            };
+            // §7.2: no room left stops a new request, but a row an earlier attempt recorded
+            // is answered from that row for free (§7.7).
+            if (cache_only || room == 0)
+                && !storage::recorded_request(pool, self.run_id, &record.idempotency_key())
+                    .await?
+                    .is_some_and(|row| {
+                        matches!(
+                            row.status,
+                            storage::RequestStatus::Success | storage::RequestStatus::Cancelled
+                        )
+                    })
+            {
+                tracing::debug!(model = %model.id, "max_requests leaves no room for this request");
+                budget_blocked = true;
+                continue;
+            }
             let mut request = GenerationRequest {
                 model: model.model_name.clone(),
                 system_prompt: system_prompt.clone(),
@@ -183,21 +251,14 @@ impl GenerationRound<'_> {
             outstanding.insert(model_id.clone());
             // §8.3: the request's row exists before it starts, so the round can mark
             // an aborted request `cancelled` without depending on the scheduler.
-            request::prepare(
-                pool,
-                &request::Record {
-                    run_id: self.run_id,
-                    phase: LlmPhase::Generation,
-                    job: storage::Job::Round,
-                    round: self.round,
-                    model_id: &model_id,
-                },
-                &request,
-            )
-            .await?;
+            let fresh = request::prepare(pool, &record, &request).await?;
+            if fresh {
+                room -= 1;
+            }
             let endpoint = model.endpoint.clone();
             let limiter = Arc::clone(&limiter);
             let provider = Arc::clone(&provider);
+            let usage_estimator = Arc::clone(&usage_estimator);
             let pool = pool.clone();
             let (run_id, round) = (self.run_id, self.round);
             tasks.spawn(async move {
@@ -214,7 +275,15 @@ impl GenerationRound<'_> {
                     round,
                     model_id: &model_id,
                 };
-                let response = request::generate(&pool, &*provider, &record, request, policy).await;
+                let response = request::generate(
+                    &pool,
+                    &*provider,
+                    &record,
+                    request,
+                    policy,
+                    &*usage_estimator,
+                )
+                .await;
                 (model_id, response)
             });
         }
@@ -250,11 +319,12 @@ impl GenerationRound<'_> {
                     )
                     .await?;
                 }
+                Err(ConvergeError::BudgetExhausted) => budget_blocked = true,
                 // A record that cannot be written ends the round: the run must not
                 // continue with a history it cannot reproduce (§11.3).
                 Err(err) => return Err(err),
             }
-            if candidates.len() >= self.min_successful_generations {
+            if !wait_for_all && candidates.len() >= self.min_successful_generations {
                 // §3.5/§11.2: the requests still running are cancelled. A request
                 // that answered before the abort was discarded, not cancelled.
                 tasks.abort_all();
@@ -275,6 +345,9 @@ impl GenerationRound<'_> {
         candidates.sort_by(|left, right| left.model_id.cmp(&right.model_id));
 
         if candidates.len() < self.min_successful_generations {
+            if cache_only || budget_blocked {
+                return Err(ConvergeError::BudgetExhausted);
+            }
             if candidates.is_empty() && overflow_count > 0 && overflow_count == self.models.len() {
                 if let Some((prompt, max_output)) = last_overflow {
                     storage::fail_run(pool, self.run_id).await?;
@@ -317,7 +390,11 @@ impl GenerationRound<'_> {
         // §7.7: the candidates are recorded without the checkpoint; a round is finished
         // only when the decision is written, so `drive` is the checkpoint's one writer and
         // an interrupted round is resumed instead of skipped.
-        storage::save_candidates(pool, &candidates).await?;
+        if replace {
+            storage::replace_round_candidates(pool, self.run_id, self.round, &candidates).await?;
+        } else {
+            storage::save_candidates(pool, &candidates).await?;
+        }
         Ok(GeneratedRound {
             candidates,
             cancelled,
@@ -363,7 +440,7 @@ impl GenerationRound<'_> {
     /// The candidate a successful answer produces (§3.4, §7.4).
     fn candidate(&self, model_id: &str, response: GenerationResponse) -> Candidate {
         Candidate {
-            id: Uuid::new_v4(),
+            id: candidate_id(self.run_id, self.round, &format!("initial:{model_id}")),
             run_id: self.run_id,
             round: self.round,
             model_id: model_id.to_string(),
@@ -736,6 +813,129 @@ mod tests {
         close(pool, &path).await;
     }
 
+    /// §7.2: the round checks the ledger before it opens each request, so a round cannot
+    /// charge more than `max_requests`. With room for three of four models the quorum is
+    /// still met and the fourth model is not asked at all.
+    #[tokio::test]
+    async fn test_a_round_stops_opening_requests_at_max_requests() {
+        let (provider, typed) = provider(vec![
+            ("Qwen2.5-3B", Duration::ZERO, Some(FinishReason::Stop)),
+            ("Gemma-3-4B", Duration::ZERO, Some(FinishReason::Stop)),
+            ("phi4-mini", Duration::ZERO, Some(FinishReason::Stop)),
+            ("Mistral-7B", Duration::ZERO, Some(FinishReason::Stop)),
+        ]);
+        let (pool, path, task, run_id) = setup().await;
+        let mut models = portfolio();
+        models.push(model("mistral", "Mistral-7B", "mistral"));
+
+        let generated = GenerationRound {
+            max_requests: 3,
+            ..round(run_id, &task, &models)
+        }
+        .generate(&pool, Arc::clone(&typed))
+        .await
+        .unwrap();
+
+        assert_eq!(generated.candidates.len(), 3, "the quorum is still met");
+        assert!(
+            generated.cancelled.is_empty(),
+            "no request was opened and then aborted"
+        );
+        assert_eq!(
+            provider.calls_for("Mistral-7B"),
+            0,
+            "no room in the budget, so the fourth request is not sent"
+        );
+        assert_eq!(
+            storage::load_llm_requests(&pool, run_id)
+                .await
+                .unwrap()
+                .len(),
+            3,
+            "the round opened exactly max_requests rows"
+        );
+
+        close(pool, &path).await;
+    }
+
+    /// §7.2/§7.7: a resumed round whose cap is already spent answers from its recorded rows
+    /// instead of failing the quorum, and sends no request.
+    #[tokio::test]
+    async fn test_a_full_cap_replays_the_recorded_answers() {
+        let (provider, typed) = provider(vec![
+            ("Qwen2.5-3B", Duration::ZERO, Some(FinishReason::Stop)),
+            ("Gemma-3-4B", Duration::ZERO, Some(FinishReason::Stop)),
+            ("phi4-mini", Duration::ZERO, Some(FinishReason::Stop)),
+        ]);
+        let (pool, path, task, run_id) = setup().await;
+        let models = portfolio();
+        for model in &models {
+            let answer = serde_json::to_string(&GenerationResponse {
+                content: format!("answer from {}", model.id),
+                finish_reason: FinishReason::Stop,
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                latency_ms: 1,
+            })
+            .unwrap();
+            let key = request::Record {
+                run_id,
+                phase: LlmPhase::Generation,
+                job: storage::Job::Round,
+                round: 1,
+                model_id: &model.id,
+            }
+            .idempotency_key();
+            storage::save_llm_request(
+                &pool,
+                &storage::LlmRequestRecord {
+                    run_id,
+                    phase: LlmPhase::Generation,
+                    job: storage::Job::Round,
+                    round: 1,
+                    model_id: &model.id,
+                    idempotency_key: &key,
+                    request_json: "{}",
+                    response_json: Some(&answer),
+                    input_tokens: Some(10),
+                    output_tokens: Some(5),
+                    latency_ms: Some(1),
+                    status: storage::RequestStatus::Success,
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let generated = GenerationRound {
+            max_requests: 3,
+            ..round(run_id, &task, &models)
+        }
+        .generate(&pool, typed)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            generated.candidates.len(),
+            3,
+            "the recorded answers meet the quorum"
+        );
+        for name in ["Qwen2.5-3B", "Gemma-3-4B", "phi4-mini"] {
+            assert_eq!(provider.calls_for(name), 0, "no request was sent");
+        }
+        assert_eq!(
+            storage::load_llm_requests(&pool, run_id)
+                .await
+                .unwrap()
+                .len(),
+            3,
+            "no request row was added"
+        );
+
+        close(pool, &path).await;
+    }
+
     /// §14.1 test 5: with m=4 the third answer meets the quorum, so the slow fourth
     /// request is cancelled instead of awaited.
     #[tokio::test]
@@ -1089,6 +1289,7 @@ mod tests {
         // One logical request, one row: the retries updated it instead of inserting.
         let requests = storage::load_llm_requests(&pool, run_id).await.unwrap();
         assert_eq!(requests.len(), 1, "`UNIQUE(run_id, idempotency_key)` holds");
+        assert_eq!(storage::spent(&pool, run_id).await.unwrap().requests, 3);
         let request = &requests[0];
         assert_eq!(request.status, storage::RequestStatus::Success);
         assert_eq!(request.model_id, "phi", "the portfolio id is recorded");
@@ -1117,6 +1318,49 @@ mod tests {
         assert_eq!(retries[0].payload, "{\"attempt_no\":2}");
         assert_eq!(retries[1].payload, "{\"attempt_no\":3}");
 
+        close(pool, &path).await;
+    }
+
+    #[tokio::test]
+    async fn parallel_retries_stop_at_the_dispatch_ceiling() {
+        let script = vec![
+            ("Qwen2.5-3B", Duration::ZERO, Some(FinishReason::Stop)),
+            ("Gemma-3-4B", Duration::ZERO, Some(FinishReason::Stop)),
+            ("phi4-mini", Duration::ZERO, Some(FinishReason::Stop)),
+        ];
+        let provider = Arc::new(ScriptedProvider {
+            failures: script.iter().map(|entry| (entry.0, 1)).collect(),
+            script,
+            health: Ok(healthy()),
+            calls: Default::default(),
+        });
+        let (pool, path, task, run_id) = setup().await;
+        let models = portfolio();
+        let generated = GenerationRound {
+            max_requests: 3,
+            max_retries: 3,
+            ..round(run_id, &task, &models)
+        }
+        .generate(&pool, provider.clone())
+        .await;
+
+        assert!(matches!(generated, Err(ConvergeError::BudgetExhausted)));
+        let calls = ["Qwen2.5-3B", "Gemma-3-4B", "phi4-mini"].map(|name| provider.calls_for(name));
+        assert_eq!(calls.iter().sum::<usize>(), 3);
+        assert_eq!(storage::spent(&pool, run_id).await.unwrap().requests, 3);
+        let retries = storage::load_events(&pool, run_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "retry_attempted")
+            .count();
+        assert_eq!(
+            retries,
+            calls
+                .iter()
+                .map(|count| count.saturating_sub(1))
+                .sum::<usize>()
+        );
         close(pool, &path).await;
     }
 
@@ -1308,6 +1552,7 @@ mod tests {
             seed: 42,
             min_successful_generations: 3,
             max_parallel_requests: 5,
+            max_requests: 59,
             request_timeout: Duration::from_secs(1),
             // Tests opt into retries; the suite stays fast otherwise.
             max_retries: 0,
@@ -1414,6 +1659,7 @@ mod tests {
                 seed: 42,
                 min_successful_generations: 3,
                 max_parallel_requests: 5,
+                max_requests: 59,
                 request_timeout: Duration::from_secs(1),
                 max_retries: 0,
             }

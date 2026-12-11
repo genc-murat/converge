@@ -32,9 +32,9 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use converge_models::{
-    BudgetOverrides, Candidate, ConsensusMode, ConsensusResult, ConvergeError, ExecutionBudget,
-    FinalSource, Flag, ModelConfig, ModelProfile, ReviewSession, RunState, RunStatus, Strategy,
-    Task, TaskType, TerminationReason,
+    BudgetOverrides, ConsensusMode, ConsensusResult, ConvergeError, ExecutionBudget, FinalSource,
+    Flag, ModelConfig, ModelProfile, RunState, RunStatus, Strategy, Task, TaskType,
+    TerminationReason,
 };
 use converge_providers::{HttpTimeouts, ModelProvider, PortfolioProvider};
 use rand::SeedableRng;
@@ -45,7 +45,7 @@ use uuid::Uuid;
 
 use self::decide::{active_set, digest, round_state};
 use self::drive::DriveInput;
-use self::replay::reparse;
+use self::replay::{decision_snapshots, reparse};
 use self::stream::{EventSinks, SinkGuard, emit_event};
 use crate::budget::{ConservativeByteEstimator, Ledger, TokenEstimator};
 use crate::config::Config;
@@ -235,62 +235,30 @@ impl Converge {
         self.engine.replay(run_id).await
     }
 
-    /// The run's recorded input/output tokens across all non-cancelled LLM requests
-    /// (generation, review, revision, synthesis, and format repair; §14.2 `Token Consumption`,
-    /// §14.3). Unreported rows fall back to the active [`TokenEstimator`]; when no row reports
-    /// usage, the candidates' token usage is used instead.
+    /// Token totals use the same recorded usage as the run budget. Older rows may need
+    /// the configured estimator or the candidate usage fallback.
     pub async fn run_tokens(&self, run_id: Uuid) -> Result<(u64, u64), ConvergeError> {
-        let requests = storage::load_llm_requests(&self.engine.pool, run_id).await?;
         let estimator = self.engine.token_estimator();
-        let mut input_total = 0u64;
-        let mut output_total = 0u64;
-        let mut counted = false;
-        for row in requests {
-            if row.status == storage::RequestStatus::Cancelled {
-                continue;
-            }
-            if row.input_tokens.is_some() || row.output_tokens.is_some() {
-                counted = true;
-                input_total = input_total.saturating_add(row.input_tokens.unwrap_or(0));
-                output_total = output_total.saturating_add(row.output_tokens.unwrap_or(0));
-            } else if let Some(response) = row.response_json.as_deref() {
-                if !response.is_empty() {
-                    counted = true;
-                    output_total = output_total.saturating_add(estimator.estimate(response));
-                }
-            }
-        }
-        // Every request row was cancelled or carried no usage: fall back to the candidates,
-        // as a run with no request rows does.
-        if counted {
-            return Ok((input_total, output_total));
+        if let Some(usage) = storage::token_usage(&self.engine.pool, run_id, &*estimator).await? {
+            return Ok(usage);
         }
 
         let candidates = storage::load_candidates(&self.engine.pool, run_id).await?;
         Ok(candidates
             .iter()
-            .fold((0, 0), |(input, output), candidate| {
+            .fold((0u64, 0u64), |(input, output), candidate| {
                 (
-                    input + candidate.token_usage.input_tokens.unwrap_or(0),
-                    output + candidate.token_usage.output_tokens.unwrap_or(0),
+                    input.saturating_add(candidate.token_usage.input_tokens.unwrap_or(0)),
+                    output.saturating_add(candidate.token_usage.output_tokens.unwrap_or(0)),
                 )
             }))
     }
 
-    pub(crate) async fn run_candidates(
-        &self,
-        run_id: Uuid,
-    ) -> Result<Vec<Candidate>, ConvergeError> {
-        storage::load_candidates(&self.engine.pool, run_id).await
-    }
-
-    pub(crate) fn model_families(&self) -> HashMap<String, String> {
-        self.engine
-            .config
-            .models
-            .iter()
-            .map(|model| (model.id.clone(), model.family.clone()))
-            .collect()
+    pub(crate) fn dataset_config_digest(&self) -> Result<String, ConvergeError> {
+        let config = toml::to_string(&self.engine.config).map_err(|err| {
+            ConvergeError::Config(format!("cannot fingerprint dataset config: {err}"))
+        })?;
+        Ok(digest(&config))
     }
 
     #[must_use]
@@ -324,7 +292,7 @@ pub struct Engine {
     pool: SqlitePool,
     provider: Arc<dyn ModelProvider>,
     /// §3.1: seeded and online-updated profiles, keyed by portfolio `id`; empty means cold start.
-    profiles: RwLock<BTreeMap<String, ModelProfile>>,
+    profiles: Arc<RwLock<BTreeMap<String, ModelProfile>>>,
     /// §7.8 / §13 (v0.2): user-registered custom validators, keyed by `Validator::name`.
     validators: RwLock<BTreeMap<String, Arc<dyn Validator>>>,
     /// E4: fallback token estimator for unreported provider responses.
@@ -348,7 +316,7 @@ impl Engine {
             config,
             pool,
             provider,
-            profiles: RwLock::new(profiles),
+            profiles: Arc::new(RwLock::new(profiles)),
             validators: RwLock::new(BTreeMap::new()),
             token_estimator: RwLock::new(Arc::new(ConservativeByteEstimator)),
             event_sinks: Arc::new(RwLock::new(HashMap::new())),
@@ -458,6 +426,21 @@ impl Engine {
             .map_err(|err| ConvergeError::Config(format!("cannot snapshot the profiles: {err}")))
     }
 
+    fn check_task_schema(&self, task: &Task) -> Result<(), ConvergeError> {
+        let name = crate::validators::JsonSchemaValidator::NAME;
+        if self
+            .config
+            .validators
+            .enabled
+            .iter()
+            .any(|enabled| enabled == name)
+            && !self.validators_snapshot().contains_key(name)
+        {
+            crate::validators::check_task_schema(task)?;
+        }
+        Ok(())
+    }
+
     /// §13: one task, the §5 round loop, one result. Each round generates, validates and
     /// reviews; the critical path may revise and re-evaluate (§4.5), the portfolio may grow
     /// between rounds (§3.3), and `convergence::stop` says whether the run ends. `Err(
@@ -490,6 +473,7 @@ impl Engine {
             task.consensus_mode = consensus_mode;
         }
         task.budget = merge_budget_overrides(task.budget.take(), options.budget);
+        self.check_task_schema(&task)?;
 
         let seed = options.seed.unwrap_or(self.config.general.seed);
         let temperature = options
@@ -553,20 +537,27 @@ impl Engine {
             }),
         )
         .await?;
-        let outcome = self
-            .drive(DriveInput {
-                run_id,
-                task: &task,
-                models,
-                profiles,
-                candidates: Vec::new(),
-                sessions: Vec::new(),
-                previous: None,
-                round: FIRST_ROUND,
-                seed,
-                temperature,
-            })
-            .await;
+        let outcome = match self.checked_budget(&task) {
+            Ok(budget) => {
+                self.drive(DriveInput {
+                    run_id,
+                    task: &task,
+                    models,
+                    profiles,
+                    candidates: Vec::new(),
+                    sessions: Vec::new(),
+                    previous: None,
+                    round: FIRST_ROUND,
+                    seed,
+                    temperature,
+                    budget,
+                    rubric,
+                    resume_models: None,
+                })
+                .await
+            }
+            Err(error) => Err(error),
+        };
         self.record_failure(run_id, outcome).await
     }
 
@@ -592,63 +583,118 @@ impl Engine {
         if summary.status == RunStatus::Cancelled {
             return Err(ConvergeError::Cancelled);
         }
-        if summary.status == RunStatus::Completed {
-            return storage::load_result(&self.pool, run_id)
-                .await?
-                .ok_or_else(|| {
-                    ConvergeError::Storage(format!("run {run_id} completed without a result"))
-                });
+        if summary.status == RunStatus::Completed
+            || summary.termination == Some(TerminationReason::BudgetExhausted)
+        {
+            if let Some(result) = storage::load_result(&self.pool, run_id).await? {
+                return Ok(result);
+            }
+            if summary.status == RunStatus::Completed {
+                return Err(ConvergeError::Storage(format!(
+                    "run {run_id} completed without a result"
+                )));
+            }
         }
         let task = storage::load_task(&self.pool, summary.task_id)
             .await?
             .ok_or_else(|| ConvergeError::Storage(format!("task {} not found", summary.task_id)))?;
         let round = summary.current_round;
-        let inputs = storage::load_replay_inputs(&self.pool, run_id).await?;
-        let (seed, temperature, profiles) = match inputs {
-            Some(inputs) => {
-                let (seed, temperature) = match Config::parse(&inputs.config_snapshot) {
-                    Ok(snapshot) => (snapshot.general.seed, snapshot.general.temperature),
-                    Err(_) => (self.config.general.seed, self.config.general.temperature),
-                };
-                let profiles = serde_json::from_str::<BTreeMap<String, ModelProfile>>(
-                    &inputs.profile_snapshot,
-                )
-                .unwrap_or_else(|_| self.profiles_snapshot());
-                (seed, temperature, profiles)
-            }
-            None => (
-                self.config.general.seed,
-                self.config.general.temperature,
-                self.profiles_snapshot(),
-            ),
+        let inputs = storage::load_replay_inputs(&self.pool, run_id)
+            .await?
+            .ok_or_else(|| ConvergeError::Storage(format!("run {run_id} not found")))?;
+        let (mut config, rubric, profiles) = decision_snapshots(run_id, &inputs)?;
+        // The provider was built from the live portfolio. Reject changed routes before
+        // touching a checkpoint, rather than sending a recorded model's work elsewhere.
+        if config.models != self.config.models {
+            return Err(ConvergeError::Config(
+                "resume requires the recorded model portfolio".to_owned(),
+            ));
+        }
+        let seed = config.general.seed;
+        let temperature = config.general.temperature;
+        config.general.profile_file = self.config.general.profile_file.clone();
+        let engine = Self {
+            config,
+            pool: self.pool.clone(),
+            provider: Arc::clone(&self.provider),
+            interrupted: Arc::clone(&self.interrupted),
+            validators: RwLock::new(self.validators_snapshot()),
+            event_sinks: Arc::clone(&self.event_sinks),
+            token_estimator: RwLock::new(self.token_estimator()),
+            profiles: Arc::clone(&self.profiles),
         };
-        let models = self.grown_models(&task, run_id, seed, &profiles).await?;
-        let rubric = Rubric::resolve(task.task_type, &self.config.consensus)?;
-        // §7.7/§11.4: the resumed loop re-runs the round the checkpoint names, so anything a
-        // timeout or a crash left half-written for it is dropped — otherwise the new answers
-        // land beside the partial ones and replay cannot match the sessions. The config is
-        // resolved first: a resume that cannot even start must not delete a finished round's
-        // rows. Like the rest of the table this assumes one writer (§11.4), so a second live
-        // `runs resume` on the same run is out of scope.
-        storage::discard_round(&self.pool, run_id, round).await?;
-        let candidates = storage::load_candidates(&self.pool, run_id).await?;
-        let sessions = self
-            .recorded_sessions(&self.config, &rubric, run_id, &candidates)
+        engine.check_task_schema(&task)?;
+        let budget = engine.checked_budget(&task)?;
+        let models = engine
+            .grown_models(&task, run_id, seed, &profiles, round)
             .await?;
+        let mut candidates = storage::load_candidates(&self.pool, run_id).await?;
+        let mut resume_models = Vec::new();
+        for candidate in candidates
+            .iter()
+            .filter(|candidate| candidate.round == round)
+        {
+            let slot = match candidate.kind {
+                converge_models::CandidateKind::Initial => {
+                    resume_models.push(candidate.model_id.clone());
+                    "initial"
+                }
+                converge_models::CandidateKind::Revision => "revision",
+                converge_models::CandidateKind::Synthesis => "synthesis",
+            };
+            let key = format!("{slot}:{}", candidate.model_id);
+            if candidate.id != crate::orchestration::candidate_id(run_id, round, &key) {
+                return Err(ConvergeError::ReplayUnavailable(format!(
+                    "run {run_id} round {round} uses a legacy candidate identity"
+                )));
+            }
+        }
+        if resume_models.is_empty() {
+            let events = storage::load_events(&self.pool, run_id).await?;
+            if let Some(event) = events
+                .iter()
+                .rev()
+                .find(|event| event.round == Some(round) && event.kind == "quorum_reached")
+            {
+                let payload: serde_json::Value =
+                    serde_json::from_str(&event.payload).map_err(|err| {
+                        ConvergeError::Storage(format!("invalid quorum event: {err}"))
+                    })?;
+                resume_models =
+                    serde_json::from_value(payload["models"].clone()).map_err(|err| {
+                        ConvergeError::Storage(format!("invalid quorum models: {err}"))
+                    })?;
+            }
+        }
+        candidates.retain(|candidate| candidate.round < round);
+        let recorded = storage::load_review_sessions(&self.pool, run_id).await?;
+        let recorded: Vec<_> = recorded
+            .into_iter()
+            .filter(|session| session.round < round)
+            .collect();
+        let replies = storage::load_replies(&self.pool, run_id).await?;
+        let sessions = reparse(
+            &engine.config,
+            &rubric,
+            run_id,
+            &recorded,
+            &replies,
+            &candidates,
+        )?;
         // §5's compact arms read the previous round, so the resumed loop enters with it.
         let previous = (round > FIRST_ROUND).then(|| {
             let before = active_set(&candidates, round - 1);
             round_state(
-                &self.config,
+                &engine.config,
                 &task,
-                &self.config.models,
+                &engine.config.models,
                 &before,
                 &sessions,
                 round - 1,
                 &profiles,
             )
         });
-        let outcome = self
+        let outcome = engine
             .drive(DriveInput {
                 run_id,
                 task: &task,
@@ -660,23 +706,12 @@ impl Engine {
                 round,
                 seed,
                 temperature,
+                budget,
+                rubric,
+                resume_models: Some(resume_models),
             })
             .await;
-        self.record_failure(run_id, outcome).await
-    }
-
-    /// §11.5 rule 1: the panel as the run recorded it — the stored sessions read back through
-    /// the same parse the run used. `resume` and `replay` both start their decision here.
-    async fn recorded_sessions(
-        &self,
-        config: &Config,
-        rubric: &Rubric,
-        run_id: Uuid,
-        candidates: &[Candidate],
-    ) -> Result<Vec<ReviewSession>, ConvergeError> {
-        let recorded = storage::load_review_sessions(&self.pool, run_id).await?;
-        let replies = storage::load_replies(&self.pool, run_id).await?;
-        reparse(config, rubric, run_id, &recorded, &replies, candidates)
+        engine.record_failure(run_id, outcome).await
     }
 
     /// §3.3: the portfolio the run had grown to, from its `model_added` events — a resumed run
@@ -687,10 +722,11 @@ impl Engine {
         run_id: Uuid,
         seed: u64,
         profiles: &BTreeMap<String, ModelProfile>,
+        round: u8,
     ) -> Result<Vec<ModelConfig>, ConvergeError> {
         let mut models = self.models_for(task, seed, profiles);
         for event in storage::load_events(&self.pool, run_id).await? {
-            if event.kind != "model_added" {
+            if event.kind != "model_added" || event.round.is_some_and(|added| added >= round) {
                 continue;
             }
             let Ok(payload) = serde_json::from_str::<serde_json::Value>(&event.payload) else {
@@ -783,17 +819,9 @@ impl Engine {
         if Instant::now() >= deadline {
             // §12.1: the run timeout is a failed run with its own termination, not a phase
             // decision; the checkpoint keeps the last finished round.
-            storage::save_round(
-                &self.pool,
-                &RunState {
-                    run_id,
-                    status: TerminationReason::Timeout.run_status(),
-                    termination: Some(TerminationReason::Timeout),
-                    current_round: round,
-                },
-                &[],
-            )
-            .await?;
+            if !storage::stop_run(&self.pool, run_id, round, TerminationReason::Timeout).await? {
+                return Err(ConvergeError::Cancelled);
+            }
             self.terminal_event(run_id, Some(round), "timeout", serde_json::json!({}))
                 .await;
             storage::checkpoint(&self.pool).await?;
@@ -810,12 +838,40 @@ impl Engine {
         outcome: Result<ConsensusResult, ConvergeError>,
     ) -> Result<ConsensusResult, ConvergeError> {
         match outcome {
+            Err(ConvergeError::BudgetExhausted) => {
+                let round = self.get_run(run_id).await?.current_round;
+                if !storage::stop_run(
+                    &self.pool,
+                    run_id,
+                    round,
+                    TerminationReason::BudgetExhausted,
+                )
+                .await?
+                {
+                    return Err(ConvergeError::Cancelled);
+                }
+                self.terminal_event(
+                    run_id,
+                    Some(round),
+                    "budget_exhausted",
+                    serde_json::json!({}),
+                )
+                .await;
+                Err(ConvergeError::BudgetExhausted)
+            }
             Err(error) if !matches!(error, ConvergeError::Cancelled | ConvergeError::Timeout) => {
                 // §12.1: a run that ends on an error is `failed`; the termination stays empty
                 // because no phase decided the outcome. Marking is best-effort: the error that
                 // brought us here is the one worth reporting, so a failed write is logged.
                 if let Err(mark) = storage::fail_run(&self.pool, run_id).await {
                     tracing::warn!(run_id = %run_id, error = %mark, "could not mark the run failed");
+                }
+                if self
+                    .get_run(run_id)
+                    .await
+                    .is_ok_and(|run| run.status == RunStatus::Cancelled)
+                {
+                    return Err(ConvergeError::Cancelled);
                 }
                 self.terminal_event(
                     run_id,
@@ -943,16 +999,16 @@ impl Engine {
     }
 
     /// §3.1: seeded generation utility when calibrated, cold prior `1.0` otherwise.
-    pub(super) fn model_utility(&self, id: &str) -> f64 {
-        self.profiles_snapshot()
+    pub(super) fn model_utility(profiles: &BTreeMap<String, ModelProfile>, id: &str) -> f64 {
+        profiles
             .get(id)
             .filter(|profile| profile.observations.generation > 0)
             .map_or(1.0, |profile| profile.generation_quality)
     }
 
     /// §3.1: seeded review utility when calibrated, cold prior `1.0` otherwise.
-    pub(super) fn reviewer_utility(&self, id: &str) -> f64 {
-        self.profiles_snapshot()
+    pub(super) fn reviewer_utility(profiles: &BTreeMap<String, ModelProfile>, id: &str) -> f64 {
+        profiles
             .get(id)
             .filter(|profile| profile.observations.review > 0)
             .map_or(1.0, |profile| profile.review_quality)
@@ -1024,36 +1080,6 @@ impl Engine {
                 picked
             }
         }
-    }
-
-    /// §3.3: the model the portfolio would add at the end of this round, if any. The decision
-    /// itself is `utility::growth`; this only reads it against the configured portfolio.
-    fn growth_target(
-        &self,
-        models: &[ModelConfig],
-        budget: &ExecutionBudget,
-        round: u8,
-        producers: usize,
-        used_requests: u32,
-        task_type: TaskType,
-    ) -> Option<ModelConfig> {
-        let profiles = self.profiles_snapshot();
-        let unused: Vec<(&str, f64)> = self
-            .config
-            .enabled_models()
-            .filter(|model| !models.iter().any(|used| used.id == model.id))
-            .map(|model| {
-                (
-                    model.id.as_str(),
-                    Self::selection_utility(&profiles, &model.id, task_type),
-                )
-            })
-            .collect();
-        let id = utility::growth(budget, round, producers, used_requests, &unused)?;
-        self.config
-            .enabled_models()
-            .find(|model| model.id == id)
-            .cloned()
     }
 }
 

@@ -162,7 +162,7 @@ impl ComparisonArm {
     fn route(self) -> (Strategy, ConsensusMode) {
         match self {
             Self::SingleBest => (Strategy::SingleBest, ConsensusMode::VerifyOnly),
-            Self::MajorityVote => (Strategy::AllModels, ConsensusMode::VerifyOnly),
+            Self::MajorityVote => (Strategy::AllModels, ConsensusMode::MajorityVote),
             Self::AdaptiveHybrid => (Strategy::Adaptive, ConsensusMode::Hybrid),
         }
     }
@@ -176,6 +176,38 @@ pub struct ComparisonRecord {
     pub run_idx: u32,
     #[serde(flatten)]
     pub record: DatasetRecord,
+}
+
+/// Keep the JSONL records readable by existing consumers and require provenance for reuse.
+#[derive(Serialize, Deserialize)]
+struct Fingerprinted<T> {
+    #[serde(default)]
+    input_fingerprint: Option<String>,
+    #[serde(flatten)]
+    record: T,
+}
+
+fn task_fingerprint(
+    config: &str,
+    task: &Task,
+    seed: u64,
+    budget: Option<&BudgetOverrides>,
+) -> Result<String, ConvergeError> {
+    use sha2::{Digest, Sha256};
+    let input = serde_json::to_vec(&(
+        crate::CODE_VERSION,
+        config,
+        &task.prompt,
+        task.task_type,
+        &task.constraints,
+        &task.expected_output,
+        task.strategy,
+        task.consensus_mode,
+        seed,
+        budget,
+    ))
+    .map_err(|err| ConvergeError::Config(format!("cannot fingerprint dataset task: {err}")))?;
+    Ok(format!("{:x}", Sha256::digest(input)))
 }
 
 /// Options for [`Converge::compare_strategies`] (`P2-10`, DESIGN §14.3).
@@ -348,20 +380,16 @@ impl Converge {
             .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
         let runs_path = dir.join("runs.jsonl");
 
-        let mut ordered_keys: Vec<String> = Vec::new();
-        let mut existing: HashMap<String, DatasetRecord> = HashMap::new();
-        let mut completed: BTreeSet<String> = BTreeSet::new();
+        let config = self.dataset_config_digest()?;
+        let mut ordered_keys = Vec::new();
+        let mut existing: HashMap<String, Fingerprinted<DatasetRecord>> = HashMap::new();
         if options.resume && runs_path.exists() {
-            for record in load_records(&runs_path)? {
-                if !existing.contains_key(&record.task_id) {
-                    ordered_keys.push(record.task_id.clone());
+            for entry in load_jsonl::<Fingerprinted<DatasetRecord>>(&runs_path)? {
+                let id = entry.record.task_id.clone();
+                if !existing.contains_key(&id) {
+                    ordered_keys.push(id.clone());
                 }
-                if record.error.is_none() {
-                    completed.insert(record.task_id.clone());
-                } else {
-                    completed.remove(&record.task_id);
-                }
-                existing.insert(record.task_id.clone(), record);
+                existing.insert(id, entry);
             }
         } else {
             fs::write(&runs_path, "").map_err(|err| {
@@ -373,10 +401,8 @@ impl Converge {
             .iter()
             .take(options.limit.unwrap_or(tasks.len()))
             .collect();
+        let mut final_records = Vec::with_capacity(selected.len());
         for dataset_task in &selected {
-            if completed.contains(&dataset_task.task_id) {
-                continue;
-            }
             let mut task = dataset_task.to_task()?;
             task.strategy = options
                 .strategy
@@ -384,6 +410,15 @@ impl Converge {
             task.consensus_mode = options
                 .consensus
                 .unwrap_or_else(|| self.default_consensus_for(task.task_type));
+            let fingerprint =
+                task_fingerprint(&config, &task, self.default_seed(), task.budget.as_ref())?;
+            if let Some(entry) = existing.get(&dataset_task.task_id).filter(|entry| {
+                entry.input_fingerprint.as_deref() == Some(&fingerprint)
+                    && entry.record.error.is_none()
+            }) {
+                final_records.push(entry.record.clone());
+                continue;
+            }
             let started = Instant::now();
             let record = match self.execute(task).await {
                 Ok(result) => {
@@ -399,11 +434,7 @@ impl Converge {
                     )
                 }
                 Err(ConvergeError::Cancelled) => {
-                    let partial: Vec<DatasetRecord> = ordered_keys
-                        .iter()
-                        .filter_map(|id| existing.get(id).cloned())
-                        .collect();
-                    fs::write(dir.join("report.md"), report(&partial)).map_err(|err| {
+                    fs::write(dir.join("report.md"), report(&final_records)).map_err(|err| {
                         ConvergeError::Config(format!("output `{}`: {err}", dir.display()))
                     })?;
                     return Err(ConvergeError::Cancelled);
@@ -414,23 +445,25 @@ impl Converge {
                     DatasetRecord::from_error(dataset_task, &err, latency_ms)
                 }
             };
-            append_record(&runs_path, &record)?;
+            final_records.push(record.clone());
+            let entry = Fingerprinted {
+                input_fingerprint: Some(fingerprint),
+                record,
+            };
+            append_jsonl(&runs_path, &entry, &dataset_task.task_id)?;
             if !existing.contains_key(&dataset_task.task_id) {
                 ordered_keys.push(dataset_task.task_id.clone());
             }
-            existing.insert(dataset_task.task_id.clone(), record);
+            existing.insert(dataset_task.task_id.clone(), entry);
         }
 
-        let all_records: Vec<DatasetRecord> = ordered_keys
+        let entries: Vec<_> = ordered_keys
             .iter()
-            .filter_map(|id| existing.get(id).cloned())
+            .filter_map(|id| existing.get(id))
             .collect();
-        write(dir, &all_records)?;
-
-        let final_records: Vec<DatasetRecord> = selected
-            .iter()
-            .filter_map(|t| existing.get(&t.task_id).cloned())
-            .collect();
+        write_jsonl(&runs_path, &entries)?;
+        fs::write(dir.join("report.md"), report(&final_records))
+            .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
         Ok(final_records)
     }
 
@@ -463,41 +496,23 @@ impl Converge {
             .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
 
         let base_seed = self.default_seed();
+        let config = self.dataset_config_digest()?;
         let mut summaries = Vec::with_capacity(ComparisonArm::ALL.len());
 
         for arm in ComparisonArm::ALL {
             let (strategy, consensus) = arm.route();
             let arm_path = dir.join(format!("{}-runs.jsonl", arm.label()));
-            let mut cached: HashMap<(u32, String), DatasetRecord> = HashMap::new();
+            let mut cached: HashMap<(u32, String), Fingerprinted<ComparisonRecord>> =
+                HashMap::new();
+            let mut ordered = Vec::new();
             if options.resume && arm_path.exists() {
-                let mut ordered_cached: Vec<(u32, String)> = Vec::new();
-                for entry in load_jsonl::<ComparisonRecord>(&arm_path)? {
-                    let key = (entry.run_idx, entry.record.task_id.clone());
-                    if entry.record.error.is_none() {
-                        if !cached.contains_key(&key) {
-                            ordered_cached.push(key.clone());
-                        }
-                        cached.insert(key, entry.record);
+                for entry in load_jsonl::<Fingerprinted<ComparisonRecord>>(&arm_path)? {
+                    let key = (entry.record.run_idx, entry.record.record.task_id.clone());
+                    if !cached.contains_key(&key) {
+                        ordered.push(key.clone());
                     }
+                    cached.insert(key, entry);
                 }
-                let mut rewritten = String::new();
-                for key in ordered_cached {
-                    if let Some(record) = cached.get(&key) {
-                        let entry = ComparisonRecord {
-                            arm,
-                            run_idx: key.0,
-                            record: record.clone(),
-                        };
-                        let line = serde_json::to_string(&entry).map_err(|err| {
-                            ConvergeError::Config(format!("record `{}`: {err}", key.1))
-                        })?;
-                        rewritten.push_str(&line);
-                        rewritten.push('\n');
-                    }
-                }
-                fs::write(&arm_path, rewritten).map_err(|err| {
-                    ConvergeError::Config(format!("output `{}`: {err}", dir.display()))
-                })?;
             } else {
                 fs::write(&arm_path, "").map_err(|err| {
                     ConvergeError::Config(format!("output `{}`: {err}", dir.display()))
@@ -512,43 +527,31 @@ impl Converge {
             for run_idx in 0..options.runs {
                 let mut records = Vec::with_capacity(selected.len());
                 for dataset_task in &selected {
-                    if let Some(existing) = cached.get(&(run_idx, dataset_task.task_id.clone())) {
-                        records.push(existing.clone());
+                    let mut task = dataset_task.to_task()?;
+                    task.strategy = strategy;
+                    task.consensus_mode = consensus;
+                    let seed = base_seed.wrapping_add(u64::from(run_idx));
+                    let fingerprint =
+                        task_fingerprint(&config, &task, seed, options.budget.as_ref())?;
+                    let key = (run_idx, dataset_task.task_id.clone());
+                    if let Some(entry) = cached.get(&key).filter(|entry| {
+                        entry.record.arm == arm
+                            && entry.input_fingerprint.as_deref() == Some(&fingerprint)
+                            && entry.record.record.error.is_none()
+                    }) {
+                        records.push(entry.record.record.clone());
                         continue;
                     }
-                    let task = dataset_task.to_task()?;
                     let exec_opts = ExecuteOptions {
-                        strategy: Some(strategy),
-                        consensus_mode: Some(consensus),
                         budget: options.budget.clone(),
-                        seed: Some(base_seed.wrapping_add(u64::from(run_idx))),
-                        temperature: None,
+                        seed: Some(seed),
+                        ..Default::default()
                     };
                     let started = Instant::now();
-                    let record = match self.execute_with_options(task.clone(), exec_opts).await {
-                        Ok(mut result) => {
+                    let record = match self.execute_with_options(task, exec_opts).await {
+                        Ok(result) => {
                             let latency_ms =
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                            if arm == ComparisonArm::MajorityVote {
-                                let candidates: Vec<_> = self
-                                    .run_candidates(result.run_id)
-                                    .await?
-                                    .into_iter()
-                                    .filter(|candidate| candidate.round == result.rounds)
-                                    .collect();
-                                let families = self.model_families();
-                                let validators = self.enabled_validators();
-                                if let Some((winner, _, _)) =
-                                    converge_consensus::agreement::majority_winner(
-                                        &candidates,
-                                        task.task_type,
-                                        validators,
-                                        &families,
-                                    )
-                                {
-                                    result.answer = winner.content.clone();
-                                }
-                            }
                             let (input_tokens, output_tokens) =
                                 self.run_tokens(result.run_id).await?;
                             DatasetRecord::from_result(
@@ -566,15 +569,19 @@ impl Converge {
                             DatasetRecord::from_error(dataset_task, &err, latency_ms)
                         }
                     };
-                    let entry = ComparisonRecord {
-                        arm,
-                        run_idx,
-                        record: record.clone(),
+                    let entry = Fingerprinted {
+                        input_fingerprint: Some(fingerprint),
+                        record: ComparisonRecord {
+                            arm,
+                            run_idx,
+                            record: record.clone(),
+                        },
                     };
                     append_jsonl(&arm_path, &entry, &dataset_task.task_id)?;
-                    if record.error.is_none() {
-                        cached.insert((run_idx, dataset_task.task_id.clone()), record.clone());
+                    if !cached.contains_key(&key) {
+                        ordered.push(key.clone());
                     }
+                    cached.insert(key, entry);
                     records.push(record);
                 }
 
@@ -600,6 +607,9 @@ impl Converge {
                 ));
                 latency_means.push(mean(records.iter().map(|r| r.latency_ms as f64)));
             }
+
+            let entries: Vec<_> = ordered.iter().filter_map(|key| cached.get(key)).collect();
+            write_jsonl(&arm_path, &entries)?;
 
             let (accuracy_mean, accuracy_std) = if accuracies.is_empty() {
                 (None, None)
@@ -682,10 +692,6 @@ fn comparison_markdown(report: &ComparisonReport) -> String {
     text
 }
 
-fn load_records(path: &Path) -> Result<Vec<DatasetRecord>, ConvergeError> {
-    load_jsonl(path)
-}
-
 fn load_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, ConvergeError> {
     let text = fs::read_to_string(path).map_err(|err| {
         ConvergeError::Config(format!("dataset runs `{}`: {err}", path.display()))
@@ -707,10 +713,6 @@ fn load_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, ConvergeError>
     Ok(records)
 }
 
-fn append_record(path: &Path, record: &DatasetRecord) -> Result<(), ConvergeError> {
-    append_jsonl(path, record, &record.task_id)
-}
-
 fn append_jsonl<T: Serialize>(path: &Path, record: &T, task_id: &str) -> Result<(), ConvergeError> {
     let line = serde_json::to_string(record)
         .map_err(|err| ConvergeError::Config(format!("record `{task_id}`: {err}")))?;
@@ -730,18 +732,26 @@ pub fn write(dir: impl AsRef<Path>, records: &[DatasetRecord]) -> Result<(), Con
     let dir = dir.as_ref();
     fs::create_dir_all(dir)
         .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
-    let mut lines = String::new();
-    for record in records {
-        let line = serde_json::to_string(record)
-            .map_err(|err| ConvergeError::Config(format!("record `{}`: {err}", record.task_id)))?;
-        lines.push_str(&line);
-        lines.push('\n');
-    }
-    fs::write(dir.join("runs.jsonl"), lines)
-        .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
+    write_jsonl(&dir.join("runs.jsonl"), records)?;
     fs::write(dir.join("report.md"), report(records))
         .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", dir.display())))?;
     Ok(())
+}
+
+fn write_jsonl(path: &Path, records: &[impl Serialize]) -> Result<(), ConvergeError> {
+    let mut lines = String::new();
+    for record in records {
+        let line = serde_json::to_string(record)
+            .map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", path.display())))?;
+        lines.push_str(&line);
+        lines.push('\n');
+    }
+    let temporary = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    let result = fs::write(&temporary, lines).and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result.map_err(|err| ConvergeError::Config(format!("output `{}`: {err}", path.display())))
 }
 
 /// The §14.2 metrics the records support, as Markdown. Metrics that need a second

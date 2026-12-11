@@ -3,9 +3,9 @@
 //! Two things live here: the conservative token estimate for a request whose provider
 //! reports no usage, and the run's ledger. Nothing is charged here: the counters are read
 //! back from the recorded requests (`storage::spent`), so the ceiling is judged on what was
-//! actually sent and a replay reads the same numbers (§11.5). A generation request the
-//! quorum cancelled is `cancelled` in the log, and those rows are left out of the sum
-//! (§7.2).
+//! actually sent and a replay reads the same numbers (§11.5). A request the quorum
+//! cancelled is `cancelled` in the log: it was opened, so it counts against `max_requests`
+//! even when it reported no tokens (§7.2).
 //!
 //! The ledger also owns the two flags that come from money rather than from consensus:
 //! `token_usage_unavailable` once a provider left the usage out, and `budget_exhausted`

@@ -53,6 +53,8 @@ pub enum ConsensusMode {
     RankOnly,
     /// External validation only; peer review and synthesis are skipped.
     VerifyOnly,
+    /// Selects the largest answer cluster after the generation panel completes.
+    MajorityVote,
 }
 
 impl Task {

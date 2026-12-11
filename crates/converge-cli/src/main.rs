@@ -312,9 +312,9 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
             .iter()
             .any(|name| name == "json-schema")
         {
-            eprintln!(
-                "warning: --schema was provided, but `json-schema` is not enabled in [validators].enabled"
-            );
+            return Err(ConvergeError::Config(
+                "--schema requires json-schema in [validators].enabled".to_owned(),
+            ));
         }
         task.expected_output = Some(schema);
     }
@@ -360,32 +360,6 @@ async fn run(args: RunArgs) -> Result<ExitCode, ConvergeError> {
 }
 
 fn load_schema_file(path: &Path) -> Result<String, ConvergeError> {
-    const SCHEMA_KEYWORDS: &[&str] = &[
-        "$schema",
-        "type",
-        "properties",
-        "required",
-        "items",
-        "additionalProperties",
-        "enum",
-        "const",
-        "anyOf",
-        "oneOf",
-        "allOf",
-        "$defs",
-        "definitions",
-        "minLength",
-        "maxLength",
-        "minimum",
-        "maximum",
-        "exclusiveMinimum",
-        "exclusiveMaximum",
-        "multipleOf",
-        "pattern",
-        "minItems",
-        "maxItems",
-        "uniqueItems",
-    ];
     let raw = std::fs::read_to_string(path)
         .map_err(|err| ConvergeError::Config(format!("schema `{}`: {err}", path.display())))?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
@@ -394,18 +368,8 @@ fn load_schema_file(path: &Path) -> Result<String, ConvergeError> {
             path.display()
         ))
     })?;
-    let Some(obj) = parsed.as_object() else {
-        return Err(ConvergeError::Config(format!(
-            "schema `{}` must be a JSON object",
-            path.display()
-        )));
-    };
-    if !SCHEMA_KEYWORDS.iter().any(|key| obj.contains_key(*key)) {
-        return Err(ConvergeError::Config(format!(
-            "schema `{}` does not contain any recognized JSON Schema keyword",
-            path.display()
-        )));
-    }
+    converge_core::validators::validate_json_schema(&parsed)
+        .map_err(|err| ConvergeError::Config(format!("schema `{}`: {err}", path.display())))?;
     Ok(raw)
 }
 
@@ -787,6 +751,14 @@ mod tests {
         let no_kw = dir.join("empty-obj.json");
         std::fs::write(&no_kw, r#"{"hello":"world"}"#).unwrap();
         assert!(load_schema_file(&no_kw).is_err());
+        let unsupported = dir.join("pattern.json");
+        std::fs::write(&unsupported, r#"{"type":"string","pattern":"^A"}"#).unwrap();
+        assert!(
+            load_schema_file(&unsupported)
+                .unwrap_err()
+                .to_string()
+                .contains("$.pattern")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

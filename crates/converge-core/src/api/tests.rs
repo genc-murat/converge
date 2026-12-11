@@ -259,7 +259,9 @@ async fn a_seeded_profile_reaches_the_run_snapshot_without_latency_or_cost() {
         provider: Arc::new(Scripted {
             calls: Mutex::new(0),
         }),
-        profiles: std::sync::RwLock::new(crate::seeding::load_profiles(&profile_path).unwrap()),
+        profiles: Arc::new(std::sync::RwLock::new(
+            crate::seeding::load_profiles(&profile_path).unwrap(),
+        )),
         config,
         interrupted: Arc::new(AtomicBool::new(false)),
         validators: Default::default(),
@@ -623,6 +625,192 @@ async fn resume_continues_an_interrupted_run() {
     close_databases(&[&pool, &converge.engine.pool], &path).await;
 }
 
+/// The rows one round owns: candidates, review sessions and evaluations.
+async fn round_rows(pool: &sqlx::SqlitePool, run_id: Uuid, round: u8) -> (usize, usize, usize) {
+    let candidates = storage::load_candidates(pool, run_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|candidate| candidate.round == round)
+        .count();
+    let sessions: Vec<ReviewSession> = storage::load_review_sessions(pool, run_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|session| session.round == round)
+        .collect();
+    let evaluations = sessions
+        .iter()
+        .map(|session| session.evaluations.len())
+        .sum();
+    (candidates, sessions.len(), evaluations)
+}
+
+/// §7.2/§11.4: a budget the resume rejects (§10 rule 9) must not delete the round it names.
+#[tokio::test]
+async fn a_rejected_budget_keeps_the_round_rows() {
+    let path = temp_path();
+    let (converge, result) = recorded_run(&path).await;
+    let run_id = result.run_id;
+    let pool = converge.engine.pool.clone();
+    let round = result.rounds;
+
+    // A crash before the round's decision: its rows are on disk, the result is not.
+    sqlx::query("DELETE FROM results WHERE run_id = ?1")
+        .bind(run_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE runs SET status = 'running', current_round = ?2, termination = NULL WHERE id = ?1",
+    )
+    .bind(run_id.to_string())
+    .bind(i64::from(round))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let before = round_rows(&pool, run_id, round).await;
+    assert!(
+        before.0 > 0 && before.1 > 0 && before.2 > 0,
+        "the round has rows: {before:?}"
+    );
+
+    // §10 rule 9: a cap equal to the real spend is below the floor of a run this long.
+    let spent = storage::spent(&pool, run_id).await.unwrap();
+    sqlx::query(
+        "UPDATE tasks SET budget = json_set(COALESCE(budget, '{}'), '$.max_requests', ?1)
+                 WHERE id = (SELECT task_id FROM runs WHERE id = ?2)",
+    )
+    .bind(spent.requests)
+    .bind(run_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let provider = Arc::new(Scripted {
+        calls: Mutex::new(0),
+    });
+    let engine = engine_with(&path, config(&path), provider.clone()).await;
+
+    let error = engine.resume(run_id).await.unwrap_err();
+    assert!(
+        error.to_string().contains("rule 9"),
+        "the budget was rejected: {error}"
+    );
+    assert_eq!(*provider.calls.lock().unwrap(), 0, "no request was opened");
+    assert_eq!(
+        round_rows(&pool, run_id, round).await,
+        before,
+        "the rejected budget deleted the round's rows"
+    );
+
+    close_databases(&[&pool, &engine.engine.pool], &path).await;
+}
+
+/// A crash at the first checkpoint, after the three requests answered at the cap.
+async fn interrupted_at_cap(pool: &sqlx::SqlitePool, run_id: Uuid) {
+    for statement in [
+        "DELETE FROM results WHERE run_id = ?1",
+        "UPDATE runs SET status = 'running', current_round = 1, termination = NULL WHERE id = ?1",
+    ] {
+        sqlx::query(statement)
+            .bind(run_id.to_string())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn resume_at_a_full_cap_replays_the_recorded_answers() {
+    let path = temp_path();
+    let provider = Arc::new(Scripted {
+        calls: Mutex::new(0),
+    });
+    let engine = engine_with(&path, config(&path), provider.clone()).await;
+    let mut task = Task::new("Summarize the incident report");
+    task.strategy = Strategy::AllModels;
+    task.consensus_mode = ConsensusMode::VerifyOnly;
+    task.budget = Some(BudgetOverrides {
+        max_requests: Some(3),
+        ..Default::default()
+    });
+    let result = engine.execute(task).await.unwrap();
+    let run_id = result.run_id;
+    let pool = &engine.engine.pool;
+    interrupted_at_cap(pool, run_id).await;
+    assert_eq!(round_rows(pool, run_id, 1).await.0, 3);
+
+    let mut changed = config(&path);
+    changed.consensus.low_confidence_below = 0.55;
+    let resumed = engine_with(&path, changed, provider.clone()).await;
+
+    assert_eq!(resumed.resume(run_id).await.unwrap(), result);
+    assert_eq!(resumed.replay(run_id).await.unwrap(), result);
+    assert_eq!(
+        *provider.calls.lock().unwrap(),
+        3,
+        "resume sends no requests"
+    );
+    assert_eq!(storage::spent(pool, run_id).await.unwrap().requests, 3);
+    assert_eq!(round_rows(pool, run_id, 1).await.0, 3);
+
+    close_databases(&[pool, &resumed.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn resume_at_a_full_ceiling_keeps_candidates_if_recovery_cannot_reach_quorum() {
+    let path = temp_path();
+    let provider = Arc::new(Scripted {
+        calls: Mutex::new(0),
+    });
+    let engine = engine_with(&path, config(&path), provider.clone()).await;
+    let mut task = Task::new("Summarize the incident report");
+    task.strategy = Strategy::AllModels;
+    task.consensus_mode = ConsensusMode::VerifyOnly;
+    task.budget = Some(BudgetOverrides {
+        max_requests: Some(3),
+        ..Default::default()
+    });
+    let run_id = engine.execute(task).await.unwrap().run_id;
+    let pool = &engine.engine.pool;
+    interrupted_at_cap(pool, run_id).await;
+    sqlx::query(
+        "UPDATE llm_requests SET status = 'failed', response_json = NULL WHERE run_id = ?1",
+    )
+    .bind(run_id.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        engine.resume(run_id).await,
+        Err(ConvergeError::BudgetExhausted)
+    ));
+    assert_eq!(*provider.calls.lock().unwrap(), 3);
+    assert_eq!(round_rows(pool, run_id, 1).await.0, 3);
+
+    close_databases(&[pool], &path).await;
+}
+
+/// A `Converge` over `path` with its own pool and the given provider.
+async fn engine_with(path: &Path, config: Config, provider: Arc<dyn ModelProvider>) -> Converge {
+    Converge {
+        engine: Arc::new(Engine {
+            pool: storage::open(path).await.unwrap(),
+            provider,
+            config,
+            interrupted: Arc::new(AtomicBool::new(false)),
+            validators: Default::default(),
+            event_sinks: Default::default(),
+            token_estimator: std::sync::RwLock::new(Arc::new(
+                crate::budget::ConservativeByteEstimator,
+            )),
+            profiles: Default::default(),
+        }),
+    }
+}
+
 /// Sleeps before answering and records how many requests were in flight at once — the
 /// parallel profile a run really reaches.
 struct Profiled {
@@ -666,21 +854,7 @@ impl ModelProvider for Profiled {
 
 async fn profiled(path: &Path, latency: Duration, config: Config) -> (Arc<Profiled>, Converge) {
     let provider = Arc::new(Profiled::new(latency));
-    let typed: Arc<dyn ModelProvider> = provider.clone();
-    let converge = Converge {
-        engine: Arc::new(Engine {
-            pool: storage::open(path).await.unwrap(),
-            provider: typed,
-            config,
-            interrupted: Arc::new(AtomicBool::new(false)),
-            validators: Default::default(),
-            event_sinks: Default::default(),
-            token_estimator: std::sync::RwLock::new(Arc::new(
-                crate::budget::ConservativeByteEstimator,
-            )),
-            profiles: Default::default(),
-        }),
-    };
+    let converge = engine_with(path, config, provider.clone()).await;
     (provider, converge)
 }
 
@@ -799,6 +973,91 @@ async fn a_cancelled_run_stays_cancelled_past_the_deadline() {
     );
 
     close_databases(&[&converge.engine.pool], &path).await;
+}
+
+struct PausedValidation {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Validator for PausedValidation {
+    fn name(&self) -> &str {
+        "paused"
+    }
+
+    async fn validate(&self, _: &Candidate, _: &Task) -> converge_models::ValidationCheck {
+        self.entered.notify_one();
+        self.release.notified().await;
+        converge_models::ValidationCheck {
+            name: self.name().to_owned(),
+            status: converge_models::CheckStatus::Passed,
+            details: String::new(),
+        }
+    }
+}
+
+async fn stop_during_validation(cancel: bool) {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec!["paused".to_owned()];
+    cfg.budget.run_timeout_seconds = 1;
+    cfg.budget.request_timeout_seconds = 1;
+    cfg.budget.connect_timeout_seconds = 1;
+    let converge = engine_with(
+        &path,
+        cfg,
+        Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+    )
+    .await;
+    let validator = Arc::new(PausedValidation {
+        entered: Default::default(),
+        release: Default::default(),
+    });
+    converge.register_validator(validator.clone());
+    let mut task = Task::new("Summarize the incident report");
+    task.strategy = Strategy::SingleBest;
+    let stream = converge.execute_stream(task, Default::default());
+    let id = stream.run_id();
+    tokio::time::timeout(Duration::from_secs(3), validator.entered.notified())
+        .await
+        .unwrap();
+    if cancel {
+        assert!(converge.cancel(id).await.unwrap());
+    } else {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    validator.release.notify_one();
+
+    let err = stream.finish().await.unwrap_err();
+    let run = converge.get_run(id).await.unwrap();
+    if cancel {
+        assert_eq!(err.exit_code(), ExitCode::Cancelled);
+        assert_eq!(run.status, RunStatus::Cancelled);
+    } else {
+        assert_eq!(err.exit_code(), ExitCode::BudgetOrTimeout);
+        assert_eq!(run.termination, Some(TerminationReason::Timeout));
+    }
+    assert!(
+        storage::load_result(&converge.engine.pool, id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(run.current_round, 1);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+#[tokio::test]
+async fn cancellation_during_validation_blocks_finalization() {
+    stop_during_validation(true).await;
+}
+
+#[tokio::test]
+async fn timeout_during_validation_blocks_finalization() {
+    stop_during_validation(false).await;
 }
 
 /// The run's number of `llm_requests` rows, the thing a replay must not change.
@@ -1561,13 +1820,11 @@ async fn the_ledger_reads_the_run_request_rows() {
         .unwrap();
 
     let spent = storage::spent(&pool, result.run_id).await.unwrap();
-    let rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM llm_requests WHERE run_id = ?1 AND status <> 'cancelled'",
-    )
-    .bind(result.run_id.to_string())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM llm_requests WHERE run_id = ?1")
+        .bind(result.run_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(i64::from(spent.requests), rows);
     assert!(spent.requests > 0, "the run spent requests");
     close_databases(&[&pool], &path).await;
@@ -1621,7 +1878,7 @@ async fn seeded_review_weights_affect_scoring_and_replay_reproduces_them() {
         validators: Default::default(),
         event_sinks: Default::default(),
         token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
-        profiles: std::sync::RwLock::new(profiles),
+        profiles: Arc::new(std::sync::RwLock::new(profiles)),
     };
 
     let result = engine
@@ -1821,7 +2078,7 @@ async fn single_best_strategy_runs_one_strongest_model_without_review_and_replay
         validators: Default::default(),
         event_sinks: Default::default(),
         token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
-        profiles: std::sync::RwLock::new(profiles),
+        profiles: Arc::new(std::sync::RwLock::new(profiles)),
     };
 
     let mut task = Task::new("Summarize the release changelog");
@@ -1960,7 +2217,7 @@ async fn c1_seeded_utility_and_epsilon_greedy_differentiate_selection_and_replay
         validators: Default::default(),
         event_sinks: Default::default(),
         token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
-        profiles: std::sync::RwLock::new(profiles),
+        profiles: Arc::new(std::sync::RwLock::new(profiles)),
     };
     let seeded_res = seeded_engine
         .execute(Task::new("Summarize release notes"))
@@ -2484,7 +2741,9 @@ async fn e4_custom_token_estimator_drives_spending_and_replays() {
             .generate(request)
             .await?;
             reply.input_tokens = None;
-            reply.output_tokens = None;
+            if reply.content.starts_with('{') {
+                reply.output_tokens = None;
+            }
             Ok(reply)
         }
 
@@ -2506,7 +2765,9 @@ async fn e4_custom_token_estimator_drives_spending_and_replays() {
     converge.set_token_estimator(Arc::new(crate::budget::SubwordHeuristicEstimator));
 
     let result = converge
-        .execute(Task::new("Estimate tokens"))
+        .execute(Task::new(
+            "Estimate tokens in this long prompt. ".repeat(250),
+        ))
         .await
         .unwrap();
     let byte_spent = storage::spent(&converge.engine.pool, result.run_id)
@@ -2521,7 +2782,17 @@ async fn e4_custom_token_estimator_drives_spending_and_replays() {
     .unwrap();
     assert!(byte_spent.unreported > 0);
     assert_eq!(byte_spent.unreported, heuristic_spent.unreported);
-    assert_ne!(byte_spent.tokens, heuristic_spent.tokens);
+    assert_eq!(byte_spent.tokens, heuristic_spent.tokens);
+    let (input, output) = converge.run_tokens(result.run_id).await.unwrap();
+    assert!(input > 2_000);
+    assert!(output > 0);
+    assert_eq!(input + output, byte_spent.tokens);
+    assert_eq!(
+        Converge::replay_at(config(&path), result.run_id)
+            .await
+            .unwrap(),
+        result
+    );
     assert_eq!(converge.replay(result.run_id).await.unwrap(), result);
     close_databases(&[&converge.engine.pool], &path).await;
 }
@@ -2580,6 +2851,23 @@ async fn c4_resume_with_smaller_limit_preserves_prior_completed_records() {
         .await
         .unwrap();
     assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].run_id, first[0].run_id);
+
+    let mut changed = tasks.clone();
+    changed[0].prompt.push_str(" with a new constraint");
+    let refreshed = converge
+        .run_dataset_resilient(
+            &changed,
+            &dir,
+            crate::dataset::DatasetRunOptions {
+                limit: Some(1),
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(refreshed[0].run_id, first[0].run_id);
 
     let persisted = std::fs::read_to_string(dir.join("runs.jsonl")).unwrap();
     let persisted_count = persisted.lines().filter(|l| !l.trim().is_empty()).count();
@@ -2682,8 +2970,38 @@ async fn p2_10_compare_strategies_runs_three_arms_with_repeats_and_writes_report
     let after_runs = converge.list_runs(100).await.unwrap().len();
     assert_eq!(before_runs, after_runs, "resume must not execute new runs");
 
+    let changed = engine_with(
+        &path,
+        {
+            let mut cfg = config(&path);
+            cfg.general.seed += 1;
+            cfg
+        },
+        Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+    )
+    .await;
+    changed
+        .compare_strategies(
+            &tasks,
+            &dir,
+            crate::dataset::ComparisonOptions {
+                runs: 3,
+                budget: Some(BudgetOverrides {
+                    max_rounds: Some(1),
+                    ..Default::default()
+                }),
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.list_runs(100).await.unwrap().len(), after_runs + 18);
+
     std::fs::remove_dir_all(&dir).unwrap();
-    close_databases(&[&converge.engine.pool], &path).await;
+    close_databases(&[&converge.engine.pool, &changed.engine.pool], &path).await;
 }
 
 /// Provider whose first model (`qwen`) gives a minority answer while `gemma` and `phi`
@@ -2756,7 +3074,7 @@ async fn p2_10_majority_vote_picks_cluster_and_counts_all_llm_request_tokens_and
     // Add a 4th enabled model and lower `max_requests` to 50:
     // request_floor(3, 3) = 39 <= 50 (Adaptive fits), while
     // request_floor(4, 3) = 52 > 50 (Hybrid AllModels would fail rule 21,
-    // but MajorityVote runs VerifyOnly which needs only 4 requests).
+    // but MajorityVote needs only four initial dispatches).
     let mut fourth = cfg.models[0].clone();
     fourth.id = "mistral".to_string();
     fourth.name = "Mistral-7B".to_string();
@@ -2806,12 +3124,21 @@ async fn p2_10_majority_vote_picks_cluster_and_counts_all_llm_request_tokens_and
     assert_eq!(single.accuracy_mean, Some(0.5));
     assert!((single.mean_tokens - 15.0).abs() < 1e-9);
 
-    // MajorityVote runs all 4 models under VerifyOnly without tripping rule 21;
-    // quorum (`min_successful_generations = 3`) cancels the 4th in-flight request
-    // (excluded from `run_tokens` = 3 * 15 = 45.0) and selects the majority cluster.
+    // MajorityVote includes the slow fourth model and selects the largest cluster.
     assert_eq!(majority.task_success_rate_mean, 1.0);
     assert_eq!(majority.accuracy_mean, Some(1.0));
-    assert!((majority.mean_tokens - 45.0).abs() < 1e-9);
+    assert!((majority.mean_tokens - 60.0).abs() < 1e-9);
+    let rows = std::fs::read_to_string(dir.join("majority_vote-runs.jsonl")).unwrap();
+    for line in rows.lines() {
+        let entry: crate::dataset::ComparisonRecord = serde_json::from_str(line).unwrap();
+        let run_id = entry.record.run_id;
+        let stored = storage::load_result(&converge.engine.pool, run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.answer, entry.record.answer);
+        assert_eq!(converge.replay(run_id).await.unwrap(), stored);
+    }
     assert!((majority.improvement_rate_vs_single_pp - 50.0).abs() < 1e-9);
 
     // AdaptiveHybrid includes review (and synthesis if triggered) tokens from llm_requests,
@@ -3107,6 +3434,24 @@ async fn verify_only_repair_stops_at_max_rounds_when_all_attempts_fail() {
 }
 
 struct JsonAndCommandProvider;
+
+#[tokio::test]
+async fn an_unsupported_schema_stops_before_the_first_provider_call() {
+    let path = temp_path();
+    let mut cfg = config(&path);
+    cfg.validators.enabled = vec!["json-schema".to_owned()];
+    let provider = Arc::new(Scripted {
+        calls: Mutex::new(0),
+    });
+    let converge = engine_with(&path, cfg, provider.clone()).await;
+    let mut task = Task::new("Return a name beginning with A");
+    task.expected_output = Some(r#"{"pattern":"^A"}"#.to_owned());
+    let err = converge.execute(task).await.unwrap_err();
+    assert_eq!(err.exit_code(), ExitCode::ConfigInvalid);
+    assert!(err.to_string().contains("$.pattern"));
+    assert_eq!(*provider.calls.lock().unwrap(), 0);
+    close_databases(&[&converge.engine.pool], &path).await;
+}
 
 #[async_trait::async_trait]
 impl ModelProvider for JsonAndCommandProvider {
@@ -4122,6 +4467,161 @@ async fn execute_stream_emits_generation_context_overflow_event() {
     close_databases(&[&converge.engine.pool], &path).await;
 }
 
+/// §7.7: a resumed round answers from the recorded replies. The provider is not called for a
+/// request that already succeeded, and no `llm_requests` row is added. Only a row left
+/// `pending` by a hard crash is sent again.
+#[tokio::test]
+async fn resume_reuses_recorded_answers_without_new_calls_or_rows() {
+    let path = temp_path();
+    let provider = Arc::new(Scripted {
+        calls: Mutex::new(0),
+    });
+    let typed: Arc<dyn ModelProvider> = provider.clone();
+    let converge = Converge {
+        engine: Arc::new(Engine {
+            pool: storage::open(&path).await.unwrap(),
+            provider: typed,
+            config: config(&path),
+            interrupted: Arc::new(AtomicBool::new(false)),
+            validators: Default::default(),
+            event_sinks: Default::default(),
+            token_estimator: std::sync::RwLock::new(Arc::new(
+                crate::budget::ConservativeByteEstimator,
+            )),
+            profiles: Default::default(),
+        }),
+    };
+    let pool = converge.engine.pool.clone();
+    let result = converge
+        .execute(Task::new("Summarize the incident report"))
+        .await
+        .unwrap();
+    let run_id = result.run_id;
+    let rows = requests(&pool).await;
+
+    // A crash after the requests were recorded but before the round's derived rows: the
+    // checkpoint names round 1 and the replies are the only thing that survived.
+    for statement in [
+        "DELETE FROM results WHERE run_id = ?1",
+        "DELETE FROM evaluations WHERE run_id = ?1",
+        "DELETE FROM review_sessions WHERE run_id = ?1",
+        "DELETE FROM candidates WHERE run_id = ?1",
+        "UPDATE runs SET status = 'running', current_round = 1, ended_at = NULL, \
+         termination = NULL WHERE id = ?1",
+    ] {
+        sqlx::query(statement)
+            .bind(run_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let before = *provider.calls.lock().unwrap();
+
+    assert_eq!(converge.resume(run_id).await.unwrap(), result);
+
+    assert_eq!(
+        *provider.calls.lock().unwrap(),
+        before,
+        "a recorded round sends nothing again: answers are reused and cancellations are not retried"
+    );
+    assert_eq!(requests(&pool).await, rows, "reuse adds no request row");
+
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+/// §7.7: a request the quorum cancelled is not retried on resume — its abort is already
+/// counted, and the round reached its quorum without it.
+#[tokio::test]
+async fn a_cancelled_request_is_not_sent_again() {
+    let path = temp_path();
+    let pool = storage::open(&path).await.unwrap();
+    let task = Task::new("Summarize the incident report");
+    let run_id = Uuid::new_v4();
+    storage::insert_task(&pool, &task).await.unwrap();
+    storage::insert_run(
+        &pool,
+        &storage::NewRun {
+            run_id,
+            task: &task,
+            profile_snapshot: "{}",
+            config_snapshot: "{}",
+            prompt_template_version: "1",
+            prompt_template_snapshot: "{}",
+            rubric_snapshot: "{}",
+            seed: 42,
+            temperature: 0.2,
+            config_hash: "sha256:0",
+            started_at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    let record = crate::request::Record {
+        run_id,
+        phase: storage::LlmPhase::Generation,
+        job: storage::Job::Round,
+        round: 1,
+        model_id: "qwen",
+    };
+    storage::save_llm_request(
+        &pool,
+        &storage::LlmRequestRecord {
+            run_id,
+            phase: storage::LlmPhase::Generation,
+            job: storage::Job::Round,
+            round: 1,
+            model_id: "qwen",
+            idempotency_key: &record.idempotency_key(),
+            request_json: "{}",
+            response_json: None,
+            input_tokens: None,
+            output_tokens: None,
+            latency_ms: None,
+            status: storage::RequestStatus::Cancelled,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    let provider = Scripted {
+        calls: Mutex::new(0),
+    };
+
+    let error = crate::request::generate(
+        &pool,
+        &provider,
+        &record,
+        GenerationRequest {
+            model: "Qwen2.5-3B".to_string(),
+            system_prompt: "system".to_string(),
+            user_prompt: "user".to_string(),
+            temperature: 0.2,
+            max_output_tokens: 16,
+            seed: Some(42),
+            response_format: None,
+            endpoint_id: Some("qwen".to_string()),
+        },
+        crate::request::Policy {
+            cache_only: false,
+            max_requests: 59,
+            max_total_tokens: 200_000,
+            request_timeout: Duration::from_secs(5),
+            max_retries: 0,
+        },
+        &crate::budget::ConservativeByteEstimator,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(error, ConvergeError::Provider(ProviderError::Cancelled)),
+        "{error}"
+    );
+    assert_eq!(*provider.calls.lock().unwrap(), 0, "no provider call");
+
+    close_databases(&[&pool], &path).await;
+}
+
 fn candidate_with_tokens(run_id: Uuid, input: u64, output: u64) -> Candidate {
     Candidate {
         id: Uuid::new_v4(),
@@ -4227,4 +4727,304 @@ async fn a_json_schema_expected_output_is_not_ground_truth_for_profiles() {
         "a schema must not be compared with the candidate text"
     );
     close_databases(&[&converge.engine.pool], &path).await;
+}
+
+/// Answers at once, except for `mistral`, which waits long enough for the quorum to abort it.
+struct SlowFourth {
+    calls: Mutex<usize>,
+    dispatched: tokio::sync::Barrier,
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for SlowFourth {
+    async fn generate(
+        &self,
+        request: GenerationRequest,
+    ) -> Result<converge_providers::GenerationResponse, ProviderError> {
+        *self.calls.lock().unwrap() += 1;
+        self.dispatched.wait().await;
+        if request.model.contains("Mistral") {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        Ok(converge_providers::GenerationResponse {
+            content: format!("answer from {}", request.model),
+            finish_reason: FinishReason::Stop,
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            latency_ms: 1,
+        })
+    }
+
+    async fn health_check(&self) -> Result<ProviderHealth, ProviderError> {
+        Ok(ProviderHealth {
+            healthy: true,
+            latency_ms: Some(0),
+            message: None,
+        })
+    }
+}
+
+/// §7.2/§8.3: a request the quorum cancelled was opened, so it counts against the cap. Four
+/// generation requests open, three answer, the fourth is aborted: the run is charged 4
+/// requests and 45 tokens, and it still converges.
+#[tokio::test]
+async fn a_quorum_cancelled_request_is_charged_and_the_run_converges() {
+    let path = temp_path();
+    let provider = Arc::new(SlowFourth {
+        calls: Mutex::new(0),
+        dispatched: tokio::sync::Barrier::new(4),
+    });
+    let typed: Arc<dyn ModelProvider> = provider.clone();
+    let mut cfg = config(&path);
+    cfg.budget.max_rounds = 1;
+    cfg.budget.max_models = 4;
+    cfg.orchestration.initial_models = 4;
+    cfg.orchestration.min_successful_generations = 3;
+    let mut fourth = cfg.models[0].clone();
+    fourth.id = "mistral".to_string();
+    fourth.model_name = "Mistral-7B".to_string();
+    fourth.family = "mistral".to_string();
+    fourth.endpoint = "http://127.0.0.1:8003/v1".to_string();
+    cfg.models.push(fourth);
+
+    let converge = Converge {
+        engine: Arc::new(Engine {
+            pool: storage::open(&path).await.unwrap(),
+            provider: typed,
+            config: cfg,
+            interrupted: Arc::new(AtomicBool::new(false)),
+            validators: Default::default(),
+            event_sinks: Default::default(),
+            token_estimator: std::sync::RwLock::new(Arc::new(
+                crate::budget::ConservativeByteEstimator,
+            )),
+            profiles: Default::default(),
+        }),
+    };
+    let mut task = Task::new("Summarize the incident report");
+    task.consensus_mode = converge_models::ConsensusMode::VerifyOnly;
+
+    let result = converge.execute(task).await.unwrap();
+
+    // §5: three answers reach the quorum, so the zero-review round converges.
+    assert_eq!(result.termination, TerminationReason::Converged);
+
+    // §8.3: the fourth request was opened and then aborted; its row is `cancelled`.
+    let rows = storage::load_llm_requests(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4, "one row per opened generation request");
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.status == storage::RequestStatus::Success)
+            .count(),
+        3
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.status == storage::RequestStatus::Cancelled)
+            .count(),
+        1,
+        "the quorum cancelled exactly one request"
+    );
+
+    // §7.2: the cancelled row counts too, so the ledger reports 4 requests and the
+    // three answered requests' tokens (3 x (10 + 5)); the aborted one reported none.
+    let spent = storage::spent(&converge.engine.pool, result.run_id)
+        .await
+        .unwrap();
+    assert_eq!(spent.requests, 4, "the cancelled request is charged");
+    assert_eq!(spent.tokens, 45);
+
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+/// §7.2/§7.7: two candidates and two reviewers, one of them (`qwen`) with a recorded review
+/// row. The phase's `max_requests` is the caller's, so a test can leave it with room or with
+/// none. Returns the provider, the sessions and the run's pool.
+async fn review_phase_with_a_recorded_row(
+    path: &Path,
+    max_requests: u32,
+    malformed: bool,
+) -> (Arc<Scripted>, Vec<ReviewSession>, sqlx::SqlitePool) {
+    let pool = storage::open(path).await.unwrap();
+    let provider = Arc::new(Scripted {
+        calls: Mutex::new(0),
+    });
+    let typed: Arc<dyn ModelProvider> = provider.clone();
+    let engine = Engine {
+        pool: pool.clone(),
+        provider: typed,
+        config: config(path),
+        interrupted: Arc::new(AtomicBool::new(false)),
+        validators: Default::default(),
+        event_sinks: Default::default(),
+        token_estimator: std::sync::RwLock::new(Arc::new(crate::budget::ConservativeByteEstimator)),
+        profiles: Default::default(),
+    };
+    let task = Task::new("Summarize the incident report");
+    let run_id = Uuid::new_v4();
+    storage::insert_task(&pool, &task).await.unwrap();
+    storage::insert_run(
+        &pool,
+        &storage::NewRun {
+            run_id,
+            task: &task,
+            profile_snapshot: "{}",
+            config_snapshot: "{}",
+            prompt_template_version: "1",
+            prompt_template_snapshot: "{}",
+            rubric_snapshot: "{}",
+            seed: 42,
+            temperature: 0.2,
+            config_hash: "sha256:0",
+            started_at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut candidates = [
+        candidate_with_tokens(run_id, 10, 5),
+        candidate_with_tokens(run_id, 10, 5),
+    ];
+    candidates[1].model_id = "gemma".to_string();
+    storage::save_candidates(&pool, &candidates).await.unwrap();
+
+    // §7.2: the recorded row is charged in `spent`, so the cap decides the room.
+    let mut budget = engine.config.resolve_budget(None, None).unwrap();
+    budget.max_requests = max_requests;
+    let key = crate::request::Record {
+        run_id,
+        phase: storage::LlmPhase::Review,
+        job: storage::Job::Reeval,
+        round: 1,
+        model_id: "qwen",
+    }
+    .idempotency_key();
+    let seen = candidates[1].id;
+    let answer = serde_json::json!({
+        "ranking": [{ "rank": 0, "candidate_ids": [seen] }],
+        "scores": [{ "candidate_id": seen, "correctness": 8, "completeness": 8,
+                     "reasoning": 8, "practicality": 8 }],
+        "confidence": 0.9,
+    })
+    .to_string();
+    // §7.7: the row carries the whole answer, so the replay needs no provider call.
+    let recorded = serde_json::to_string(&converge_providers::GenerationResponse {
+        content: if malformed {
+            "malformed review".to_owned()
+        } else {
+            answer
+        },
+        finish_reason: FinishReason::Stop,
+        input_tokens: Some(10),
+        output_tokens: Some(5),
+        latency_ms: 1,
+    })
+    .unwrap();
+    storage::save_llm_request(
+        &pool,
+        &storage::LlmRequestRecord {
+            run_id,
+            phase: storage::LlmPhase::Review,
+            job: storage::Job::Reeval,
+            round: 1,
+            model_id: "qwen",
+            idempotency_key: &key,
+            request_json: "{}",
+            response_json: Some(&recorded),
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            latency_ms: Some(1),
+            status: storage::RequestStatus::Success,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let reviewers: Vec<converge_models::ModelConfig> =
+        engine.config.enabled_models().take(2).cloned().collect();
+    let keep = std::collections::BTreeSet::from([candidates[0].id, candidates[1].id]);
+    let rubric = crate::rubric::Rubric::resolve(task.task_type, &engine.config.consensus).unwrap();
+    let sessions = engine
+        .review(&super::phases::ReviewRound {
+            profiles: &BTreeMap::new(),
+            run_id,
+            round: 1,
+            task: &task,
+            reviewers: &reviewers,
+            candidates: &candidates,
+            previous: None,
+            rubric: &rubric,
+            max_output_tokens: 64,
+            keep: Some(&keep),
+            budget: &budget,
+            seed: 42,
+            temperature: 0.2,
+        })
+        .await
+        .unwrap();
+    (provider, sessions, pool)
+}
+
+/// §7.2/§7.7: with the run's cap already spent, the review phase opens no new request, but a
+/// job whose row an earlier attempt recorded still answers from that row and costs nothing.
+#[tokio::test]
+async fn a_phase_with_no_room_reuses_a_recorded_row() {
+    let path = temp_path();
+    let (provider, sessions, pool) = review_phase_with_a_recorded_row(&path, 1, false).await;
+
+    assert_eq!(
+        sessions.len(),
+        1,
+        "the other reviewer has no room and no row"
+    );
+    assert_eq!(
+        sessions[0].reviewer_id, "qwen",
+        "the recorded job still answers"
+    );
+    assert_eq!(
+        *provider.calls.lock().unwrap(),
+        0,
+        "no provider request was opened"
+    );
+    assert_eq!(requests(&pool).await, 1, "no request row was added");
+
+    close_databases(&[&pool], &path).await;
+}
+
+/// §7.2: a row an earlier attempt recorded is charged in `spent` and answered without a
+/// request, so it must not also take room from the phase.
+#[tokio::test]
+async fn a_recorded_row_does_not_use_room() {
+    let path = temp_path();
+    let (provider, sessions, pool) = review_phase_with_a_recorded_row(&path, 2, false).await;
+
+    assert_eq!(
+        sessions.len(),
+        2,
+        "the recorded row leaves the second reviewer its room"
+    );
+    assert_eq!(sessions[1].reviewer_id, "gemma");
+    assert_eq!(
+        *provider.calls.lock().unwrap(),
+        1,
+        "only the reviewer without a row is asked"
+    );
+    assert_eq!(requests(&pool).await, 2, "one new request row");
+
+    close_databases(&[&pool], &path).await;
+}
+
+#[tokio::test]
+async fn review_and_format_repair_share_the_same_last_dispatch_slot() {
+    let path = temp_path();
+    let (provider, sessions, pool) = review_phase_with_a_recorded_row(&path, 2, true).await;
+
+    assert_eq!(*provider.calls.lock().unwrap(), 1);
+    assert_eq!(requests(&pool).await, 2);
+    assert_eq!(sessions.len(), 1);
+
+    close_databases(&[&pool], &path).await;
 }

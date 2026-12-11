@@ -130,6 +130,16 @@ Validates end-to-end pipeline wiring only; mock output never constitutes gate ev
 
 The machine-readable source of truth is **`results/phase0/gate.json` → `decision`**; the exit code mirrors it (`make` collapses 10 and 11 to 2, so CI calls the binary or `scripts/phase0-gate.sh` directly).
 
+## Docker scorer check
+
+Run the CI integration check with a Docker daemon and access to the pinned image.
+
+```bash
+cargo test -p converge-bench-phase0 --locked docker_scorer_removes_a_timed_out_container -- --ignored
+```
+
+The test checks a passing solution and verifies that a timed-out named container is removed. The scorer applies a one-CPU, 256 MiB and 128-process limit.
+
 ## CI Target
 
 CI (`lint` + `test` jobs) enforces the gate's contracts (`fmt`, `clippy -D warnings`, no `anyhow` on the library surface, `cargo test --workspace` including §14 tests 51–54 and `P0-09` oracle parity, `deny`, and symbol/term checks). Running the gate itself post-benchmark is a single command: `bash scripts/phase0-gate.sh`.

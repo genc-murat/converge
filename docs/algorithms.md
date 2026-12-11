@@ -81,9 +81,9 @@ Executed once after stopping in `Hybrid` mode only (skipped when `consensus.synt
 ## 10. Budget and Timeouts
 
 - Request floor: `4·m_eff·max_rounds + 1 + min(3, m_eff−1)` (recommended default: floor + 20 reserve).
-- Retries, format repairs, and added reviewers consume from `max_requests`; exhausting the reserve halts portfolio growth and sets `budget_exhausted` without overriding normal termination.
+- Each provider dispatch consumes from `max_requests`, including retries and format repairs. The separate growth reserve governs portfolio growth and can set the `budget_exhausted` flag.
 - Token estimation uses `ConservativeByteEstimator` (`est_tokens(text) = ceil(utf8_byte_len / 3) + 8` per message plus 16 prompt overhead) or `SubwordHeuristicEstimator` when configured via `Converge::set_token_estimator`. If `est_prompt + max_output_tokens > context_window`, `max_output_tokens` is lowered; below `256` raises `context_overflow`.
-- `max_total_tokens` is checked on completion and yields `BudgetExhausted` if exceeded.
+- `max_total_tokens` uses reported usage and stored estimates for missing counters. The engine checks observed spending before dispatch. Responses already in flight can raise the final total above the ceiling.
 - `run_timeout_seconds` bounds the entire run across phase transitions (`Timeout`, exit 5).
 
 ## 11. Determinism

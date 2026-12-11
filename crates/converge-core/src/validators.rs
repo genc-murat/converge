@@ -24,7 +24,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use converge_models::{Candidate, CheckStatus, Task, TaskType, ValidationCheck, ValidationState};
+use converge_models::{
+    Candidate, CheckStatus, ConvergeError, Task, TaskType, ValidationCheck, ValidationState,
+};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -795,26 +797,6 @@ pub struct JsonSchemaValidator {
     pub schema: Option<Value>,
 }
 
-const SCHEMA_KEYWORDS: [&str; 17] = [
-    "$schema",
-    "type",
-    "properties",
-    "required",
-    "items",
-    "enum",
-    "const",
-    "anyOf",
-    "oneOf",
-    "allOf",
-    "not",
-    "minimum",
-    "maximum",
-    "minLength",
-    "maxLength",
-    "minItems",
-    "maxItems",
-];
-
 impl JsonSchemaValidator {
     pub const NAME: &'static str = "json-schema";
 
@@ -836,33 +818,19 @@ impl JsonSchemaValidator {
         let schema = if let Some(schema) = &self.schema {
             schema
         } else {
-            let Some(raw) = task.expected_output.as_deref() else {
-                return check(
-                    Self::NAME,
-                    CheckStatus::Skipped,
-                    "no JSON schema in task.expected_output",
-                );
-            };
-            let parsed: Value = match serde_json::from_str(extract_json_slice(raw)) {
-                Ok(value) => value,
-                Err(_) => {
-                    return check(
-                        Self::NAME,
-                        CheckStatus::Skipped,
-                        "task.expected_output is not a JSON schema",
-                    );
-                }
-            };
-            if !has_schema_keywords(&parsed) {
+            let Some(parsed) = task_schema(task) else {
                 return check(
                     Self::NAME,
                     CheckStatus::Skipped,
                     "task.expected_output has no JSON Schema keywords",
                 );
-            }
+            };
             owned_schema = parsed;
             &owned_schema
         };
+        if let Err(err) = check_schema_shape(schema, "$") {
+            return check(Self::NAME, CheckStatus::Error, &err.to_string());
+        }
 
         let candidate_json: Value = match parse_candidate_json(&candidate.content) {
             Ok(value) => value,
@@ -916,9 +884,182 @@ pub fn is_json_schema(text: &str) -> bool {
 
 fn has_schema_keywords(value: &Value) -> bool {
     value.as_object().is_some_and(|obj| {
-        SCHEMA_KEYWORDS.iter().any(|kw| obj.contains_key(*kw))
-            || obj.contains_key("additionalProperties")
+        obj.keys().any(|key| {
+            schema_keyword(key).is_some_and(|kind| !matches!(kind, SchemaKeyword::Annotation))
+                || matches!(
+                    key.as_str(),
+                    "const"
+                        | "$ref"
+                        | "$defs"
+                        | "definitions"
+                        | "pattern"
+                        | "patternProperties"
+                        | "format"
+                        | "multipleOf"
+                        | "prefixItems"
+                        | "contains"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "dependentRequired"
+                        | "dependentSchemas"
+                        | "propertyNames"
+                        | "unevaluatedProperties"
+                        | "unevaluatedItems"
+                        | "$dynamicRef"
+                        | "dependencies"
+                        | "additionalItems"
+                        | "maxContains"
+                        | "minContains"
+                        | "contentSchema"
+                        | "contentEncoding"
+                        | "contentMediaType"
+                )
+        })
     })
+}
+
+fn task_schema(task: &Task) -> Option<Value> {
+    let raw = task.expected_output.as_deref()?;
+    let parsed = serde_json::from_str(extract_json_slice(raw)).ok()?;
+    has_schema_keywords(&parsed).then_some(parsed)
+}
+
+pub(crate) fn check_task_schema(task: &Task) -> Result<(), ConvergeError> {
+    if let Some(schema) = task_schema(task) {
+        check_schema_shape(&schema, "$")?;
+    }
+    Ok(())
+}
+
+/// Checks that an explicitly supplied schema uses the keywords supported by Converge.
+pub fn validate_json_schema(schema: &Value) -> Result<(), ConvergeError> {
+    if !schema.is_object() {
+        return Err(ConvergeError::Config(
+            "schema must be a JSON object".to_owned(),
+        ));
+    }
+    check_schema_shape(schema, "$")?;
+    if !has_schema_keywords(schema) {
+        return Err(ConvergeError::Config(
+            "schema has no JSON Schema keywords".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+enum SchemaKeyword {
+    Annotation,
+    Dialect,
+    Type,
+    Strings,
+    Number,
+    Count,
+    Boolean,
+    Values,
+    Properties,
+    Schema,
+    Schemas,
+}
+
+fn schema_keyword(key: &str) -> Option<SchemaKeyword> {
+    use SchemaKeyword::*;
+    Some(match key {
+        "$schema" => Dialect,
+        "$id" | "$comment" | "title" | "description" | "default" | "examples" | "readOnly"
+        | "writeOnly" | "deprecated" | "const" => Annotation,
+        "type" => Type,
+        "required" => Strings,
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => Number,
+        "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" => {
+            Count
+        }
+        "uniqueItems" => Boolean,
+        "enum" => Values,
+        "properties" => Properties,
+        "items" | "additionalProperties" | "not" => Schema,
+        "allOf" | "anyOf" | "oneOf" => Schemas,
+        _ => return None,
+    })
+}
+
+fn check_schema_shape(schema: &Value, path: &str) -> Result<(), ConvergeError> {
+    if schema.is_boolean() {
+        return Ok(());
+    }
+    let object = schema.as_object().ok_or_else(|| {
+        ConvergeError::Config(format!("{path}: expected a schema object or boolean"))
+    })?;
+    for (key, value) in object {
+        use SchemaKeyword::*;
+        let child = format!("{path}.{key}");
+        let valid_type = |value: &Value| {
+            matches!(
+                value.as_str(),
+                Some("object" | "array" | "string" | "boolean" | "null" | "number" | "integer")
+            )
+        };
+        let valid = match schema_keyword(key) {
+            None => {
+                return Err(ConvergeError::Config(format!(
+                    "{child}: unsupported JSON Schema keyword"
+                )));
+            }
+            Some(Annotation) => true,
+            Some(Dialect) => value.as_str().is_some_and(|uri| {
+                matches!(
+                    uri.trim_end_matches('#'),
+                    "https://json-schema.org/draft/2020-12/schema"
+                        | "https://json-schema.org/draft/2019-09/schema"
+                        | "http://json-schema.org/draft-07/schema"
+                        | "https://json-schema.org/draft-07/schema"
+                )
+            }),
+            Some(Type) => {
+                valid_type(value)
+                    || value
+                        .as_array()
+                        .is_some_and(|types| !types.is_empty() && types.iter().all(valid_type))
+            }
+            Some(Strings) => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string)),
+            Some(Number) => value.is_number(),
+            Some(Count) => value.as_u64().is_some(),
+            Some(Boolean) => value.is_boolean(),
+            Some(Values) => value.as_array().is_some_and(|items| !items.is_empty()),
+            Some(Properties) => {
+                if let Some(properties) = value.as_object() {
+                    for (name, sub) in properties {
+                        check_schema_shape(sub, &format!("{child}.{name}"))?;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(Schema) => {
+                check_schema_shape(value, &child)?;
+                true
+            }
+            Some(Schemas) => {
+                if let Some(items) = value.as_array().filter(|items| !items.is_empty()) {
+                    for (index, sub) in items.iter().enumerate() {
+                        check_schema_shape(sub, &format!("{child}[{index}]"))?;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !valid {
+            return Err(ConvergeError::Config(format!(
+                "{child}: invalid JSON Schema keyword value"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn extract_json_slice(content: &str) -> &str {
@@ -984,6 +1125,9 @@ fn json_type_matches(value: &Value, expected: &str) -> bool {
 }
 
 fn validate_json_value(value: &Value, schema: &Value, path: &str, errors: &mut Vec<String>) {
+    if schema.as_bool() == Some(false) {
+        errors.push(format!("{path}: rejected by a false schema"));
+    }
     let Some(obj) = schema.as_object() else {
         return;
     };
@@ -1118,10 +1262,8 @@ fn validate_json_value(value: &Value, schema: &Value, path: &str, errors: &mut V
             }
         }
         if let Some(item_schema) = obj.get("items") {
-            if item_schema.is_object() {
-                for (idx, item) in items.iter().enumerate() {
-                    validate_json_value(item, item_schema, &format!("{path}[{idx}]"), errors);
-                }
+            for (idx, item) in items.iter().enumerate() {
+                validate_json_value(item, item_schema, &format!("{path}[{idx}]"), errors);
             }
         }
     }
@@ -1373,7 +1515,23 @@ mod tests {
         assert!(is_json_schema(r#"{"type":"object"}"#));
         assert!(is_json_schema("```json\n{\"type\":\"string\"}\n```"));
         assert!(!is_json_schema(r#"{"answer":4}"#));
+        assert!(!is_json_schema(r#"{"title":"A reference answer"}"#));
         assert!(!is_json_schema("1,234.50"));
+    }
+
+    #[test]
+    fn schema_shape_rejects_unknown_nested_assertions_and_malformed_types() {
+        let schema = serde_json::json!({"properties": {"name": {"pattern": "^A"}}});
+        let error = validate_json_schema(&schema).unwrap_err();
+        assert!(error.to_string().contains("$.properties.name.pattern"));
+        let validator = JsonSchemaValidator::with_schema(schema);
+        let check = validator.check(&candidate(r#"{"name":"B"}"#), &task(TaskType::Generation));
+        assert_eq!(check.status, CheckStatus::Error);
+        assert!(validate_json_schema(&serde_json::json!({"type":"str"})).is_err());
+
+        let validator = JsonSchemaValidator::with_schema(serde_json::json!({"items": false}));
+        let check = validator.check(&candidate("[1]"), &task(TaskType::Generation));
+        assert_eq!(check.status, CheckStatus::Failed);
     }
     use chrono::Utc;
     use converge_models::{CandidateKind, FinishReason, TaskType, TokenUsage};

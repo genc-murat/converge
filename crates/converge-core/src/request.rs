@@ -31,6 +31,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// The §8.3 limits of one logical request.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Policy {
+    pub cache_only: bool,
+    pub max_requests: u32,
+    pub max_total_tokens: u64,
     /// `request_timeout_seconds`, applied to each attempt.
     pub request_timeout: Duration,
     /// `[network].max_retries`: attempts after the first.
@@ -112,24 +115,39 @@ pub(crate) fn apply_context_window(
 /// §8.3: the row is written before the request starts, so a crash or a quorum abort
 /// leaves the request visible as `pending` instead of missing. The round opens every
 /// request it is about to send, which is also what lets it mark the aborted ones
-/// `cancelled` whatever the scheduler does.
+/// `cancelled` whatever the scheduler does. §7.7: the write carries no answer, so it leaves
+/// a recorded one in place for the resumed round. Returns `true` when the row is new, so the
+/// round counts only the request it just charged (§7.2).
 pub(crate) async fn prepare(
     pool: &SqlitePool,
     record: &Record<'_>,
     request: &GenerationRequest,
-) -> Result<(), ConvergeError> {
+) -> Result<bool, ConvergeError> {
     let request_json = serde_json::to_string(request)
         .map_err(|err| ConvergeError::Storage(format!("cannot record the request: {err}")))?;
-    write(
+    storage::open_llm_request(
         pool,
-        record,
-        &record.idempotency_key(),
-        &request_json,
-        RequestStatus::Pending,
-        None,
-        None,
+        &pending(record, &record.idempotency_key(), &request_json),
     )
     .await
+}
+
+fn pending<'a>(record: &Record<'a>, key: &'a str, request_json: &'a str) -> LlmRequestRecord<'a> {
+    LlmRequestRecord {
+        run_id: record.run_id,
+        phase: record.phase,
+        job: record.job,
+        round: record.round,
+        model_id: record.model_id,
+        idempotency_key: key,
+        request_json,
+        response_json: None,
+        input_tokens: None,
+        output_tokens: None,
+        latency_ms: None,
+        status: RequestStatus::Pending,
+        created_at: Utc::now(),
+    }
 }
 
 /// Runs one logical request whose row [`prepare`] already wrote: the attempts and the
@@ -144,13 +162,57 @@ pub(crate) async fn generate(
     record: &Record<'_>,
     request: GenerationRequest,
     policy: Policy,
+    estimator: &dyn TokenEstimator,
 ) -> Result<GenerationResponse, ConvergeError> {
     let key = record.idempotency_key();
     let request_json = serde_json::to_string(&request)
         .map_err(|err| ConvergeError::Storage(format!("cannot record the request: {err}")))?;
 
+    // §7.7: a resumed round reuses what the earlier attempt recorded, so the request count
+    // does not grow. A request the quorum cancelled is not sent again: its abort is already
+    // counted, and the round reached its quorum without it.
+    if let Some(recorded) = storage::recorded_request(pool, record.run_id, &key).await? {
+        match recorded.status {
+            RequestStatus::Cancelled => {
+                return Err(ConvergeError::Provider(ProviderError::Cancelled));
+            }
+            RequestStatus::Success => {
+                if let Some(response) = recorded_answer(&recorded, record.model_id) {
+                    return Ok(response);
+                }
+            }
+            RequestStatus::Pending | RequestStatus::Failed => {}
+        }
+    }
+
+    if policy.cache_only {
+        return Err(ConvergeError::BudgetExhausted);
+    }
+
+    let row = pending(record, &key, &request_json);
     let mut attempt = 1;
     loop {
+        let dispatch = storage::begin_attempt(
+            pool,
+            &row,
+            (policy.max_requests, policy.max_total_tokens),
+            estimator,
+        )
+        .await?;
+        if dispatch > 1 {
+            let payload = serde_json::json!({ "attempt_no": dispatch }).to_string();
+            storage::append_event(
+                pool,
+                &RunEvent {
+                    run_id: record.run_id,
+                    round: Some(record.round),
+                    kind: "retry_attempted",
+                    payload: &payload,
+                    created_at: Utc::now(),
+                },
+            )
+            .await?;
+        }
         let started = Instant::now();
         let outcome =
             match tokio::time::timeout(policy.request_timeout, provider.generate(request.clone()))
@@ -163,58 +225,76 @@ pub(crate) async fn generate(
 
         match outcome {
             Ok(response) => {
-                write(
+                let estimated = (
+                    response.input_tokens.is_none().then(|| {
+                        crate::budget::est_prompt_with(
+                            estimator,
+                            &request.system_prompt,
+                            &request.user_prompt,
+                        )
+                    }),
+                    response
+                        .output_tokens
+                        .is_none()
+                        .then(|| estimator.estimate(&response.content)),
+                );
+                let response_json = serde_json::to_string(&response).map_err(|err| {
+                    ConvergeError::Storage(format!("cannot record the response: {err}"))
+                })?;
+                storage::save_llm_response(
                     pool,
-                    record,
-                    &key,
-                    &request_json,
-                    RequestStatus::Success,
-                    Some(&response),
-                    Some(latency_ms),
+                    &LlmRequestRecord {
+                        response_json: Some(&response_json),
+                        input_tokens: response.input_tokens,
+                        output_tokens: response.output_tokens,
+                        latency_ms: Some(latency_ms),
+                        status: RequestStatus::Success,
+                        ..row
+                    },
+                    estimated,
                 )
                 .await?;
                 return Ok(response);
             }
-            Err(err) if attempt <= policy.max_retries && err.is_retryable() => {
-                write(
+            Err(err) => {
+                storage::save_llm_request(
                     pool,
-                    record,
-                    &key,
-                    &request_json,
-                    RequestStatus::Failed,
-                    None,
-                    Some(latency_ms),
-                )
-                .await?;
-                let next = attempt + 1;
-                let payload = serde_json::json!({ "attempt_no": next }).to_string();
-                storage::append_event(
-                    pool,
-                    &RunEvent {
-                        run_id: record.run_id,
-                        round: Some(record.round),
-                        kind: "retry_attempted",
-                        payload: &payload,
-                        created_at: Utc::now(),
+                    &LlmRequestRecord {
+                        status: RequestStatus::Failed,
+                        latency_ms: Some(latency_ms),
+                        ..row
                     },
                 )
                 .await?;
+                if attempt > policy.max_retries || !err.is_retryable() {
+                    return Err(ConvergeError::Provider(err));
+                }
                 tokio::time::sleep(backoff(attempt, &err)).await;
-                attempt = next;
+                attempt += 1;
             }
-            Err(err) => {
-                write(
-                    pool,
-                    record,
-                    &key,
-                    &request_json,
-                    RequestStatus::Failed,
-                    None,
-                    Some(latency_ms),
-                )
-                .await?;
-                return Err(ConvergeError::Provider(err));
-            }
+        }
+    }
+}
+
+/// §7.7: the answer a `success` row carries, or `None` when it is missing or unreadable,
+/// so the request is sent again.
+fn recorded_answer(
+    recorded: &storage::RecordedRequest,
+    model_id: &str,
+) -> Option<GenerationResponse> {
+    let answer = recorded
+        .response_json
+        .as_deref()
+        .filter(|it| !it.is_empty())?;
+    match serde_json::from_str(answer) {
+        Ok(response) => Some(response),
+        Err(err) => {
+            tracing::warn!(
+                model = %model_id,
+                %err,
+                "recorded answer is unreadable; sending the request again"
+            );
+            None
         }
     }
 }
@@ -223,41 +303,6 @@ pub(crate) async fn generate(
 /// and reports `cancelled`.
 pub(crate) async fn cancel(pool: &SqlitePool, record: &Record<'_>) -> Result<(), ConvergeError> {
     storage::cancel_llm_request(pool, record.run_id, &record.idempotency_key()).await
-}
-
-/// One write of the request's row; the first call inserts it, the rest update it.
-async fn write(
-    pool: &SqlitePool,
-    record: &Record<'_>,
-    key: &str,
-    request_json: &str,
-    status: RequestStatus,
-    answer: Option<&GenerationResponse>,
-    latency_ms: Option<u64>,
-) -> Result<(), ConvergeError> {
-    let response_json = answer
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|err| ConvergeError::Storage(format!("cannot record the response: {err}")))?;
-    storage::save_llm_request(
-        pool,
-        &LlmRequestRecord {
-            run_id: record.run_id,
-            phase: record.phase,
-            job: record.job,
-            round: record.round,
-            model_id: record.model_id,
-            idempotency_key: key,
-            request_json,
-            response_json: response_json.as_deref(),
-            input_tokens: answer.and_then(|answer| answer.input_tokens),
-            output_tokens: answer.and_then(|answer| answer.output_tokens),
-            latency_ms,
-            status,
-            created_at: Utc::now(),
-        },
-    )
-    .await
 }
 
 #[cfg(test)]

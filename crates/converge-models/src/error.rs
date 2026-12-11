@@ -21,6 +21,8 @@ pub enum ProviderError {
     RateLimited { retry_after_ms: u64 },
     #[error("unsupported capability: {0}")]
     Unsupported(String),
+    #[error("request was cancelled in an earlier attempt")]
+    Cancelled,
     #[error("provider internal error: {0}")]
     Internal(String),
 }

@@ -1,6 +1,6 @@
 # Architecture
 
-This document summarizes the crate layers, run lifecycle, and persistence model of `converge` v0.5.3. Normative rules live in [`DESIGN.md`](../DESIGN.md) §6–§13; only the current implementation structure is outlined here.
+This document summarizes the crate layers, run lifecycle, and persistence model of `converge` v0.6.0. Normative rules live in [`DESIGN.md`](../DESIGN.md) §6–§13; only the current implementation structure is outlined here.
 
 ## 1. Layers
 
@@ -68,23 +68,23 @@ stop ────► synthesis (Hybrid, once) ─► fallback ─► results + r
 
 - **Task-type default routing (`P0-10` & non-verifiable policy):** With enabled validators, `TaskType::Code` tasks default to `VerifyOnly` via `Config::default_consensus_for`; when all candidates fail validation and `round < max_rounds`, subsequent rounds run direct repair (`revise` with `VALIDATION_FEEDBACK`) skipping peer review. Validator-less `TaskType::Generation` tasks default to `Strategy::SingleBest` under `Adaptive` via `Config::default_strategy_for`; `Analysis` tasks keep `Adaptive` + `Hybrid` (CLI flags `--strategy`/`--consensus` or task files override explicitly). `ConsensusConfig.synthesis_max_quality_gap` skips synthesis on decisive leads, and `early_stop_agreement` enables Round-1 convergence.
 - **Transition stops:** `stop_if_done` checks SIGINT (`interrupted`), `runs.status = cancelled`, and run deadline between phases. Active phases complete cleanly; cancellation returns `Cancelled` (exit 7) and run timeouts persist `failed`/`timeout` (`Timeout`, exit 5). Both leave checkpoints resumable via `runs resume`.
-- **Resume:** Loads `runs.current_round`, `profile_snapshot`, candidates, sessions, `llm_requests.response_json`, and `model_added` events, recomputes the prior `RoundState`, and discards any partial state for `current_round`. Completed runs return the stored result; cancelled runs fail with `Cancelled`.
+- **Resume:** Loads the decision snapshots, earlier completed rounds and cached replies. The checkpoint round can be rebuilt at the request ceiling. Derived records are replaced when the candidate set is recovered. The runtime route configuration must match the recorded portfolio.
 - **Replay:** The decision layer runs as a pure function over recorded config, task, candidates, sessions, and `profile_snapshot` (`Converge::replay_at` opens SQLite directly without building providers or reading API keys). Replies are read from `llm_requests` (`round`, `reeval`, `judge`); any field divergence returns `ReplayMismatch` (exit 8, printed with `--diff`). Matching replay exits 0.
 
 ## 4. Concurrency
 
 - Requests within a phase execute concurrently (generation, reviewers, synthesis judges); permits are bounded per endpoint and globally by `max_parallel_requests`: effective concurrency is `min(endpoint_limit, global)`. Models sharing an endpoint share its semaphore with `endpoint_limit = min(max_concurrency of enabled models on endpoint)`.
 - Storage row ordering is deterministic and independent of response arrival order: jobs are dispatched in fixed round/panel order and results are committed in that order.
-- `max_requests` is enforced before dispatching requests (including retries and format repairs). Token accounting closes once the response is stored or estimated on unreported successes.
+- An atomic SQLite claim enforces `max_requests` before every actual provider dispatch, including retries and format repairs. The ledger preserves observed token usage and estimates missing input and output independently.
 - Before every dispatch (generation, review/judge/format-repair, revision, synthesis), `apply_context_window` checks `est_prompt + max_output_tokens <= context_window` using the active `TokenEstimator`, clamps `max_output_tokens` to `context_window - est_prompt - 64` when needed, and skips the request without writing `llm_requests` (recording `context_overflow`) if fewer than `256` output tokens remain.
 
 ## 5. Persistence
 
-The SQLite schema lives in `migrations/20260101000000_init.sql` across DESIGN §11.1's eight tables: `tasks`, `runs`, `candidates`, `review_sessions`, `evaluations`, `llm_requests`, `run_events`, and `results`. Until v1, the schema remains in a single initial migration; schema edits reject mismatched databases by checksum. Post-v1 schema changes will add incremental migrations.
+The schema uses eight SQLite tables. The immutable initial migration is `migrations/20260101000000_init.sql`. An additive migration records dispatch counts and estimated token counters.
 
 - Without `general.database`, runs use an in-memory SQLite database and persist nothing to disk (§10 rule 20); `runs list/show` and `replay` require `general.database`.
 - Connections run in WAL mode; graceful shutdown and timeouts run `PRAGMA wal_checkpoint(TRUNCATE)`.
-- `runs.status` values: `pending`, `running`, `completed`, `failed`, `cancelled`. `runs.termination` captures §7.7 outcomes; `results` rows exist for completed runs only.
+- The terminal checkpoint and result commit together. `runs.status` includes `pending`, `running`, `completed`, `failed`, and `cancelled`. A budget exhaustion can retain a result when candidates are available.
 
 ## 6. Validation Sandbox
 

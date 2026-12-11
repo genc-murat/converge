@@ -1,10 +1,10 @@
 # Converge
 
-A multi-model consensus runner that sends a task to a portfolio of language models, scores and ranks their candidates through peer reviewers, measures agreement, and optionally synthesizes a single result. Every run is persisted to SQLite; `replay` recomputes the decision identically from the recorded rows, and `runs resume` continues an interrupted run from its last checkpoint.
+A multi-model consensus runner that sends a task to a portfolio of language models, scores and ranks their candidates through peer reviewers, measures agreement, and optionally synthesizes a single result. Every run is recorded in SQLite. `replay` recomputes a compatible decision from the recorded rows, and `runs resume` continues an interrupted run from its checkpoint using the recorded decision configuration.
 
 The normative specification is [`DESIGN.md`](DESIGN.md) (v1.3.26); the implementation checklist is [`TASKS.md`](TASKS.md); the benchmark runbook is [`RUNBOOK.md`](RUNBOOK.md); the profile-seeding specification is [`PROFILE-SEEDING.md`](PROFILE-SEEDING.md). This README covers overview and usage only.
 
-## Status (v0.5.3)
+## Status (v0.6.0)
 
 Release notes: [CHANGELOG.md](CHANGELOG.md).
 
@@ -96,6 +96,13 @@ converge runs cancel <run-id>        # marks a run cancelled; running process ex
 | `converge benchmark …` | Runs the Phase 0 decision gate ([`RUNBOOK.md`](RUNBOOK.md)) |
 | `converge dataset --dataset D --output DIR` | Runs a JSONL dataset line-by-line with incremental `runs.jsonl` + `report.md`; `--limit`, `--strategy`, `--consensus`, `--resume`, `--compare --runs 3` |
 | `converge profile --runs R --output DIR` | Seeds `profiles.json` from gate artifacts; `--arm` (defaults to the baseline arm) |
+
+### Run guarantees
+
+- `max_requests` counts provider dispatches, including retries and format repairs. A saved response can be reused at the cap. Token totals use reported usage and stored estimates for missing counters.
+- `--schema` requires the built-in `json-schema` validator. It supports type, object and array constraints, value and numeric constraints, and schema combinations such as `anyOf`. Unsupported rules such as `pattern` and `$ref` produce a configuration error.
+- Dataset `--resume` reuses records only for matching inputs. Older JSONL records without fingerprints are run again. The majority comparison saves the selected candidate as the run result.
+- Existing SQLite databases receive an additive migration for dispatch and usage accounting.
 
 ## Exit Codes (§9)
 

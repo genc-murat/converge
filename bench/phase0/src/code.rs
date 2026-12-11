@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -26,6 +26,8 @@ const IMAGE: &str =
     "rust:1.85-slim@sha256:9f841bbe9e7d8e37ceb96ed907265a3a0df7f44e3737d0b100e7907a679acb36";
 /// A task that has not finished within this budget scores 0 (§15.1.12).
 const TIMEOUT: Duration = Duration::from_secs(120);
+/// Time allowed for the Docker daemon to remove an interrupted container.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Distinguishes concurrent compilations in the same process.
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -94,71 +96,145 @@ fn measure(task: &Phase0Task, answer: &str) -> f64 {
     }
 }
 
-/// `docker run` the task crate with cargo's output in a log inside it, so the
-/// cleanup above removes both.
+/// Create a named container so the timeout path can remove it through the daemon.
+fn container_command(name: &str, dir: &Path) -> Command {
+    let mount = format!("{}:/task:ro", dir.display());
+    let mut command = Command::new("docker");
+    command.args([
+        "create",
+        "--name",
+        name,
+        "--network",
+        "none",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--cpus",
+        "1",
+        "--memory",
+        "256m",
+        "--pids-limit",
+        "128",
+        // rustc uses /tmp for intermediates and cargo writes its products in /work.
+        "--tmpfs",
+        "/tmp:exec,mode=1777",
+        "--tmpfs",
+        "/work:exec,mode=1777",
+        "--user",
+        "65534:65534",
+        "-e",
+        "HOME=/work",
+        "-e",
+        "CARGO_HOME=/work/.cargo",
+        "-e",
+        "CARGO_TARGET_DIR=/work/target",
+        "-v",
+        &mount,
+        "-w",
+        "/work",
+        IMAGE,
+        "sh",
+        "-c",
+        "cp -r /task/. . && cargo test --offline --color never",
+    ]);
+    command
+}
+
 fn run_container(code: &CodeBlock, answer: &str, dir: &Path) -> io::Result<String> {
+    run_container_with_timeout(code, answer, dir, TIMEOUT)
+}
+
+fn container_name(dir: &Path) -> &str {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .expect("generated workspace basename")
+}
+
+fn run_container_with_timeout(
+    code: &CodeBlock,
+    answer: &str,
+    dir: &Path,
+    timeout: Duration,
+) -> io::Result<String> {
     materialize(code, answer, dir)?;
+    let name = container_name(dir);
     let log_path = dir.join("cargo-test.log");
     let log = File::create(&log_path)?;
-    let mount = format!("{}:/task:ro", dir.display());
-    let mut child = Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--read-only",
-            // §7.8: rustc writes its intermediates to `TMPDIR`, which is `/tmp` unless the
-            // image says otherwise; with only `/work` writable every answer would fail to
-            // compile and score 0.
-            "--tmpfs",
-            "/tmp:exec,mode=1777",
-            "--tmpfs",
-            "/work:exec,mode=1777",
-            "--user",
-            "65534:65534",
-            "-e",
-            "HOME=/work",
-            "-e",
-            "CARGO_HOME=/work/.cargo",
-            "-e",
-            "CARGO_TARGET_DIR=/work/target",
-            "-v",
-            &mount,
-            "-w",
-            "/work",
-            IMAGE,
-            "sh",
-            "-c",
-            "cp -r /task/. . && cargo test --offline --color never",
-        ])
+    let stdout = log.try_clone()?;
+    let deadline = Instant::now() + timeout;
+    let created = container_command(name, dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log))
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log.try_clone()?))
         .spawn()?;
 
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Ok(None) => {
-                // This kills the client; `--rm` still removes the container when
-                // it finishes on its own.
-                child.kill()?;
-                child.wait()?;
-                eprintln!(
-                    "note: {} timed out after {TIMEOUT:?}; score 0 (§15.1.12)",
-                    code.target
-                );
-                return Ok(String::new());
-            }
-            Err(err) => return Err(err),
+    let status = wait_until(created, deadline);
+    match status {
+        Ok(Some(exit)) if !exit.success() => {
+            return Err(io::Error::other(format!("Docker create failed: {exit}")));
+        }
+        Ok(Some(_)) => {}
+        result => {
+            let _ = remove_container(name);
+            return Err(result.err().unwrap_or_else(|| timeout_error(timeout)));
         }
     }
+
+    let run = Command::new("docker")
+        .args(["start", "--attach", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .and_then(|child| wait_until(child, deadline));
+    // Clean up even if the start client failed or stopped answering.
+    remove_container(name)?;
+    if run?.is_none() {
+        return Err(timeout_error(timeout));
+    }
     fs::read_to_string(log_path)
+}
+
+fn timeout_error(timeout: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("Docker scoring timed out after {timeout:?}"),
+    )
+}
+
+fn wait_until(mut child: Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => return Ok(Some(exit)),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            result => {
+                let _ = child.kill();
+                child.wait()?;
+                return result;
+            }
+        }
+    }
+}
+
+fn remove_container(name: &str) -> io::Result<()> {
+    let child = Command::new("docker")
+        .args(["rm", "--force", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    match wait_until(child, Instant::now() + CLEANUP_TIMEOUT)? {
+        Some(exit) if exit.success() => Ok(()),
+        Some(exit) => Err(io::Error::other(format!(
+            "Docker cleanup for {name} failed: {exit}"
+        ))),
+        None => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("Docker cleanup for {name} timed out"),
+        )),
+    }
 }
 
 /// `score = passed / total` over the tests cargo ran (§15.1.12). A reply with no
@@ -298,10 +374,11 @@ fn write(dir: &Path, path: &str, content: &str) -> io::Result<()> {
 
 fn workspace() -> PathBuf {
     let next = NEXT.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("converge-code-{}-{next}", std::process::id()));
-    // A recycled pid can meet what a crashed run left behind; start empty.
-    let _ = fs::remove_dir_all(&dir);
-    dir
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!("converge-code-{}-{now}-{next}", std::process::id()))
 }
 
 #[cfg(test)]
@@ -329,6 +406,55 @@ mod tests {
                 content: "#[test]\nfn adds() { assert_eq!(task::add(2, 3), 5); }\n".to_string(),
             }],
         }
+    }
+
+    #[test]
+    fn the_scorer_container_has_resource_and_privilege_limits() {
+        let command = container_command("converge-test", Path::new("/tmp/converge-test"));
+        let args: Vec<_> = command.get_args().collect();
+        for pair in [
+            ["--name", "converge-test"],
+            ["--network", "none"],
+            ["--cap-drop", "ALL"],
+            ["--security-opt", "no-new-privileges:true"],
+            ["--cpus", "1"],
+            ["--memory", "256m"],
+            ["--pids-limit", "128"],
+            ["--user", "65534:65534"],
+        ] {
+            assert!(args.windows(2).any(|window| window == pair), "{pair:?}");
+        }
+        assert!(args.iter().any(|arg| *arg == "--read-only"));
+    }
+
+    #[test]
+    #[ignore = "requires a live Docker daemon and the pinned Rust image"]
+    fn docker_scorer_removes_a_timed_out_container() {
+        let answer = "pub fn add(a: i32, b: i32) -> i32 { a + b }";
+        let passing_dir = workspace();
+        let passing = run_container(&block(), answer, &passing_dir);
+        fs::remove_dir_all(&passing_dir).unwrap();
+        assert_eq!(test_score(&passing.unwrap()), 1.0);
+
+        let mut slow = block();
+        slow.tests[0].content =
+            "#[test] fn wait() { std::thread::sleep(std::time::Duration::from_secs(30)); }"
+                .to_owned();
+        let dir = workspace();
+        let result = run_container_with_timeout(&slow, answer, &dir, Duration::from_secs(5));
+        let name = container_name(&dir);
+        let filter = format!("name=^/{name}$");
+        let containers = Command::new("docker")
+            .args(["ps", "--all", "--filter", &filter, "--format", "{{.Names}}"])
+            .output()
+            .unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(containers.status.success());
+        assert!(
+            containers.stdout.is_empty(),
+            "container {name} survived the timeout"
+        );
     }
 
     /// §15.1.12: `score = passed / total`; compiles errors carry no test line.

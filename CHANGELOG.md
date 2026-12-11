@@ -2,13 +2,14 @@
 
 ## Unreleased
 
-### Changes since `v0.5.3`
+## v0.6.0 — 2026-12-11
 
-- **Review fixes (resume, profiles, storage, tokens)**:
-  - The `storage::discard_round` documentation, DESIGN §7.7 and the storage test now describe what the code does: the discarded round's `llm_requests` rows are deleted, and the resumed round sends its requests again (only the new rows count toward the run's budget).
-  - `Engine::update_profiles_after_run` no longer treats a JSON Schema in `task.expected_output` (`converge run --schema`) as a reference answer, so a run without validation evidence cannot record `0.0` observations for every model. New `validators::is_json_schema` helper.
-  - Storage loaders convert `round` / `current_round` with checked `u8::try_from` instead of silently truncating with `as u8`.
-  - `Converge::run_tokens` falls back to candidate token usage when every recorded request row was cancelled or carried no usage.
+- Resume rebuilds a checkpoint from recorded replies, including at an exhausted request quota. Resume and replay use the recorded decision configuration. SQLite commits the terminal status and result together.
+- Each provider attempt consumes a dispatch slot. Missing input and output counters are estimated independently and stored with the reply. Legacy SQLite databases upgrade through an additive migration. The CLI can read stored results after migration. Replay and recovery of unfinished runs require the recorded code version.
+- The CLI and engine reject unsupported JSON Schema keywords before execution when the built-in validator is enabled.
+- Dataset resume checks an input fingerprint. The majority comparison waits for the generation panel and persists its chosen result for replay.
+- The Phase 0 code scorer limits CPU, memory and processes, and explicitly removes named containers after completion or timeout.
+- Profile updates use external validation or a reference answer as ground truth. The SQLite loaders check round numbers before converting them to `u8`.
 - **Dependency & security updates**:
   - Updated `serde_json` (`1.0.154` → `1.0.157`, resolving `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`) and `serde` / `serde_core` / `serde_derive` (`1.0.229` → `1.0.230`, moving off yanked `1.0.229`).
   - Documented upstream advisory ignores in `deny.toml` and `.cargo/audit.toml` for `sqlx-sqlite` (`RUSTSEC-2026-0459`, requires Rust 1.88+ for `libsqlite3-sys >= 0.39`) and inactive `sqlx-mysql` (`RUSTSEC-2023-0071`).

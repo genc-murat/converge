@@ -59,6 +59,7 @@ impl Slot {
 /// One round's review phase: what is reviewed and with which resolved parameters — the
 /// review analogue of [`crate::orchestration::GenerationRound`].
 pub(super) struct ReviewRound<'a> {
+    pub(super) profiles: &'a BTreeMap<String, ModelProfile>,
     pub(super) run_id: Uuid,
     pub(super) round: u8,
     pub(super) task: &'a Task,
@@ -103,6 +104,20 @@ struct ReviewJob {
     job: Job,
 }
 
+impl ReviewJob {
+    /// The row this job owns. A recorded answer under the same key is reused, so the key also
+    /// tells whether the job still needs room in the budget (§7.2).
+    fn record(&self) -> Record<'_> {
+        Record {
+            run_id: self.run_id,
+            phase: self.job.phase(),
+            job: self.job,
+            round: self.round,
+            model_id: &self.model.id,
+        }
+    }
+}
+
 /// One `review` request through its own row (§8.3). A provider failure is a dropped answer,
 /// not a failed run; a storage failure still ends the run.
 async fn review_reply(
@@ -111,13 +126,15 @@ async fn review_reply(
     record: &Record<'_>,
     request: GenerationRequest,
     policy: Policy,
+    estimator: &dyn TokenEstimator,
 ) -> Result<Option<String>, ConvergeError> {
-    match crate::request::generate(pool, provider, record, request, policy).await {
+    match crate::request::generate(pool, provider, record, request, policy, estimator).await {
         Ok(response) => Ok(Some(response.content)),
         Err(ConvergeError::Provider(err)) => {
             tracing::debug!(model = %record.model_id, %err, "review request failed");
             Ok(None)
         }
+        Err(ConvergeError::BudgetExhausted) => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -149,13 +166,7 @@ async fn reviewer_session(
     temperature: f32,
     job: ReviewJob,
 ) -> Result<Option<ReviewSession>, ConvergeError> {
-    let record = Record {
-        run_id: job.run_id,
-        phase: job.job.phase(),
-        job: job.job,
-        round: job.round,
-        model_id: &job.model.id,
-    };
+    let record = job.record();
     let mut request = GenerationRequest {
         model: job.model.model_name.clone(),
         system_prompt: review::system_prompt().to_string(),
@@ -193,7 +204,15 @@ async fn reviewer_session(
         .await?;
         return Ok(None);
     }
-    let Some(reply) = review_reply(pool, provider, &record, request.clone(), job.policy).await?
+    let Some(reply) = review_reply(
+        pool,
+        provider,
+        &record,
+        request.clone(),
+        job.policy,
+        &*estimator,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -221,7 +240,8 @@ async fn reviewer_session(
                 temperature: (temperature + REPAIR_TEMPERATURE_STEP).min(1.0),
                 ..request
             };
-            let Some(second) = review_reply(pool, provider, &repair, resampled, job.policy).await?
+            let Some(second) =
+                review_reply(pool, provider, &repair, resampled, job.policy, &*estimator).await?
             else {
                 return Ok(None);
             };
@@ -265,6 +285,7 @@ pub(super) struct RevisionRound<'a> {
     pub(super) budget: &'a ExecutionBudget,
     pub(super) seed: u64,
     pub(super) temperature: f32,
+    pub(super) replace: bool,
 }
 
 /// §4.7.1: the one synthesis attempt — the round it closes and the portfolio it reads.
@@ -546,7 +567,7 @@ impl Engine {
                 .map(|model| reviewers::Reviewer {
                     id: model.id.clone(),
                     family: model.family.clone(),
-                    utility: self.reviewer_utility(&model.id),
+                    utility: Self::reviewer_utility(round.profiles, &model.id),
                 })
                 .collect(),
         );
@@ -623,8 +644,28 @@ impl Engine {
             budget.max_parallel_requests,
         ));
         let estimator = self.token_estimator();
+        // §7.2: the phase opens its requests together, so it reads the ledger once and stops
+        // opening when it has no room; a row an earlier attempt recorded is reused for free.
+        let Some(run_id) = jobs.first().map(|job| job.run_id) else {
+            return Ok(Vec::new());
+        };
+        let spent = self.ledger(run_id, budget).await?;
+        let mut room = budget.max_requests.saturating_sub(spent.requests());
         let mut tasks = JoinSet::new();
-        for (position, job) in jobs.into_iter().enumerate() {
+        for (position, mut job) in jobs.into_iter().enumerate() {
+            job.policy.cache_only |= spent.exhausted();
+            // §7.2: a recorded row answers without a request, so it uses no room; a job
+            // without one needs room and is skipped when the cap leaves none.
+            let recorded =
+                storage::recorded_request(&self.pool, job.run_id, &job.record().idempotency_key())
+                    .await?
+                    .is_some();
+            if !recorded {
+                if room == 0 || job.policy.cache_only {
+                    continue;
+                }
+                room -= 1;
+            }
             let endpoint = job.model.endpoint.clone();
             let limiter = Arc::clone(&limiter);
             let provider = Arc::clone(&self.provider);
@@ -682,8 +723,12 @@ impl Engine {
             budget,
             seed,
             temperature,
+            replace,
         } = *round;
-        let policy = Policy {
+        let mut policy = Policy {
+            cache_only: false,
+            max_requests: budget.max_requests,
+            max_total_tokens: budget.max_total_tokens,
             request_timeout: Duration::from_secs(budget.request_timeout_seconds),
             max_retries: self.config.network.max_retries,
         };
@@ -695,9 +740,7 @@ impl Engine {
                 continue;
             };
             // §7.2: the request ceiling is checked on the recorded spend before each request.
-            if !self.ledger(run_id, budget).await?.can_request() {
-                break;
-            }
+            policy.cache_only = self.ledger(run_id, budget).await?.exhausted();
             let feedback = (!sessions.is_empty()).then(|| {
                 let mut fb = review::Feedback::of(candidate, &borrowed);
                 fb.rank_position = state
@@ -760,11 +803,22 @@ impl Engine {
                 round,
                 model_id: &model.id,
             };
-            match crate::request::generate(&self.pool, &*self.provider, &record, request, policy)
-                .await
+            match crate::request::generate(
+                &self.pool,
+                &*self.provider,
+                &record,
+                request,
+                policy,
+                &*estimator,
+            )
+            .await
             {
                 Ok(response) => revisions.push(Candidate {
-                    id: Uuid::new_v4(),
+                    id: crate::orchestration::candidate_id(
+                        run_id,
+                        round,
+                        &format!("revision:{}", model.id),
+                    ),
                     run_id,
                     round,
                     model_id: model.id.clone(),
@@ -791,12 +845,16 @@ impl Engine {
                     )
                     .await?;
                 }
+                Err(ConvergeError::BudgetExhausted) => {}
                 Err(err) => return Err(err),
             }
         }
         self.validate(task, &mut revisions).await;
-        storage::save_candidates(&self.pool, &revisions).await?;
-        storage::save_validations(&self.pool, &revisions).await?;
+        if replace && !revisions.is_empty() {
+            storage::replace_round_candidates(&self.pool, run_id, round, &revisions).await?;
+        } else {
+            storage::save_candidates(&self.pool, &revisions).await?;
+        }
         Ok(revisions)
     }
 
@@ -845,7 +903,7 @@ impl Engine {
                 .map(|model| reviewers::Reviewer {
                     id: model.id.clone(),
                     family: model.family.clone(),
-                    utility: self.model_utility(&model.id),
+                    utility: Self::model_utility(profiles, &model.id),
                 })
                 .collect(),
         );
@@ -868,10 +926,12 @@ impl Engine {
         let cost = 1 + u32::try_from(panel.reviewers.len()).unwrap_or(u32::MAX);
         // §7.2: synthesis spends from the same ceiling the run's own requests do.
         let ledger = self.ledger(run_id, budget).await?;
-        if ledger.exhausted() || ledger.requests() + cost > budget.max_requests {
-            return Ok(());
-        }
+        let cache_only =
+            ledger.exhausted() || ledger.requests().saturating_add(cost) > budget.max_requests;
         let policy = Policy {
+            cache_only,
+            max_requests: budget.max_requests,
+            max_total_tokens: budget.max_total_tokens,
             request_timeout: Duration::from_secs(budget.request_timeout_seconds),
             max_retries: self.config.network.max_retries,
         };
@@ -913,6 +973,20 @@ impl Engine {
             .await?;
             return Ok(());
         }
+        let record = Record {
+            run_id,
+            phase: LlmPhase::Synthesis,
+            job: Job::Round,
+            round,
+            model_id: &synthesizer.id,
+        };
+        if cache_only
+            && storage::recorded_request(&self.pool, run_id, &record.idempotency_key())
+                .await?
+                .is_none()
+        {
+            return Ok(());
+        }
         self.event(
             run_id,
             Some(round),
@@ -923,26 +997,30 @@ impl Engine {
             }),
         )
         .await?;
-        let record = Record {
-            run_id,
-            phase: LlmPhase::Synthesis,
-            job: Job::Round,
-            round,
-            model_id: &synthesizer.id,
+        let response = match crate::request::generate(
+            &self.pool,
+            &*self.provider,
+            &record,
+            request,
+            policy,
+            &*estimator,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(ConvergeError::Provider(err)) => {
+                tracing::debug!(model = %synthesizer.id, %err, "synthesis request failed");
+                return Ok(());
+            }
+            Err(ConvergeError::BudgetExhausted) => return Ok(()),
+            Err(err) => return Err(err),
         };
-        let response =
-            match crate::request::generate(&self.pool, &*self.provider, &record, request, policy)
-                .await
-            {
-                Ok(response) => response,
-                Err(ConvergeError::Provider(err)) => {
-                    tracing::debug!(model = %synthesizer.id, %err, "synthesis request failed");
-                    return Ok(());
-                }
-                Err(err) => return Err(err),
-            };
         let mut synthesis = Candidate {
-            id: Uuid::new_v4(),
+            id: crate::orchestration::candidate_id(
+                run_id,
+                round,
+                &format!("synthesis:{}", synthesizer.id),
+            ),
             run_id,
             round,
             model_id: synthesizer.id.clone(),
@@ -961,6 +1039,7 @@ impl Engine {
         };
         self.validate(task, std::slice::from_mut(&mut synthesis))
             .await;
+        self.stop_if_done(run_id, round, deadline).await?;
         storage::save_candidates(&self.pool, std::slice::from_ref(&synthesis)).await?;
         storage::save_validations(&self.pool, std::slice::from_ref(&synthesis)).await?;
 

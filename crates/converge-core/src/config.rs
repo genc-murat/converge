@@ -310,13 +310,16 @@ impl Config {
         self.check_common(&mut violations);
         check_execution_budget(budget, &mut violations);
         let enabled = self.enabled_models().count();
-        if consensus_mode == ConsensusMode::VerifyOnly {
+        if matches!(
+            consensus_mode,
+            ConsensusMode::VerifyOnly | ConsensusMode::MajorityVote
+        ) {
             if strategy == Strategy::AllModels && u64::from(budget.max_requests) < enabled as u64 {
                 push_rule(
                     &mut violations,
                     21,
                     format!(
-                        "strategy all_models in verify_only mode needs max_requests >= {enabled} for {enabled} enabled models, got {}",
+                        "strategy all_models in a mode without peer review needs max_requests >= {enabled} for {enabled} enabled models, got {}",
                         budget.max_requests
                     ),
                 );

@@ -86,7 +86,7 @@ async fn migrations_create_the_documented_schema_with_the_documented_pragmas() {
             "llm_requests",
             "id run_id phase job round model_id candidate_id reviewer_id idempotency_key \
              request_json response_json input_tokens output_tokens latency_ms status \
-             created_at",
+             created_at attempts estimated_input_tokens estimated_output_tokens",
         ),
         (
             "results",
@@ -584,10 +584,10 @@ async fn a_consensus_result_round_trips_through_the_results_table() {
     close(pool, &path).await;
 }
 
-/// §11.4: the round a resume re-runs starts clean — its candidates and review sessions go,
-/// the other rounds stay.
+/// §11.4/§7.7: the round a resume re-runs starts clean — its candidates and review sessions
+/// go, the other rounds and every recorded request stay.
 #[tokio::test]
-async fn discarding_a_round_keeps_the_other_rounds() {
+async fn discarding_a_round_keeps_the_other_rounds_and_the_requests() {
     let path = temp_path();
     let pool = open(&path).await.unwrap();
     let run_id = seed_run(&pool).await;
@@ -621,8 +621,36 @@ async fn discarding_a_round_keeps_the_other_rounds() {
     .await
     .unwrap();
 
+    for (round, key) in [(1u8, "first"), (2, "second")] {
+        save_llm_request(
+            &pool,
+            &LlmRequestRecord {
+                run_id,
+                phase: LlmPhase::Generation,
+                job: Job::Round,
+                round,
+                model_id: "qwen",
+                idempotency_key: key,
+                request_json: "{}",
+                response_json: Some("{}"),
+                input_tokens: Some(1),
+                output_tokens: Some(2),
+                latency_ms: Some(3),
+                status: RequestStatus::Success,
+                created_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
     discard_round(&pool, run_id, 2).await.unwrap();
 
+    assert_eq!(
+        load_llm_requests(&pool, run_id).await.unwrap().len(),
+        2,
+        "the resumed round reuses recorded answers instead of sending again"
+    );
     let rounds: Vec<u8> = load_candidates(&pool, run_id)
         .await
         .unwrap()
@@ -900,9 +928,12 @@ async fn spending_estimates_a_reply_the_provider_did_not_count() {
     }
 
     let spent = spent(&pool, run_id).await.unwrap();
-    assert_eq!(spent.requests, 2, "the cancelled request was never charged");
+    assert_eq!(
+        spent.requests, 3,
+        "the cancelled request was opened, so it counts against the cap"
+    );
     assert_eq!(spent.unreported, 1);
-    assert_eq!(spent.tokens, 30 + est_tokens(answer.len() as u64));
+    assert_eq!(spent.tokens, 30 + est_tokens(answer.len() as u64) + 14);
 
     close(pool, &path).await;
 }

@@ -13,7 +13,7 @@ use super::decide::{DecisionInput, decide};
 use super::{Engine, TokenEstimator};
 use crate::config::Config;
 use crate::rubric::Rubric;
-use crate::storage::{self, Job, LlmPhase};
+use crate::storage::{self, Job, LlmPhase, ReplayInputs};
 use crate::{review, templates};
 
 impl Engine {
@@ -34,32 +34,7 @@ pub(super) async fn replay_pool(
     let inputs = storage::load_replay_inputs(pool, run_id)
         .await?
         .ok_or_else(|| ConvergeError::Storage(format!("run {run_id} not found")))?;
-    if let Some(missing) = inputs.missing() {
-        return Err(ConvergeError::ReplayUnavailable(format!(
-            "run {run_id} has no {missing}"
-        )));
-    }
-    // Rule 4's prerequisite: the decision layer is only reproducible on the code that
-    // made it.
-    if inputs.code_version != crate::CODE_VERSION {
-        return Err(ConvergeError::ReplayUnavailable(format!(
-            "run {run_id} was recorded by code version {}, this binary is {}",
-            inputs.code_version,
-            crate::CODE_VERSION
-        )));
-    }
-    let config = Config::parse(&inputs.config_snapshot).map_err(|err| {
-        ConvergeError::ReplayUnavailable(format!("the config snapshot does not parse: {err}"))
-    })?;
-    // §11.5 rule 2: the recorded template text has to be the one this build renders.
-    templates::verify(&inputs.prompt_template_snapshot)?;
-    let rubric: Rubric = serde_json::from_str(&inputs.rubric_snapshot).map_err(|err| {
-        ConvergeError::ReplayUnavailable(format!("the rubric snapshot does not parse: {err}"))
-    })?;
-    let profiles: BTreeMap<String, ModelProfile> = serde_json::from_str(&inputs.profile_snapshot)
-        .map_err(|err| {
-        ConvergeError::ReplayUnavailable(format!("the profile snapshot does not parse: {err}"))
-    })?;
+    let (config, rubric, profiles) = decision_snapshots(run_id, &inputs)?;
     let task = storage::load_task(pool, inputs.task_id)
         .await?
         .ok_or_else(|| ConvergeError::Storage(format!("task {} not found", inputs.task_id)))?;
@@ -92,6 +67,39 @@ pub(super) async fn replay_pool(
         )));
     }
     Ok(replay)
+}
+
+pub(super) fn decision_snapshots(
+    run_id: Uuid,
+    inputs: &ReplayInputs,
+) -> Result<(Config, Rubric, BTreeMap<String, ModelProfile>), ConvergeError> {
+    if let Some(missing) = inputs.missing() {
+        return Err(ConvergeError::ReplayUnavailable(format!(
+            "run {run_id} has no {missing}"
+        )));
+    }
+    // Rule 4's prerequisite: the decision layer is only reproducible on the code that
+    // made it.
+    if inputs.code_version != crate::CODE_VERSION {
+        return Err(ConvergeError::ReplayUnavailable(format!(
+            "run {run_id} was recorded by code version {}, this binary is {}",
+            inputs.code_version,
+            crate::CODE_VERSION
+        )));
+    }
+    let config = Config::parse(&inputs.config_snapshot).map_err(|err| {
+        ConvergeError::ReplayUnavailable(format!("the config snapshot does not parse: {err}"))
+    })?;
+    // §11.5 rule 2: the recorded template text has to be the one this build renders.
+    templates::verify(&inputs.prompt_template_snapshot)?;
+    let rubric: Rubric = serde_json::from_str(&inputs.rubric_snapshot).map_err(|err| {
+        ConvergeError::ReplayUnavailable(format!("the rubric snapshot does not parse: {err}"))
+    })?;
+    let profiles: BTreeMap<String, ModelProfile> = serde_json::from_str(&inputs.profile_snapshot)
+        .map_err(|err| {
+        ConvergeError::ReplayUnavailable(format!("the profile snapshot does not parse: {err}"))
+    })?;
+    Ok((config, rubric, profiles))
 }
 
 /// §11.5 rule 1: the panel is read back from `llm_requests.response_json`, so a replay redoes

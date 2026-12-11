@@ -158,7 +158,15 @@ pub async fn save_round(
     }
     // §9: a cancelled run stays cancelled — the checkpoint is not the writer that owns the
     // status once `runs cancel` flipped it, so it never moves the row back to `running`.
-    sqlx::query(
+    update_checkpoint(&mut transaction, state).await?;
+    transaction.commit().await.map_err(storage_error)
+}
+
+async fn update_checkpoint(
+    connection: &mut sqlx::SqliteConnection,
+    state: &RunState,
+) -> Result<bool, ConvergeError> {
+    let update = sqlx::query(
         "UPDATE runs SET status = ?1, current_round = ?2, termination = ?3 \
          WHERE id = ?4 AND status <> ?5",
     )
@@ -170,40 +178,44 @@ pub async fn save_round(
     })
     .bind(state.run_id.to_string())
     .bind(name(&RunStatus::Cancelled)?)
-    .execute(&mut *transaction)
+    .execute(connection)
     .await
     .map_err(storage_error)?;
+    Ok(update.rows_affected() == 1)
+}
+
+/// Replace the derived rows only after generation has rebuilt its quorum. The request
+/// ledger survives the swap, and a failed swap leaves the old candidates in place.
+pub(crate) async fn replace_round_candidates(
+    pool: &SqlitePool,
+    run_id: Uuid,
+    round: u8,
+    candidates: &[Candidate],
+) -> Result<(), ConvergeError> {
+    let mut transaction = pool.begin().await.map_err(storage_error)?;
+    let active =
+        sqlx::query("UPDATE runs SET status = status WHERE id = ?1 AND status <> 'cancelled'")
+            .bind(run_id.to_string())
+            .execute(&mut *transaction)
+            .await
+            .map_err(storage_error)?;
+    if active.rows_affected() == 0 {
+        return Err(ConvergeError::Cancelled);
+    }
+    clear_round(&mut transaction, run_id, round).await?;
+    for candidate in candidates {
+        insert_candidate(&mut transaction, candidate).await?;
+    }
     transaction.commit().await.map_err(storage_error)
 }
 
-/// §7.7/§11.4: a resumed run re-runs the round its checkpoint names. A timeout or a crash can
-/// leave that round half-written, so its rows go before the round is regenerated: otherwise
-/// the new answers sit beside the old ones and replay reads the old sessions against the new
-/// replies. The round's `llm_requests` rows go with them, so the resumed round sends its
-/// requests again and only those new rows count toward the run's budget. `context_overflow`
-/// events from the discarded round are cleared so a resumed run with a larger
-/// `context_window` does not inherit a stale `Flag::ContextOverflow`.
 pub async fn discard_round(
     pool: &SqlitePool,
     run_id: Uuid,
     round: u8,
 ) -> Result<(), ConvergeError> {
     let mut transaction = pool.begin().await.map_err(storage_error)?;
-    for table in [
-        "evaluations",
-        "review_sessions",
-        "candidates",
-        "llm_requests",
-    ] {
-        sqlx::query(&format!(
-            "DELETE FROM {table} WHERE run_id = ?1 AND round = ?2"
-        ))
-        .bind(run_id.to_string())
-        .bind(i64::from(round))
-        .execute(&mut *transaction)
-        .await
-        .map_err(storage_error)?;
-    }
+    clear_round(&mut transaction, run_id, round).await?;
     sqlx::query(
         "DELETE FROM run_events WHERE run_id = ?1 AND round = ?2 AND kind = 'context_overflow'",
     )
@@ -213,6 +225,43 @@ pub async fn discard_round(
     .await
     .map_err(storage_error)?;
     transaction.commit().await.map_err(storage_error)
+}
+
+pub(crate) async fn stop_run(
+    pool: &SqlitePool,
+    run_id: Uuid,
+    round: u8,
+    reason: TerminationReason,
+) -> Result<bool, ConvergeError> {
+    let mut connection = pool.acquire().await.map_err(storage_error)?;
+    update_checkpoint(
+        &mut connection,
+        &RunState {
+            run_id,
+            status: reason.run_status(),
+            termination: Some(reason),
+            current_round: round,
+        },
+    )
+    .await
+}
+
+async fn clear_round(
+    connection: &mut sqlx::SqliteConnection,
+    run_id: Uuid,
+    round: u8,
+) -> Result<(), ConvergeError> {
+    for table in ["evaluations", "review_sessions", "candidates"] {
+        sqlx::query(&format!(
+            "DELETE FROM {table} WHERE run_id = ?1 AND round = ?2"
+        ))
+        .bind(run_id.to_string())
+        .bind(i64::from(round))
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+    }
+    Ok(())
 }
 
 /// One §11.2 `run_events` row; the table is append-only.
@@ -414,6 +463,34 @@ pub async fn fail_run(pool: &SqlitePool, run_id: Uuid) -> Result<(), ConvergeErr
 /// primary key, so a second write of the same run replaces the result fields instead
 /// of failing; `created_at` keeps the first write's time.
 pub async fn save_result(pool: &SqlitePool, result: &ConsensusResult) -> Result<(), ConvergeError> {
+    let mut connection = pool.acquire().await.map_err(storage_error)?;
+    write_result(&mut connection, result).await
+}
+
+/// Commit the result and terminal checkpoint together. A concurrent cancel that won the
+/// status update prevents the result from being written.
+pub(crate) async fn finish_run(
+    pool: &SqlitePool,
+    result: &ConsensusResult,
+) -> Result<(), ConvergeError> {
+    let mut transaction = pool.begin().await.map_err(storage_error)?;
+    let state = RunState {
+        run_id: result.run_id,
+        status: result.termination.run_status(),
+        termination: Some(result.termination),
+        current_round: result.rounds.saturating_add(1),
+    };
+    if !update_checkpoint(&mut transaction, &state).await? {
+        return Err(ConvergeError::Cancelled);
+    }
+    write_result(&mut transaction, result).await?;
+    transaction.commit().await.map_err(storage_error)
+}
+
+async fn write_result(
+    connection: &mut sqlx::SqliteConnection,
+    result: &ConsensusResult,
+) -> Result<(), ConvergeError> {
     sqlx::query(
         "INSERT INTO results (run_id, answer, final_candidate_id, final_source, \
          confidence_band, confidence_signal, consensus_score, quality_score, rater_agreement, \
@@ -443,7 +520,7 @@ pub async fn save_result(pool: &SqlitePool, result: &ConsensusResult) -> Result<
     .bind(json(&result.flags)?)
     .bind(json(&result.validation)?)
     .bind(Utc::now().to_rfc3339())
-    .execute(pool)
+    .execute(connection)
     .await
     .map_err(storage_error)?;
     Ok(())

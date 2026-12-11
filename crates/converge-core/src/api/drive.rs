@@ -32,6 +32,10 @@ pub(super) struct DriveInput<'a> {
     pub(super) round: u8,
     pub(super) seed: u64,
     pub(super) temperature: f32,
+    /// The budget both callers checked with [`Engine::checked_budget`] before writing a row.
+    pub(super) budget: ExecutionBudget,
+    pub(super) rubric: Rubric,
+    pub(super) resume_models: Option<Vec<String>>,
 }
 
 /// Immutable per-round parameters shared across the generation, review, and revision phases.
@@ -45,6 +49,8 @@ struct RoundContext<'a> {
     budget: &'a ExecutionBudget,
     seed: u64,
     temperature: f32,
+    deadline: Instant,
+    profiles: &'a BTreeMap<String, ModelProfile>,
 }
 
 /// Mutable round-loop state updated by [`Engine::run_revision_phase`].
@@ -59,8 +65,42 @@ struct RevisionState<'a> {
 }
 
 impl Engine {
+    fn growth_target(
+        &self,
+        ctx: RoundContext<'_>,
+        producers: usize,
+        used: u32,
+    ) -> Option<ModelConfig> {
+        let unused: Vec<_> = self
+            .config
+            .enabled_models()
+            .filter(|model| !ctx.models.iter().any(|active| active.id == model.id))
+            .map(|model| {
+                (
+                    model.id.as_str(),
+                    Self::selection_utility(ctx.profiles, &model.id, ctx.task.task_type),
+                )
+            })
+            .collect();
+        let id = crate::utility::growth(ctx.budget, ctx.round, producers, used, &unused)?;
+        self.config
+            .enabled_models()
+            .find(|model| model.id == id)
+            .cloned()
+    }
+
+    /// §7.2/§10: the run's budget with rules 9 and 21 applied. Both entry points call it before
+    /// `drive`, so a rejected budget sends no request and deletes no prior round's rows.
+    pub(super) fn checked_budget(&self, task: &Task) -> Result<ExecutionBudget, ConvergeError> {
+        let budget = self.config.resolve_budget(task.budget.as_ref(), None)?;
+        self.config
+            .validate_for_run(task.strategy, task.consensus_mode, &budget)?;
+        Ok(budget)
+    }
+
     /// §5's round loop and the closing decision: what `execute` runs once the run and its task
-    /// are recorded, and what `runs resume` enters with the rows already written (§12.1).
+    /// are recorded, and what `runs resume` enters with the rows already written (§12.1). The
+    /// budget arrives checked, so the loop only enforces the ceiling.
     pub(super) async fn drive(
         &self,
         input: DriveInput<'_>,
@@ -76,19 +116,19 @@ impl Engine {
             mut round,
             seed,
             temperature,
+            budget,
+            rubric,
+            mut resume_models,
         } = input;
-        let budget = self.config.resolve_budget(task.budget.as_ref(), None)?;
-        self.config
-            .validate_for_run(task.strategy, task.consensus_mode, &budget)?;
         // §3.6: one wall clock for the whole run, read between the phases.
         let deadline = Instant::now() + Duration::from_secs(budget.run_timeout_seconds);
-        let rubric = Rubric::resolve(task.task_type, &self.config.consensus)?;
         let mut stopped = false;
         while !stopped && round <= budget.max_rounds {
             self.stop_if_done(run_id, round, deadline).await?;
             // §7.2: the ceiling stops the run before another phase is sent.
             let ceiling = self.ledger(run_id, &budget).await?;
-            if !ceiling.can_request() || ceiling.exhausted() {
+            let rebuild = resume_models.take();
+            if ceiling.exhausted() && rebuild.is_none() {
                 break;
             }
             let ctx = RoundContext {
@@ -100,6 +140,8 @@ impl Engine {
                 budget: &budget,
                 seed,
                 temperature,
+                deadline,
+                profiles: &profiles,
             };
             let mut active = if round > 1
                 && task.consensus_mode == ConsensusMode::VerifyOnly
@@ -129,6 +171,7 @@ impl Engine {
                         budget: &budget,
                         seed: seed.wrapping_add(u64::from(round - 1)),
                         temperature,
+                        replace: rebuild.is_some(),
                     })
                     .await?;
                 self.stop_if_done(run_id, round, deadline).await?;
@@ -170,7 +213,7 @@ impl Engine {
                 candidates.extend(revisions.iter().cloned());
                 revisions
             } else {
-                let mut generated = self.run_generation_phase(ctx).await?;
+                let mut generated = self.run_generation_phase(ctx, rebuild.as_deref()).await?;
                 self.stop_if_done(run_id, round, deadline).await?;
 
                 self.run_validation_phase(run_id, round, task, &mut generated)
@@ -178,6 +221,7 @@ impl Engine {
                 candidates.extend(generated.iter().cloned());
                 generated
             };
+            self.stop_if_done(run_id, round, deadline).await?;
 
             if zero_review_active(&self.config, task, &active) {
                 let state = round_state(
@@ -291,9 +335,7 @@ impl Engine {
             };
             let growth = termination
                 .is_none()
-                .then(|| {
-                    self.growth_target(&models, &budget, round, active.len(), used, task.task_type)
-                })
+                .then(|| self.growth_target(ctx, active.len(), used))
                 .flatten();
             let critical = revision::stop(
                 state.rater,
@@ -333,6 +375,7 @@ impl Engine {
             }
         }
 
+        self.stop_if_done(run_id, round, deadline).await?;
         // §4.7.1: synthesis is tried exactly once, after the stopping decision.
         self.synthesize(
             &SynthesisRound {
@@ -350,6 +393,7 @@ impl Engine {
             &mut sessions,
         )
         .await?;
+        self.stop_if_done(run_id, round, deadline).await?;
         let estimator = self.token_estimator();
         let spent = storage::spent_with_estimator(&self.pool, run_id, &*estimator).await?;
         let context_overflow = storage::has_event(&self.pool, run_id, "context_overflow").await?;
@@ -363,20 +407,11 @@ impl Engine {
             profiles: &profiles,
             context_overflow,
         })?;
-        self.decision_events(run_id, result.rounds, &result).await?;
-        storage::save_result(&self.pool, &result).await?;
-        // §7.7: the checkpoint names the round that would run next.
-        storage::save_round(
-            &self.pool,
-            &RunState {
-                run_id,
-                status: result.termination.run_status(),
-                termination: Some(result.termination),
-                current_round: result.rounds.saturating_add(1),
-            },
-            &[],
-        )
-        .await?;
+        self.stop_if_done(run_id, round, deadline).await?;
+        storage::finish_run(&self.pool, &result).await?;
+        if let Err(err) = self.decision_events(run_id, result.rounds, &result).await {
+            tracing::warn!(%run_id, %err, "could not record final decision events");
+        }
         // C2: post-run online profile update using external ground truth only; runs after
         // the run's result is persisted so `replay` still uses the pre-run `profile_snapshot`.
         self.update_profiles_after_run(task, &candidates);
@@ -452,6 +487,7 @@ impl Engine {
     async fn run_generation_phase(
         &self,
         ctx: RoundContext<'_>,
+        rebuild: Option<&[String]>,
     ) -> Result<Vec<Candidate>, ConvergeError> {
         let RoundContext {
             run_id,
@@ -469,6 +505,22 @@ impl Engine {
             .read()
             .ok()
             .and_then(|guard| guard.get(&run_id).cloned());
+        let recovered: Vec<_> = rebuild
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| {
+                models
+                    .iter()
+                    .filter(|model| ids.contains(&model.id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let models = if recovered.is_empty() {
+            models
+        } else {
+            &recovered
+        };
+        let estimator = self.token_estimator();
         let active = orchestration::GenerationRound {
             run_id,
             round,
@@ -483,14 +535,21 @@ impl Engine {
                 self.config.orchestration.min_successful_generations
             },
             max_parallel_requests: budget.max_parallel_requests,
+            max_requests: budget.max_requests,
             request_timeout: Duration::from_secs(budget.request_timeout_seconds),
             max_retries: self.config.network.max_retries,
         }
         .generate_with_sink(
             &self.pool,
             Arc::clone(&self.provider),
-            &*self.token_estimator(),
-            sink.as_ref(),
+            orchestration::GenerationOptions {
+                estimator: &*estimator,
+                usage_estimator: Arc::clone(&estimator),
+                sink: sink.as_ref(),
+                replace: rebuild.is_some(),
+                max_total_tokens: budget.max_total_tokens,
+                wait_for_all: task.consensus_mode == ConsensusMode::MajorityVote,
+            },
         )
         .await?
         .candidates;
@@ -563,6 +622,8 @@ impl Engine {
             budget,
             seed,
             temperature,
+            deadline,
+            ..
         } = ctx;
         let reviewing = Instant::now();
         let round_sessions = self
@@ -576,11 +637,13 @@ impl Engine {
                 rubric,
                 max_output_tokens: budget.max_output_tokens,
                 keep: None,
+                profiles: ctx.profiles,
                 budget,
                 seed,
                 temperature,
             })
             .await?;
+        self.stop_if_done(run_id, round, deadline).await?;
         self.event(
             run_id,
             Some(round),
@@ -608,6 +671,8 @@ impl Engine {
             budget,
             seed,
             temperature,
+            deadline,
+            ..
         } = ctx;
         let RevisionState {
             active,
@@ -637,8 +702,10 @@ impl Engine {
                 budget,
                 seed,
                 temperature,
+                replace: false,
             })
             .await?;
+        self.stop_if_done(run_id, round, deadline).await?;
         if replacements.is_empty() {
             return Ok(false);
         }
@@ -680,6 +747,7 @@ impl Engine {
                         rubric,
                         max_output_tokens: budget.max_output_tokens,
                         keep: Some(&revised),
+                        profiles,
                         budget,
                         seed,
                         temperature,

@@ -175,7 +175,29 @@ pub(super) fn decide(input: &DecisionInput<'_>) -> Result<ConsensusResult, Conve
     let mut synthesis_pair = None;
     let (final_ruled, mut final_source, confidence_signal, mut confidence_band) =
         if terminal_zero_review {
-            let final_ruled = state.ordered.first().cloned().ok_or_else(insufficient)?;
+            let final_ruled = if task.consensus_mode == ConsensusMode::MajorityVote {
+                let active = active_set(candidates, last_round);
+                let families = config
+                    .models
+                    .iter()
+                    .map(|model| (model.id.clone(), model.family.clone()))
+                    .collect();
+                let (winner, _, _) = crate::agreement::majority_winner(
+                    &active,
+                    task.task_type,
+                    &config.validators.enabled,
+                    &families,
+                )
+                .ok_or_else(insufficient)?;
+                state
+                    .ordered
+                    .iter()
+                    .find(|ruled| ruled.candidate.id == winner.id)
+            } else {
+                state.ordered.first()
+            }
+            .cloned()
+            .ok_or_else(insufficient)?;
             let val_status = final_ruled
                 .candidate
                 .validation
@@ -375,6 +397,9 @@ fn round_sessions(
 /// override reaches the reviewers the way it reaches generation and revision.
 pub(super) fn review_policy(budget: &ExecutionBudget, max_retries: u32) -> Policy {
     Policy {
+        cache_only: false,
+        max_requests: budget.max_requests,
+        max_total_tokens: budget.max_total_tokens,
         request_timeout: Duration::from_secs(budget.request_timeout_seconds),
         max_retries,
     }
@@ -534,7 +559,12 @@ pub(super) fn needs_verify_repair(config: &Config, task: &Task, active: &[Candid
 /// Whether the active round resolves directly from external validation or single-model
 /// execution with zero peer review and zero synthesis.
 pub(super) fn zero_review_active(config: &Config, task: &Task, active: &[Candidate]) -> bool {
-    if task.strategy == Strategy::SingleBest || task.consensus_mode == ConsensusMode::VerifyOnly {
+    if task.strategy == Strategy::SingleBest
+        || matches!(
+            task.consensus_mode,
+            ConsensusMode::VerifyOnly | ConsensusMode::MajorityVote
+        )
+    {
         return true;
     }
     if !validators_enabled(config) {

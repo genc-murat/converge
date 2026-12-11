@@ -35,16 +35,18 @@ pub use candidates::{
     load_candidates, load_review_sessions, save_candidates, save_review_sessions, save_validations,
 };
 pub use requests::{
-    Job, LlmPhase, LlmRequestRecord, LlmRequestRow, RecordedReply, RequestStatus,
-    cancel_llm_request, load_llm_requests, load_replies, save_llm_request, spent,
-    spent_with_estimator,
+    Job, LlmPhase, LlmRequestRecord, LlmRequestRow, RecordedReply, RecordedRequest, RequestStatus,
+    cancel_llm_request, load_llm_requests, load_replies, open_llm_request, recorded_request,
+    save_llm_request, spent, spent_with_estimator,
 };
+pub(crate) use requests::{begin_attempt, save_llm_response, token_usage};
 pub use runs::{
     EventLogRow, EventRow, NewRun, ReplayInputs, RunEvent, RunSummary, append_event, cancel_run,
     discard_round, fail_run, has_event, insert_run, insert_task, load_event_log, load_events,
     load_replay_inputs, load_result, load_run, load_summary, load_task, recent_runs, save_result,
     save_round,
 };
+pub(crate) use runs::{finish_run, replace_round_candidates, stop_run};
 
 /// The DDL in `migrations/`, checked and embedded at build time (§11.3).
 static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
