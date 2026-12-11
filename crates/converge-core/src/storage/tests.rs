@@ -584,10 +584,10 @@ async fn a_consensus_result_round_trips_through_the_results_table() {
     close(pool, &path).await;
 }
 
-/// §11.4: the round a resume re-runs starts clean — its half-written rows go, the other
-/// rounds and the recorded replies stay.
+/// §11.4: the round a resume re-runs starts clean — its candidates and review sessions go,
+/// the other rounds stay.
 #[tokio::test]
-async fn discarding_a_round_keeps_the_others_and_the_replies() {
+async fn discarding_a_round_keeps_the_other_rounds() {
     let path = temp_path();
     let pool = open(&path).await.unwrap();
     let run_id = seed_run(&pool).await;

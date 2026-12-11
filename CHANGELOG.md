@@ -4,6 +4,11 @@
 
 ### Changes since `v0.5.3`
 
+- **Review fixes (resume, profiles, storage, tokens)**:
+  - The `storage::discard_round` documentation, DESIGN §7.7 and the storage test now describe what the code does: the discarded round's `llm_requests` rows are deleted, and the resumed round sends its requests again (only the new rows count toward the run's budget).
+  - `Engine::update_profiles_after_run` no longer treats a JSON Schema in `task.expected_output` (`converge run --schema`) as a reference answer, so a run without validation evidence cannot record `0.0` observations for every model. New `validators::is_json_schema` helper.
+  - Storage loaders convert `round` / `current_round` with checked `u8::try_from` instead of silently truncating with `as u8`.
+  - `Converge::run_tokens` falls back to candidate token usage when every recorded request row was cancelled or carried no usage.
 - **Dependency & security updates**:
   - Updated `serde_json` (`1.0.154` → `1.0.157`, resolving `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`) and `serde` / `serde_core` / `serde_derive` (`1.0.229` → `1.0.230`, moving off yanked `1.0.229`).
   - Documented upstream advisory ignores in `deny.toml` and `.cargo/audit.toml` for `sqlx-sqlite` (`RUSTSEC-2026-0459`, requires Rust 1.88+ for `libsqlite3-sys >= 0.39`) and inactive `sqlx-mysql` (`RUSTSEC-2023-0071`).

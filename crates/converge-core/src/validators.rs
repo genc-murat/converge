@@ -853,11 +853,7 @@ impl JsonSchemaValidator {
                     );
                 }
             };
-            let is_schema = parsed.as_object().is_some_and(|obj| {
-                SCHEMA_KEYWORDS.iter().any(|kw| obj.contains_key(*kw))
-                    || obj.contains_key("additionalProperties")
-            });
-            if !is_schema {
+            if !has_schema_keywords(&parsed) {
                 return check(
                     Self::NAME,
                     CheckStatus::Skipped,
@@ -906,6 +902,23 @@ impl Validator for JsonSchemaValidator {
     async fn validate(&self, candidate: &Candidate, task: &Task) -> ValidationCheck {
         self.check(candidate, task)
     }
+}
+
+/// Whether `text` holds a JSON Schema object rather than a reference answer: the
+/// `expected_output` of a task may be either, and only the latter is ground truth for
+/// the online profile update (§3.1, C2).
+#[must_use]
+pub fn is_json_schema(text: &str) -> bool {
+    serde_json::from_str::<Value>(extract_json_slice(text))
+        .ok()
+        .is_some_and(|value| has_schema_keywords(&value))
+}
+
+fn has_schema_keywords(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        SCHEMA_KEYWORDS.iter().any(|kw| obj.contains_key(*kw))
+            || obj.contains_key("additionalProperties")
+    })
 }
 
 fn extract_json_slice(content: &str) -> &str {
@@ -1353,6 +1366,15 @@ pub fn assess(checks: &[ValidationCheck], configured: bool) -> Assessment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a JSON object with schema keywords is a schema; a reference answer is not.
+    #[test]
+    fn is_json_schema_separates_schemas_from_reference_answers() {
+        assert!(is_json_schema(r#"{"type":"object"}"#));
+        assert!(is_json_schema("```json\n{\"type\":\"string\"}\n```"));
+        assert!(!is_json_schema(r#"{"answer":4}"#));
+        assert!(!is_json_schema("1,234.50"));
+    }
     use chrono::Utc;
     use converge_models::{CandidateKind, FinishReason, TaskType, TokenUsage};
 

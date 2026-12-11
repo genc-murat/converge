@@ -237,27 +237,32 @@ impl Converge {
 
     /// The run's recorded input/output tokens across all non-cancelled LLM requests
     /// (generation, review, revision, synthesis, and format repair; §14.2 `Token Consumption`,
-    /// §14.3). Unreported rows fall back to the active [`TokenEstimator`], and runs with no
-    /// request rows fall back to candidate token usage.
+    /// §14.3). Unreported rows fall back to the active [`TokenEstimator`]; when no row reports
+    /// usage, the candidates' token usage is used instead.
     pub async fn run_tokens(&self, run_id: Uuid) -> Result<(u64, u64), ConvergeError> {
         let requests = storage::load_llm_requests(&self.engine.pool, run_id).await?;
-        if !requests.is_empty() {
-            let estimator = self.engine.token_estimator();
-            let mut input_total = 0u64;
-            let mut output_total = 0u64;
-            for row in requests {
-                if row.status == storage::RequestStatus::Cancelled {
-                    continue;
-                }
-                if row.input_tokens.is_some() || row.output_tokens.is_some() {
-                    input_total = input_total.saturating_add(row.input_tokens.unwrap_or(0));
-                    output_total = output_total.saturating_add(row.output_tokens.unwrap_or(0));
-                } else if let Some(response) = row.response_json.as_deref() {
-                    if !response.is_empty() {
-                        output_total = output_total.saturating_add(estimator.estimate(response));
-                    }
+        let estimator = self.engine.token_estimator();
+        let mut input_total = 0u64;
+        let mut output_total = 0u64;
+        let mut counted = false;
+        for row in requests {
+            if row.status == storage::RequestStatus::Cancelled {
+                continue;
+            }
+            if row.input_tokens.is_some() || row.output_tokens.is_some() {
+                counted = true;
+                input_total = input_total.saturating_add(row.input_tokens.unwrap_or(0));
+                output_total = output_total.saturating_add(row.output_tokens.unwrap_or(0));
+            } else if let Some(response) = row.response_json.as_deref() {
+                if !response.is_empty() {
+                    counted = true;
+                    output_total = output_total.saturating_add(estimator.estimate(response));
                 }
             }
+        }
+        // Every request row was cancelled or carried no usage: fall back to the candidates,
+        // as a run with no request rows does.
+        if counted {
             return Ok((input_total, output_total));
         }
 

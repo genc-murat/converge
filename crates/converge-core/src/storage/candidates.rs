@@ -225,7 +225,7 @@ fn session_from_row(row: &SqliteRow) -> Result<ReviewSession, ConvergeError> {
     Ok(ReviewSession {
         id: parse_id(&text(row, "id")?)?,
         run_id: parse_id(&text(row, "run_id")?)?,
-        round: integer(row, "round")? as u8,
+        round: u8::try_from(integer(row, "round")?).map_err(storage_error)?,
         reviewer_id: text(row, "reviewer_id")?,
         visible_candidates: from_json(&text(row, "visible_candidates")?)?,
         ranking: from_json(&text(row, "ranking")?)?,
@@ -239,13 +239,13 @@ fn evaluation_from_row(row: &SqliteRow) -> Result<Evaluation, ConvergeError> {
     Ok(Evaluation {
         id: parse_id(&text(row, "id")?)?,
         run_id: parse_id(&text(row, "run_id")?)?,
-        round: integer(row, "round")? as u8,
+        round: u8::try_from(integer(row, "round")?).map_err(storage_error)?,
         candidate_id: parse_id(&text(row, "candidate_id")?)?,
         reviewer_id: text(row, "reviewer_id")?,
-        correctness: integer(row, "correctness")? as u8,
-        completeness: integer(row, "completeness")? as u8,
-        reasoning: integer(row, "reasoning")? as u8,
-        practicality: integer(row, "practicality")? as u8,
+        correctness: u8::try_from(integer(row, "correctness")?).map_err(storage_error)?,
+        completeness: u8::try_from(integer(row, "completeness")?).map_err(storage_error)?,
+        reasoning: u8::try_from(integer(row, "reasoning")?).map_err(storage_error)?,
+        practicality: u8::try_from(integer(row, "practicality")?).map_err(storage_error)?,
         weighted_score: row.try_get("weighted_score").map_err(storage_error)?,
         confidence: row.try_get("confidence").map_err(storage_error)?,
     })
@@ -255,7 +255,7 @@ fn candidate_from_row(row: &SqliteRow) -> Result<Candidate, ConvergeError> {
     Ok(Candidate {
         id: parse_id(&text(row, "id")?)?,
         run_id: parse_id(&text(row, "run_id")?)?,
-        round: integer(row, "round")? as u8,
+        round: u8::try_from(integer(row, "round")?).map_err(storage_error)?,
         model_id: text(row, "model_id")?,
         parent_id: row
             .try_get::<Option<String>, _>("parent_id")

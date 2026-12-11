@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use converge_models::{
-    BudgetOverrides, CandidateKind, ConsensusResult, ConvergeError, Flag, ReviewSession, Strategy,
-    Task, TaskType, TerminationReason, ValidationState,
+    BudgetOverrides, Candidate, CandidateKind, ConsensusResult, ConvergeError, Flag, ReviewSession,
+    Strategy, Task, TaskType, TerminationReason, TokenUsage, ValidationState,
 };
 use converge_providers::{GenerationRequest, ModelProvider};
 use uuid::Uuid;
@@ -4119,5 +4119,112 @@ async fn execute_stream_emits_generation_context_overflow_event() {
         "RunStream must receive generation-phase context_overflow events"
     );
     assert!(result.flags.contains(&Flag::ContextOverflow));
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+fn candidate_with_tokens(run_id: Uuid, input: u64, output: u64) -> Candidate {
+    Candidate {
+        id: Uuid::new_v4(),
+        run_id,
+        round: 1,
+        model_id: "qwen".to_string(),
+        parent_id: None,
+        kind: CandidateKind::Initial,
+        truncated: false,
+        content: "answer".to_string(),
+        finish_reason: FinishReason::Stop,
+        validation: None,
+        token_usage: TokenUsage {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+        },
+        latency_ms: 1,
+        created_at: Utc::now(),
+    }
+}
+
+/// A record whose only request row is `cancelled` still reports the run's tokens: the
+/// fallback chain reaches the candidates instead of returning `(0, 0)`.
+#[tokio::test]
+async fn run_tokens_falls_back_to_candidates_when_every_request_was_cancelled() {
+    let path = temp_path();
+    let (_, converge) = profiled(&path, Duration::from_secs(60), config(&path)).await;
+    let task = Task::new("Summarize the incident report");
+    let run_id = Uuid::new_v4();
+    let pool = converge.engine.pool.clone();
+    storage::insert_task(&pool, &task).await.unwrap();
+    storage::insert_run(
+        &pool,
+        &storage::NewRun {
+            run_id,
+            task: &task,
+            profile_snapshot: "{}",
+            config_snapshot: "{}",
+            prompt_template_version: "1",
+            prompt_template_snapshot: "{}",
+            rubric_snapshot: "{}",
+            seed: 42,
+            temperature: 0.2,
+            config_hash: "sha256:0",
+            started_at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    storage::save_llm_request(
+        &pool,
+        &storage::LlmRequestRecord {
+            run_id,
+            phase: storage::LlmPhase::Generation,
+            job: storage::Job::Round,
+            round: 1,
+            model_id: "qwen",
+            idempotency_key: "cancelled-key",
+            request_json: "{}",
+            response_json: None,
+            input_tokens: None,
+            output_tokens: None,
+            latency_ms: None,
+            status: storage::RequestStatus::Cancelled,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    storage::save_candidates(&pool, &[candidate_with_tokens(run_id, 11, 3)])
+        .await
+        .unwrap();
+
+    assert_eq!(converge.run_tokens(run_id).await.unwrap(), (11, 3));
+
+    close_databases(&[&converge.engine.pool], &path).await;
+}
+
+/// A JSON Schema in `expected_output` (`converge run --schema`) is not a reference
+/// answer: a run with no validation evidence must not record `0.0` observations.
+#[tokio::test]
+async fn a_json_schema_expected_output_is_not_ground_truth_for_profiles() {
+    let path = temp_path();
+    let converge = Converge::with_provider(
+        config(&path),
+        Arc::new(Scripted {
+            calls: Mutex::new(0),
+        }),
+    )
+    .await
+    .unwrap();
+    let mut task = Task::new("Return the incident report as JSON");
+    task.task_type = TaskType::Generation;
+    task.expected_output = Some(
+        r#"{"type":"object","required":["title"],"properties":{"title":{"type":"string"}}}"#
+            .to_string(),
+    );
+
+    converge.execute(task).await.unwrap();
+
+    assert!(
+        converge.profiles().is_empty(),
+        "a schema must not be compared with the candidate text"
+    );
     close_databases(&[&converge.engine.pool], &path).await;
 }

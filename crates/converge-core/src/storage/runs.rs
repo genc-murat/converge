@@ -179,8 +179,9 @@ pub async fn save_round(
 /// §7.7/§11.4: a resumed run re-runs the round its checkpoint names. A timeout or a crash can
 /// leave that round half-written, so its rows go before the round is regenerated: otherwise
 /// the new answers sit beside the old ones and replay reads the old sessions against the new
-/// replies. `llm_requests` stays — its recorded answers keep the re-run from spending again;
-/// `context_overflow` events from the discarded round are cleared so a resumed run with a larger
+/// replies. The round's `llm_requests` rows go with them, so the resumed round sends its
+/// requests again and only those new rows count toward the run's budget. `context_overflow`
+/// events from the discarded round are cleared so a resumed run with a larger
 /// `context_window` does not inherit a stale `Flag::ContextOverflow`.
 pub async fn discard_round(
     pool: &SqlitePool,
@@ -326,7 +327,9 @@ pub async fn load_events(pool: &SqlitePool, run_id: Uuid) -> Result<Vec<EventRow
     rows.iter()
         .map(|row| {
             Ok(EventRow {
-                round: optional_integer(row, "round")?.map(|round| round as u8),
+                round: optional_integer(row, "round")?
+                    .map(|round| u8::try_from(round).map_err(storage_error))
+                    .transpose()?,
                 kind: text(row, "kind")?,
                 payload: text(row, "payload")?,
             })
@@ -350,7 +353,9 @@ pub async fn load_event_log(
         .map(|row| {
             Ok(EventLogRow {
                 id: integer(row, "id")?,
-                round: optional_integer(row, "round")?.map(|round| round as u8),
+                round: optional_integer(row, "round")?
+                    .map(|round| u8::try_from(round).map_err(storage_error))
+                    .transpose()?,
                 kind: text(row, "kind")?,
                 payload: text(row, "payload")?,
                 created_at: parse_time(&text(row, "created_at")?)?,
@@ -506,7 +511,7 @@ fn run_from_row(row: &SqliteRow) -> Result<RunState, ConvergeError> {
             .map_err(storage_error)?
             .map(|reason| from_name(&reason))
             .transpose()?,
-        current_round: integer(row, "current_round")? as u8,
+        current_round: u8::try_from(integer(row, "current_round")?).map_err(storage_error)?,
     })
 }
 
@@ -515,7 +520,7 @@ fn summary_from_row(row: &SqliteRow) -> Result<RunSummary, ConvergeError> {
         id: parse_id(&text(row, "id")?)?,
         task_id: parse_id(&text(row, "task_id")?)?,
         status: from_name(&text(row, "status")?)?,
-        current_round: integer(row, "current_round")? as u8,
+        current_round: u8::try_from(integer(row, "current_round")?).map_err(storage_error)?,
         termination: optional_text(row, "termination")?
             .map(|reason| from_name(&reason))
             .transpose()?,

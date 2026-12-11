@@ -185,7 +185,7 @@ pub async fn load_replies(
                 model_id: text(row, "model_id")?,
                 phase: from_name(&text(row, "phase")?)?,
                 job: job_from_name(&text(row, "job")?)?,
-                round: integer(row, "round")? as u8,
+                round: u8::try_from(integer(row, "round")?).map_err(storage_error)?,
                 response_json: optional_text(row, "response_json")?,
             })
         })

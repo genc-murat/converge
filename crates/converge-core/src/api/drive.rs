@@ -384,6 +384,15 @@ impl Engine {
     }
 
     fn update_profiles_after_run(&self, task: &Task, candidates: &[Candidate]) {
+        // A schema describes the answer's shape, not the answer: it cannot say whether a
+        // candidate is right, so it must not become ground truth.
+        if task
+            .expected_output
+            .as_deref()
+            .is_some_and(crate::validators::is_json_schema)
+        {
+            return;
+        }
         let Some(deciding_round) = candidates.iter().map(|c| c.round).max() else {
             return;
         };
